@@ -22,7 +22,8 @@ ARG SIDECAR_VERSION=dev
 
 # ------------------------------------------------------------------------------
 # Data files from data.lock, each checked against its SHA-256, plus the
-# clean-room technology fingerprints kept in this repository.
+# clean-room technology fingerprints kept in this repository. fetch retries
+# for about five minutes, as in the main Dockerfile (GitHub rate limits).
 FROM --platform=$BUILDPLATFORM ${WOLFI_BASE} AS data
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 COPY data.lock NOTICE /tmp/
@@ -32,12 +33,18 @@ RUN --mount=type=secret,id=ca,required=false \
     set -eu; \
     if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi; \
     apk add --no-cache curl jq; \
+    fetch() { n=1; s=20; \
+      until curl -fsSL --retry 3 -o "$1" "$2"; do \
+        if [ "$n" -ge 5 ]; then echo "giving up after $n attempts: $2" >&2; return 1; fi; \
+        echo "download failed (attempt $n), retrying in ${s}s: $2" >&2; \
+        sleep "$s"; n=$((n + 1)); s=$((s * 2)); \
+      done; }; \
     d=/out/usr/share/zap-sidecar; mkdir -p "$d/licenses"; \
     while read -r name sha url; do \
       case "$name" in ''|\#*) continue ;; esac; \
       case "$url" in https://raw.githubusercontent.com/*) ;; \
         *) echo "data.lock: unexpected URL for $name: $url" >&2; exit 1 ;; esac; \
-      curl -fsSL --retry 3 -o "$d/$name" "$url" || exit 1; \
+      fetch "$d/$name" "$url" || exit 1; \
       echo "$sha  $d/$name" | sha256sum -c - || exit 1; \
     done < /tmp/data.lock; \
     jq -e '.["_meta"].provenance' "$d/technologies.json" >/dev/null; \

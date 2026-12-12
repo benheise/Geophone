@@ -45,12 +45,21 @@ COPY addons.lock netty.lock /tmp/
 # Scanners don't open .zap archives, so those SBOMs are copied to /zap/sbom.
 # curl, unzip, zip and jq are build-stage only and never reach the final image.
 # The add-on is re-zipped from inside its unpacked directory.
+# fetch retries for about five minutes: main-branch builds skip the cache and
+# download everything, and GitHub rate-limits release downloads now and then
+# (HTTP 429), which outlasts curl's own few seconds of retries.
 # hadolint ignore=DL3018,DL3003
 RUN --mount=type=secret,id=ca,required=false \
     set -eu; \
     if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi; \
     apk add --no-cache curl unzip zip jq; \
-    curl -fsSL --retry 3 -o /tmp/zap.tgz \
+    fetch() { n=1; s=20; \
+      until curl -fsSL --retry 3 -o "$1" "$2"; do \
+        if [ "$n" -ge 5 ]; then echo "giving up after $n attempts: $2" >&2; return 1; fi; \
+        echo "download failed (attempt $n), retrying in ${s}s: $2" >&2; \
+        sleep "$s"; n=$((n + 1)); s=$((s * 2)); \
+      done; }; \
+    fetch /tmp/zap.tgz \
       "https://github.com/zaproxy/zaproxy/releases/download/v${ZAP_VERSION}/ZAP_${ZAP_VERSION}_Linux.tar.gz"; \
     echo "${ZAP_SHA256}  /tmp/zap.tgz" | sha256sum -c -; \
     mkdir -p /out; \
@@ -64,7 +73,7 @@ RUN --mount=type=secret,id=ca,required=false \
         *) echo "addons.lock: unexpected URL for $id $ver: $url" >&2; exit 1 ;; esac; \
       want=$((want + 1)); \
       f="/out/zap/plugin/${url##*/}"; \
-      curl -fsSL --retry 3 -o "$f" "$url" || exit 1; \
+      fetch "$f" "$url" || exit 1; \
       echo "$sha  $f" | sha256sum -c - || exit 1; \
     done < /tmp/addons.lock; \
     got=$(find /out/zap/plugin -name '*.zap' | wc -l); \
@@ -83,7 +92,7 @@ RUN --mount=type=secret,id=ca,required=false \
       while read -r mod ver sha; do \
         case "$mod" in netty*) ;; *) continue ;; esac; \
         jar="/tmp/$mod-$ver.jar"; \
-        curl -fsSL --retry 5 --retry-delay 3 -o "$jar" "${MAVEN_REPO}/io/netty/$mod/$ver/$mod-$ver.jar" || exit 1; \
+        fetch "$jar" "${MAVEN_REPO}/io/netty/$mod/$ver/$mod-$ver.jar" || exit 1; \
         echo "$sha  $jar" | sha256sum -c - || exit 1; \
         unzip -q -o "$jar" -x 'META-INF/MANIFEST.MF' -d "$w" || exit 1; \
         jq --arg n "$mod" --arg v "$ver" \
