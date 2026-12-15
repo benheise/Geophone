@@ -31,7 +31,7 @@ ARG MAVEN_REPO=https://repo1.maven.org/maven2
 # Fail the build if govulncheck finds reachable vulnerabilities in the
 # launcher. Override only deliberately: --build-arg GOVULNCHECK=0
 ARG GOVULNCHECK=1
-ARG GOVULNCHECK_VERSION=v1.10.0
+ARG GOVULNCHECK_VERSION=v1.11.0
 
 # ------------------------------------------------------------------------------
 # ZAP: release archive and pinned add-ons, each checked against its SHA-256.
