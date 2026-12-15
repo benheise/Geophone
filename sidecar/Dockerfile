@@ -17,7 +17,7 @@
 ARG GO_IMAGE=cgr.dev/chainguard/go:latest
 ARG WOLFI_BASE=cgr.dev/chainguard/wolfi-base:latest
 ARG GOVULNCHECK=1
-ARG GOVULNCHECK_VERSION=v1.10.0
+ARG GOVULNCHECK_VERSION=v1.11.0
 ARG SIDECAR_VERSION=dev
 
 # ------------------------------------------------------------------------------

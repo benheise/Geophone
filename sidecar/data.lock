@@ -9,5 +9,5 @@ licenses/gitleaks-LICENSE e3884b252b3bfc045e55be43a34d1e80da070bc6f804ac95bf4660
 sources_data.json d4adc27601c9970291b43b9973ec6d796779fa7f95f9fa72d91dd8ba1f219f4a https://raw.githubusercontent.com/projectdiscovery/cdncheck/v1.4.0/sources_data.json
 licenses/cdncheck-LICENSE.md cbcdaab87df3175107aa28915bd253cebdd618a49c9ac5d6c669c0b1cbebcacb https://raw.githubusercontent.com/projectdiscovery/cdncheck/v1.4.0/LICENSE.md
 # can-i-take-over-xyz service fingerprints (CC BY 4.0), pinned to a commit.
-fingerprints.json a108bf6e6d10d4e4861c4293eef8c224a0fd243ec4f3a39de321de69f284c64f https://raw.githubusercontent.com/EdOverflow/can-i-take-over-xyz/5bd4e12837911c8475486f1da922c9b9c706e632/fingerprints.json
-licenses/can-i-take-over-xyz-LICENSE f5b745ef98087f531e719ee8ca6a96809444573ecc7173c6fa68eaad39b3cc3f https://raw.githubusercontent.com/EdOverflow/can-i-take-over-xyz/5bd4e12837911c8475486f1da922c9b9c706e632/LICENSE
+fingerprints.json 1fd75202fa9f4562f8997f50b558dd62bb5b598ecd59b405a29880c3bd8cd82c https://raw.githubusercontent.com/EdOverflow/can-i-take-over-xyz/f16132c2e09b6e7339a469139f8997b94bf4a566/fingerprints.json
+licenses/can-i-take-over-xyz-LICENSE f5b745ef98087f531e719ee8ca6a96809444573ecc7173c6fa68eaad39b3cc3f https://raw.githubusercontent.com/EdOverflow/can-i-take-over-xyz/f16132c2e09b6e7339a469139f8997b94bf4a566/LICENSE
