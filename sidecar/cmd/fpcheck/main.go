@@ -70,7 +70,7 @@ func main() {
 		fs := flag.NewFlagSet("capture", flag.ExitOnError)
 		name := fs.String("name", "", "corpus file name (product-version)")
 		u := fs.String("url", "", "URL to fetch")
-		expect := fs.String("expect", "", "id=version,... (version * for any, empty for presence)")
+		expect := fs.String("expect", "", "id=version,... (version * for any, empty for presence, - for must not be detected)")
 		source := fs.String("source", "", "what was running, e.g. the image reference")
 		fs.Parse(args)
 		err = capture(dbPath, filepath.Join(corpusDir, "lab"), *name, *u, *expect, *source)

@@ -27,6 +27,7 @@
   "cpe:2.3:a:apache:superset": "2026-12-11",
   "cpe:2.3:a:apache:tomcat": "2026-12-11",
   "cpe:2.3:a:apache:tomcat_jk_connector": "2026-12-11",
+  "cpe:2.3:a:apache:tomee": "2026-12-15",
   "cpe:2.3:a:apache:traffic_server": "2026-12-11",
   "cpe:2.3:a:apple:cups": "2026-12-11",
   "cpe:2.3:a:atlassian:bamboo": "2026-12-11",

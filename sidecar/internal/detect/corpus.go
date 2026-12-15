@@ -23,7 +23,8 @@ type CorpusCase struct {
 	Headers  map[string][]string `json:"headers"`
 	Body     string              `json:"body"`
 	// Expect maps technology IDs to versions: "" for presence only, "*" for
-	// any version as long as one is found.
+	// any version as long as one is found, "-" for a technology that must not
+	// be detected (a false positive the case guards against).
 	Expect map[string]string `json:"expect"`
 }
 
@@ -65,6 +66,10 @@ func (db *TechDB) Check(c *CorpusCase) []string {
 		switch {
 		case db.Tech(id) == nil:
 			out = append(out, fmt.Sprintf("expects unknown technology %q", id))
+		case want == "-":
+			if ok {
+				out = append(out, fmt.Sprintf("%s detected, but must not be", id))
+			}
 		case !ok:
 			out = append(out, fmt.Sprintf("%s not detected", id))
 		case want == "*" && d.Version == "":

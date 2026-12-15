@@ -81,6 +81,9 @@ lab apache-httpd 80 / "apache-httpd=*" 30 "" httpd:alpine
 lab caddy 80 / "caddy" 30 "" caddy:alpine
 lab openresty 80 / "openresty=*,nginx" 30 "" openresty/openresty:alpine
 lab tomcat 8080 /no-such-page "tomcat=*,java" 60 "" tomcat:10.1-jre21
+# TomEE's Server header is "Apache TomEE": not Apache httpd.
+lab tomee 8080 / "tomee=*,tomcat,java,apache-httpd=-" 90 "" tomee:latest
+lab tomee-404 8080 /no-such-page "tomee=*,tomcat,java,apache-httpd=-" 90 "" tomee:latest
 lab jetty 8080 /no-such-page "jetty=*,java" 60 "" jetty:12-jre21
 lab varnish 80 / "varnish" 30 "" varnish:stable
 lab kong 8000 / "kong=*" 60 "-e KONG_DATABASE=off" kong:3.9
