@@ -17,6 +17,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/BurntSushi/toml"
 )
@@ -244,17 +245,34 @@ func (sr *SecretRules) globalPathAllowed(path string) bool {
 	return false
 }
 
+// ScanBudget is how long one text may be scanned. A page chooses its own
+// text: one that names every rule's keyword and is dense with key=value
+// pairs took 36 seconds per MiB here, on the one goroutine that reads ZAP's
+// history. Past the budget the remaining rules are skipped for that text.
+var ScanBudget = 3 * time.Second
+
 // Scan finds secrets in text served at path.
 func (sr *SecretRules) Scan(path, text string) []SecretHit {
+	hits, _ := sr.ScanWithin(ScanBudget, path, text)
+	return hits
+}
+
+// ScanWithin is Scan with a time budget. It reports how many rules it
+// skipped because the budget ran out (0: the scan is complete).
+func (sr *SecretRules) ScanWithin(budget time.Duration, path, text string) ([]SecretHit, int) {
 	if sr.globalPathAllowed(path) {
-		return nil
+		return nil, 0
 	}
+	deadline := time.Now().Add(budget)
 	lower := strings.ToLower(text)
 	var hits []SecretHit
 	for i := range sr.rules {
 		r := &sr.rules[i]
 		if r.re == nil {
 			continue
+		}
+		if time.Now().After(deadline) {
+			return hits, len(sr.rules) - i
 		}
 		if len(r.Keywords) > 0 {
 			ok := false
@@ -304,7 +322,7 @@ func (sr *SecretRules) Scan(path, text string) []SecretHit {
 			}
 		}
 	}
-	return hits
+	return hits, 0
 }
 
 var (
@@ -378,13 +396,25 @@ func (d *SecretsDetector) report(m *Message, h SecretHit, where string, risk Ris
 func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	if q := m.URL.RawQuery; q != "" {
 		for _, h := range d.Rules.Scan("", q) {
+			m.Sensitive = append(m.Sensitive, h.Secret)
 			d.report(m, h, "URL query string (kept in logs, history and Referer headers)", Medium, emit)
 		}
 	}
 	if !m.IsText() || len(m.RespBody) == 0 {
 		return
 	}
-	for _, h := range d.Rules.Scan(m.URL.Path, clip(m.RespBody)) {
+	hits, skipped := d.Rules.ScanWithin(ScanBudget, m.URL.Path, clip(m.RespBody))
+	for _, h := range hits {
+		m.Sensitive = append(m.Sensitive, h.Secret)
 		d.report(m, h, "response body", High, emit)
+	}
+	if skipped > 0 {
+		f := Base(d.Name(), m, "incomplete")
+		f.Name = "Secrets Scan Incomplete"
+		f.Risk, f.Confidence = Info, ConfHigh
+		f.Description = fmt.Sprintf("The secrets scan of this response stopped after %s with %d of %d rules not run. The page is unusually costly to scan (many rule keywords and dense key=value text), which can also be deliberate.", ScanBudget, skipped, len(d.Rules.rules))
+		f.Solution = "Scan the response offline if it matters: export it as a HAR file and run zap-sidecar scan-har."
+		f.Data = map[string]any{"rules_skipped": skipped}
+		emit(f)
 	}
 }

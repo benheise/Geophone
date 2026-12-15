@@ -24,8 +24,41 @@ import (
 
 var version = "dev" // set at build time
 
+// logf writes one log line. Sites choose some of what is logged (host names,
+// and the bytes Go quotes in a parse error), so control characters are
+// written as escapes: a log line can then neither forge another line nor
+// carry terminal escape sequences into `docker logs`.
 func logf(format string, a ...any) {
-	fmt.Fprintf(os.Stderr, "zap-launcher: "+format+"\n", a...)
+	fmt.Fprintln(os.Stderr, "zap-launcher: "+logSafe(fmt.Sprintf(format, a...)))
+}
+
+func logSafe(s string) string {
+	clean := true
+	for _, r := range s {
+		if unsafeLogRune(r) {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if unsafeLogRune(r) {
+			fmt.Fprintf(&b, "\\u%04x", r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// unsafeLogRune: C0 and C1 controls, DEL, line and paragraph separators, the
+// bidirectional overrides and isolates, and invalid UTF-8.
+func unsafeLogRune(r rune) bool {
+	return r < 0x20 || r >= 0x7f && r <= 0x9f || r == 0x2028 || r == 0x2029 ||
+		r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069 || r == 0xfffd
 }
 
 func main() {

@@ -284,8 +284,12 @@ type ZAPAlert struct {
 }
 
 // Alert adds KEV and EPSS context to one of ZAP's own alerts that names
-// CVEs (Retire.js's "Vulnerable JS Library", for one).
+// CVEs, when it comes from a rule in Config.AlertPlugins (Retire.js's
+// "Vulnerable JS Library").
 func (e *Enricher) Alert(a ZAPAlert, emit detect.Emit) {
+	if !e.c.AlertPlugins[a.PluginID] {
+		return // see Config.AlertPlugins
+	}
 	cves := CVEsIn(a.Text)
 	if len(cves) == 0 {
 		return
