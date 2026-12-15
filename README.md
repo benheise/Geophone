@@ -24,7 +24,7 @@ Measured 2026-12-06 on amd64 with the scanners pinned in `ci/scan.sh`. Vulnerabi
 | Certificates of the sites it connects to | not checked (CVE-2022-27820): an expired, self-signed or wrong-host certificate reaches the browser re-signed, with a padlock | verified by the egress guard; a bad certificate becomes a 502 page that says why |
 | A 1 MB gzip response that decodes to 1 GiB | exhausts the heap and ZAP exits | cut off at 32 MiB; ZAP stays up |
 | API | plain HTTP | HTTPS only (`https://zap/`) |
-| Netty inside the network add-on (the proxy engine) | 4.1.134.Final: 1 critical and 8 high advisories with fixes, invisible to scanners | 4.1.141.Final |
+| Netty inside the network add-on (the proxy engine) | 4.1.134.Final: 1 critical and 8 high advisories with fixes, invisible to scanners | 4.1.142.Final |
 | Root CA after `docker stop` | regenerated, unless ZAP happened to shut down cleanly; every browser must re-import it | kept |
 | Captured traffic and alerts after a restart | gone (new session each start) | kept (named session in the volume) |
 
@@ -156,7 +156,7 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 
 | Detector | Finds | Risk |
 |---|---|---|
-| `tech` | Servers, frameworks, CMSs, JavaScript libraries, admin consoles, edge appliances and third-party services, with versions, from headers, cookies, meta tags, page titles, script and stylesheet URLs (including the version in jsDelivr, unpkg, cdnjs and Google CDN URLs) and content. Its own fingerprint database: 656 technologies, written for this project and not derived from Wappalyzer's GPL-3.0 data (see [Fingerprint database](#fingerprint-database)) | Info |
+| `tech` | Servers, frameworks, CMSs, JavaScript libraries, admin consoles, edge appliances and third-party services, with versions, from headers, cookies, meta tags, page titles, script and stylesheet URLs (including the version in jsDelivr, unpkg, cdnjs and Google CDN URLs) and content. Its own fingerprint database: 657 technologies, written for this project and not derived from Wappalyzer's GPL-3.0 data (see [Fingerprint database](#fingerprint-database)) | Info |
 | `enrich` | For each version found: known vulnerabilities from OSV (npm packages) or the NVD (by CPE), with CISA KEV and EPSS for each CVE, and end-of-life status from endoflife.date. Also adds KEV and EPSS context to ZAP's own alerts that name CVEs, Retire.js's included | KEV: High. Vulnerable component: High at EPSS ≥ 10% or CVSS ≥ 9, else Medium. End of life: Medium |
 | `secrets` | Credentials in responses and in URLs, with gitleaks' default rules (221 content patterns, with their entropy checks and allowlists). The value is never stored or sent to ZAP: alerts carry a redacted prefix and an HMAC fingerprint | High in a response, Medium in a URL, Low for gitleaks' generic rule |
 | `exposure` | OpenAPI/Swagger documents, GraphQL introspection, source maps (served or referenced), phpinfo, the Werkzeug debugger, Django/Laravel/Rails debug pages, Spring Boot Actuator, `.git`, `.env`, Apache server-status, nginx stub_status, Prometheus metrics, backup files | Werkzeug, `.git` and `.env`: High. Others Low to Medium |
@@ -193,16 +193,16 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 
 ### Fingerprint database
 
-`sidecar/fingerprints/technologies.json` holds 656 technologies and 1,085 rules: 339 CPE names, 48 endoflife.date products and 104 npm packages, so the `enrich` detector can look versions up. Every entry records how its rules were checked (`basis`), and findings say so:
+`sidecar/fingerprints/technologies.json` holds 657 technologies and 1,088 rules: 340 CPE names, 48 endoflife.date products and 104 npm packages, so the `enrich` detector can look versions up. Every entry records how its rules were checked (`basis`), and findings say so:
 
 | Basis | Entries | Meaning |
 |---|---|---|
 | `npm` | 70 | Run against the files the package publishes on npm, latest and older releases (74 probes in `npm-probes.json`). This found patterns that didn't match the real files (the AngularJS, Handlebars and Select2 banners, jQuery before 1.9) and releases whose minified files carry no banner or put the version elsewhere (Moment 2.29, Axios 1.x, Lodash 4.17.15, TinyMCE 5, pdf.js 2–4) |
-| `lab` | 53 | Seen in a running copy of the product: `scripts/fingerprint-lab.sh` runs 45 products in containers (Jenkins, Grafana, Gitea, Keycloak, Nextcloud, Drupal, Tomcat, Kong, Vault, Pi-hole, Jellyfin and more) and saves the page |
+| `lab` | 54 | Seen in a running copy of the product: `scripts/fingerprint-lab.sh` fetches 47 pages from products in containers (Jenkins, Grafana, Gitea, Keycloak, Nextcloud, Drupal, Tomcat, Kong, Vault, Pi-hole, Jellyfin and more) and saves the page |
 | `field` | 0 | Detected on public hosts that search engines identified as the product independently, by `scripts/fingerprint-field.py` (see [Field-testing fingerprints](#field-testing-fingerprints)); the counts are in `fingerprints/field.json` |
 | `docs` | 533 | From vendor documentation or documented product behaviour (server banners, cookie names, embed URLs, appliance login paths), not checked here |
 
-`sidecar/fingerprints/corpus/` keeps what was checked: 180 excerpts of published library files (permissively licensed packages only; the others are checked but not stored) and 45 lab pages. `go test` runs the database over all of them, so a pattern change that breaks a detection or a version fails CI. `fingerprints/verified.json` records that every CPE was found in the NVD CPE dictionary, every slug at endoflife.date and every package on npm; the lint test fails on metadata that isn't there.
+`sidecar/fingerprints/corpus/` keeps what was checked: 180 excerpts of published library files (permissively licensed packages only; the others are checked but not stored) and 47 lab pages. `go test` runs the database over all of them, so a pattern change that breaks a detection or a version fails CI. A case can also name a technology that must not be detected (`-` in `-expect`, as `apache-httpd=-` on TomEE's pages, whose `Server: Apache TomEE` once read as Apache httpd), so a fixed false positive stays fixed. `fingerprints/verified.json` records that every CPE was found in the NVD CPE dictionary, every slug at endoflife.date and every package on npm; the lint test fails on metadata that isn't there.
 
 A literal prefilter (text each rule needs, looked for with `strings.Contains` before the regexp runs) keeps the cost down: a 480 KiB page and a 390 KiB script take 54–64 ms together on a 2-vCPU amd64 machine, against 350–370 ms without it (`go test -bench Fingerprint ./internal/detect`). Typical pages are a fraction of that size; a Pi 5 core is slower.
 
@@ -228,7 +228,7 @@ docker run --rm -v "$PWD/site.har:/in.har:ro" ghcr.io/benheise/geophone-sidecar:
 **Limits.**
 
 - Versions come from what sites show, so a backported fix looks vulnerable. The vulnerable-component alert says so, and its confidence is Medium. Some packages ship banners a release behind (DataTables 1.13.8 says 1.13.7, Hammer.js 2.0.8 says 2.0.7, Stimulus 3.2.2 says 3.2.1); the database reports what the file says.
-- Most fingerprints (533 of 656) are from documentation, not tested here; edge appliances (Citrix, Fortinet, Ivanti, Palo Alto) can't be run in the lab. Treat a detection from a `docs` entry as a lead until [field-testing](#field-testing-fingerprints) confirms it.
+- Most fingerprints (533 of 657) are from documentation, not tested here; edge appliances (Citrix, Fortinet, Ivanti, Palo Alto) can't be run in the lab. Treat a detection from a `docs` entry as a lead until [field-testing](#field-testing-fingerprints) confirms it.
 - The NVD's matching can over- or under-report for a product; OSV is used instead for npm packages because it matches package versions exactly.
 - `cors` sees only the origins your browser sends. A reflected cross-site origin may be an allow-listed partner, so that alert has Low confidence until you repeat the request with an unrelated `Origin`.
 - `js-endpoints` and `params` are leads for manual testing, not vulnerabilities.
@@ -381,13 +381,13 @@ Behind a TLS-inspecting proxy, pass its CA as a BuildKit secret; it is used only
 docker buildx build --secret id=ca,src=/path/to/corp-ca.pem -t geophone .
 ```
 
-Only the build stages run commands, and they run on the build platform: the final stage only copies files. The runtime's root filesystem is assembled in a build stage with `apk --root --arch <target> --no-scripts` from Wolfi packages. An arm64 image therefore builds on an amd64 machine without emulation (`--platform linux/arm64`), and the reverse. `MAVEN_REPO` points the Netty downloads at a mirror if Maven Central is unreachable or rate-limited.
+Only the build stages run commands, and they run on the build platform: the final stage only copies files. The runtime's root filesystem is assembled in a build stage with `apk --root --arch <target> --no-scripts` from Wolfi packages. An arm64 image therefore builds on an amd64 machine without emulation (`--platform linux/arm64`), and the reverse. The Netty jars come from `MAVEN_REPO` (Maven Central by default); when a download from there fails, the build tries `MAVEN_MIRROR` (Google's copy of Central by default; empty turns it off) before it waits and retries. Point either at your own mirror if you need to. Every jar is checked against the SHA-256 in `netty.lock`, whichever host served it.
 
 ### Supply chain
 
 - **ZAP**: the Linux release archive from GitHub, checked against the SHA-256 that ZAP publishes in `ZapVersions.xml` (pinned as `ZAP_SHA256`). Every bundled add-on is deleted.
 - **Add-ons**: exactly the ones in `addons.lock`, each downloaded from the zap-extensions releases and checked against the marketplace SHA-256. The build fails if a URL doesn't match the add-on's ID and version, or if the count is off.
-- **Netty**: the network add-on (the proxy engine) shades Netty 4.1.134.Final, which has fixable critical and high advisories in the HTTP, HTTP/2 and TLS handlers, the code that parses whatever sites send. The build removes that copy, unpacks the modules pinned in `netty.lock` (4.1.141.Final, same 4.1 line, each checked against its SHA-256) in its place, and corrects the add-on's SBOM to match. The build fails if the add-on's SBOM lists a Netty module that `netty.lock` doesn't cover. Empty `netty.lock` once a network release ships a fixed Netty; `scripts/bump-versions.sh` tells you when.
+- **Netty**: the network add-on (the proxy engine) shades Netty 4.1.134.Final, which has fixable critical and high advisories in the HTTP, HTTP/2 and TLS handlers, the code that parses whatever sites send. The build removes that copy, unpacks the modules pinned in `netty.lock` (4.1.142.Final, same 4.1 line, each checked against its SHA-256) in its place, and corrects the add-on's SBOM to match. The build fails if the add-on's SBOM lists a Netty module that `netty.lock` doesn't cover. Empty `netty.lock` once a network release ships a fixed Netty; `scripts/bump-versions.sh` tells you when.
 - **SBOMs**: each add-on's CycloneDX SBOM goes to `/zap/sbom/`, so scanners see the libraries inside the add-ons.
 - **Build images** (`cgr.dev/chainguard/go`, `wolfi-base`): in CI, `ci/resolve-bases.sh` resolves each to its digest, verifies Chainguard's keyless signature on that digest (`chainguard-images/images` release workflow), and the build uses exactly those digests. The image labels `dev.geophone.build.*` record them.
 - **Launcher**: Go standard library only, static, built with `-trimpath`. `go vet`, the unit tests and govulncheck run in the build; govulncheck fails it on any reachable vulnerability (override deliberately with `--build-arg GOVULNCHECK=0`).

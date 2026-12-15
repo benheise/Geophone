@@ -1,0 +1,24 @@
+{
+ "source": "lab:mirror.gcr.io/library/tomee@sha256:abd8b1e63c24e31d59ce8bd9fa81855fc200060a375bf79c0f1588fcccac28dd",
+ "captured": "2026-12-15",
+ "url": "http://127.0.0.1:32771/no-such-page",
+ "status": 404,
+ "headers": {
+  "Content-Language": [
+   "en"
+  ],
+  "Content-Type": [
+   "text/html;charset=utf-8"
+  ],
+  "Server": [
+   "Apache TomEE"
+  ]
+ },
+ "body": "\u003c!doctype html\u003e\u003chtml lang=\"en\"\u003e\u003chead\u003e\u003ctitle\u003eHTTP Status 404 – Not Found\u003c/title\u003e\u003cstyle type=\"text/css\"\u003ebody {font-family:Tahoma,Arial,sans-serif;} h1, h2, h3, b {color:white;background-color:#525D76;} h1 {font-size:22px;} h2 {font-size:16px;} h3 {font-size:14px;} p {font-size:12px;} a {color:black;} .line {height:1px;background-color:#525D76;border:none;}\u003c/style\u003e\u003c/head\u003e\u003cbody\u003e\u003ch1\u003eHTTP Status 404 – Not Found\u003c/h1\u003e\u003chr class=\"line\" /\u003e\u003cp\u003e\u003cb\u003eType\u003c/b\u003e Status Report\u003c/p\u003e\u003cp\u003e\u003cb\u003eMessage\u003c/b\u003e The requested resource [\u0026#47;no-such-page] is not available\u003c/p\u003e\u003cp\u003e\u003cb\u003eDescription\u003c/b\u003e The origin server did not find a current representation for the target resource or is not willing to disclose that one exists.\u003c/p\u003e\u003chr class=\"line\" /\u003e\u003ch3\u003eApache Tomcat (TomEE)/10.1.61 (10.3.0)\u003c/h3\u003e\u003c/body\u003e\u003c/html\u003e",
+ "expect": {
+  "apache-httpd": "-",
+  "java": "",
+  "tomcat": "",
+  "tomee": "10.3.0"
+ }
+}

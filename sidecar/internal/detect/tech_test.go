@@ -67,6 +67,9 @@ func TestTechFingerprints(t *testing.T) {
 		{"Apache-Coyote is Tomcat",
 			msg(t, "https://a.example/", "text/html", map[string]string{"Server": "Apache-Coyote/1.1"}, ""),
 			map[string]string{"tomcat": "", "java": ""}, []string{"apache-httpd"}},
+		{"Apache TomEE is TomEE, not Apache httpd",
+			msg(t, "https://a.example/", "text/html", map[string]string{"Server": "Apache TomEE"}, ""),
+			map[string]string{"tomee": "", "tomcat": "", "java": ""}, []string{"apache-httpd"}},
 		{"WordPress page with jQuery and Bootstrap from a CDN",
 			msg(t, "https://blog.example/", "text/html", nil, `<html><head><meta name="generator" content="WordPress 6.4.2">
 <script src="/wp-includes/js/jquery/jquery-3.7.1.min.js"></script>
@@ -193,6 +196,56 @@ func benchFingerprint(b *testing.B, prefilter bool) {
 
 func BenchmarkFingerprint(b *testing.B)            { benchFingerprint(b, true) }
 func BenchmarkFingerprintNoPrefilter(b *testing.B) { benchFingerprint(b, false) }
+
+// TestApacheServerTokens covers every ServerTokens form of Apache httpd's
+// Server header, and other Apache products whose Server value starts with
+// "Apache". Version "" means detected without a version.
+func TestApacheServerTokens(t *testing.T) {
+	db := loadDB(t)
+	cases := []struct {
+		server  string
+		found   bool
+		version string
+	}{
+		{"Apache", true, ""},                       // Prod
+		{"apache", true, ""},                       // any case
+		{"Apache/2", true, ""},                     // Major: no usable version
+		{"Apache/2.4", true, "2.4"},                // Minor
+		{"Apache/2.4.62", true, "2.4.62"},          // Min
+		{"Apache/2.4.62 (Debian)", true, "2.4.62"}, // OS
+		{"Apache/2.4.62 (Ubuntu) OpenSSL/3.0.13 mod_wsgi/5.0.0", true, "2.4.62"}, // Full
+		{"Apache TomEE", false, ""},
+		{"Apache-Coyote/1.1", false, ""},
+		{"Apache Tomcat/9.0.98", false, ""},
+		{"Apache2", false, ""},
+	}
+	for _, tc := range cases {
+		got := found(db.Fingerprint(msg(t, "https://a.example/", "text/html", map[string]string{"Server": tc.server}, "")))
+		v, ok := got["apache-httpd"]
+		switch {
+		case ok != tc.found:
+			t.Errorf("Server %q: apache-httpd detected = %v, want %v", tc.server, ok, tc.found)
+		case ok && v != tc.version:
+			t.Errorf("Server %q: version %q, want %q", tc.server, v, tc.version)
+		}
+	}
+}
+
+// TestCorpusMustNotDetect checks the "-" expectation: a technology the case
+// says must not be detected fails the case when it is.
+func TestCorpusMustNotDetect(t *testing.T) {
+	db := loadDB(t)
+	c := &CorpusCase{URL: "https://a.example/", Status: 200,
+		Headers: map[string][]string{"Server": {"nginx/1.27.3"}, "Content-Type": {"text/html"}}}
+	c.Expect = map[string]string{"nginx": "1.27.3", "apache-httpd": "-"}
+	if problems := db.Check(c); len(problems) != 0 {
+		t.Errorf("unexpected problems: %v", problems)
+	}
+	c.Expect = map[string]string{"nginx": "-"}
+	if problems := db.Check(c); len(problems) != 1 || !strings.Contains(problems[0], "must not be") {
+		t.Errorf("nginx=- on an nginx page: got %v", problems)
+	}
+}
 
 // TestTechCorpus runs the database over every captured response in
 // fingerprints/corpus: library files as published on npm, and pages from

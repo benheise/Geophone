@@ -498,7 +498,7 @@
     {
      "in": "header",
      "key": "server",
-     "match": "(?i)^apache(?:/(?P<v>\\d+(?:\\.\\d+)+))?(?:\\s|$)"
+     "match": "(?i)^apache(?:/(?:(?P<v>\\d+(?:\\.\\d+)+)|\\d+)(?:\\s|$)|$|\\s+\\()"
     }
    ]
   },
@@ -2002,11 +2002,11 @@
    "rules": [
     {
      "in": "js",
-     "match": "\\* core-js (?P<v>3\\.\\d+\\.\\d+)\\s+\\* ©"
+     "match": "\\* core-js (?P<v>3\\.\\d+\\.\\d+)\\s+\\* \u00a9"
     },
     {
      "in": "js",
-     "match": "version:\"(?P<v>3\\.\\d+\\.\\d+)\",mode:\"(?:global|pure)\",copyright:\"©"
+     "match": "version:\"(?P<v>3\\.\\d+\\.\\d+)\",mode:\"(?:global|pure)\",copyright:\"\u00a9"
     }
    ]
   },
@@ -9233,7 +9233,7 @@
    "rules": [
     {
      "in": "js",
-     "match": "Stimulus \\d+\\.\\d+\\.\\d+\\s+Copyright © \\d{4} Basecamp"
+     "match": "Stimulus \\d+\\.\\d+\\.\\d+\\s+Copyright \u00a9 \\d{4} Basecamp"
     }
    ]
   },
@@ -9767,6 +9767,35 @@
    ]
   },
   {
+   "id": "tomee",
+   "name": "Apache TomEE",
+   "category": "Web server",
+   "website": "https://tomee.apache.org/",
+   "cpe": [
+    "cpe:2.3:a:apache:tomee"
+   ],
+   "implies": [
+    "tomcat",
+    "java"
+   ],
+   "basis": "lab",
+   "rules": [
+    {
+     "in": "header",
+     "key": "server",
+     "match": "^Apache TomEE$"
+    },
+    {
+     "in": "title",
+     "match": "^Apache Tomcat \\(TomEE\\)/\\d+(?:\\.\\d+)+ \\((?P<v>\\d+(?:\\.\\d+)+)\\)$"
+    },
+    {
+     "in": "html",
+     "match": "<h3>Apache Tomcat \\(TomEE\\)/\\d+(?:\\.\\d+)+ \\((?P<v>\\d+(?:\\.\\d+)+)\\)</h3>"
+    }
+   ]
+  },
+  {
    "id": "tornado",
    "name": "Tornado",
    "category": "Web server",
@@ -9886,7 +9915,7 @@
    "rules": [
     {
      "in": "js",
-     "match": "Turbo (?P<v>\\d+\\.\\d+\\.\\d+)\\s+Copyright © \\d{4} (?:37signals|Basecamp)"
+     "match": "Turbo (?P<v>\\d+\\.\\d+\\.\\d+)\\s+Copyright \u00a9 \\d{4} (?:37signals|Basecamp)"
     },
     {
      "in": "html",

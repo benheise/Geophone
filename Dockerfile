@@ -28,6 +28,10 @@ ARG ZAP_SHA256=422ef5424c291a6ed7154894e83df3f4e6fbad511465c0ceaf0fc47b0eb24a58
 # Where the Netty jars in netty.lock come from. A mirror (Artifactory, Nexus)
 # works too: every jar is checked against its pinned SHA-256.
 ARG MAVEN_REPO=https://repo1.maven.org/maven2
+# Tried on each attempt after MAVEN_REPO fails: Maven Central rate-limits
+# GitHub's runners (HTTP 429) for longer than fetch's retries last. Google's
+# copy of Central; the pinned SHA-256 still decides. Empty turns it off.
+ARG MAVEN_MIRROR=https://maven-central.storage-download.googleapis.com/maven2
 # Fail the build if govulncheck finds reachable vulnerabilities in the
 # launcher. Override only deliberately: --build-arg GOVULNCHECK=0
 ARG GOVULNCHECK=1
@@ -36,7 +40,7 @@ ARG GOVULNCHECK_VERSION=v1.10.0
 # ------------------------------------------------------------------------------
 # ZAP: release archive and pinned add-ons, each checked against its SHA-256.
 FROM --platform=$BUILDPLATFORM ${WOLFI_BASE} AS zap
-ARG ZAP_VERSION ZAP_SHA256 MAVEN_REPO
+ARG ZAP_VERSION ZAP_SHA256 MAVEN_REPO MAVEN_MIRROR
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 COPY addons.lock netty.lock /tmp/
 # Netty: see netty.lock. The shaded copy in the network add-on is replaced
@@ -45,18 +49,20 @@ COPY addons.lock netty.lock /tmp/
 # Scanners don't open .zap archives, so those SBOMs are copied to /zap/sbom.
 # curl, unzip, zip and jq are build-stage only and never reach the final image.
 # The add-on is re-zipped from inside its unpacked directory.
-# fetch retries for about five minutes: main-branch builds skip the cache and
-# download everything, and GitHub rate-limits release downloads now and then
-# (HTTP 429), which outlasts curl's own few seconds of retries.
+# fetch FILE URL... tries each URL in turn and retries for about five minutes:
+# main-branch builds skip the cache and download everything, and GitHub and
+# Maven Central rate-limit downloads now and then (HTTP 429), which outlasts
+# curl's own few seconds of retries.
 # hadolint ignore=DL3018,DL3003
 RUN --mount=type=secret,id=ca,required=false \
     set -eu; \
     if [ -s /run/secrets/ca ]; then cat /run/secrets/ca >> /etc/ssl/certs/ca-certificates.crt; fi; \
     apk add --no-cache curl unzip zip jq; \
-    fetch() { n=1; s=20; \
-      until curl -fsSL --retry 3 -o "$1" "$2"; do \
-        if [ "$n" -ge 5 ]; then echo "giving up after $n attempts: $2" >&2; return 1; fi; \
-        echo "download failed (attempt $n), retrying in ${s}s: $2" >&2; \
+    fetch() { out=$1; shift; n=1; s=20; \
+      while :; do \
+        for u in "$@"; do curl -fsSL --retry 3 -o "$out" "$u" && return 0; done; \
+        if [ "$n" -ge 5 ]; then echo "giving up after $n attempts: $*" >&2; return 1; fi; \
+        echo "download failed (attempt $n), retrying in ${s}s: $*" >&2; \
         sleep "$s"; n=$((n + 1)); s=$((s * 2)); \
       done; }; \
     fetch /tmp/zap.tgz \
@@ -92,7 +98,8 @@ RUN --mount=type=secret,id=ca,required=false \
       while read -r mod ver sha; do \
         case "$mod" in netty*) ;; *) continue ;; esac; \
         jar="/tmp/$mod-$ver.jar"; \
-        fetch "$jar" "${MAVEN_REPO}/io/netty/$mod/$ver/$mod-$ver.jar" || exit 1; \
+        p="io/netty/$mod/$ver/$mod-$ver.jar"; \
+        fetch "$jar" "${MAVEN_REPO}/$p" ${MAVEN_MIRROR:+"${MAVEN_MIRROR}/$p"} || exit 1; \
         echo "$sha  $jar" | sha256sum -c - || exit 1; \
         unzip -q -o "$jar" -x 'META-INF/MANIFEST.MF' -d "$w" || exit 1; \
         jq --arg n "$mod" --arg v "$ver" \
