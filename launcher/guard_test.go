@@ -228,25 +228,29 @@ func TestBudgetBoundsConcurrentResponses(t *testing.T) {
 
 func TestBudgetWaitsAndReleases(t *testing.T) {
 	b := newBudget(100)
-	first, second := b.register(), b.register()
+	first, second := b.register("a", nil), b.register("b", nil)
 	if !b.acquire(second, 80) {
 		t.Fatal("acquire within the budget")
 	}
-	if !b.acquire(first, 50) {
-		t.Fatal("the oldest response may always continue")
-	}
 	got := make(chan bool)
-	go func() { got <- b.acquire(second, 10) }()
+	go func() { got <- b.acquire(first, 50) }()
 	select {
 	case <-got:
-		t.Fatal("a younger response should wait while the budget is full")
+		t.Fatal("a response that holds nothing should wait while the budget is full")
 	case <-time.After(100 * time.Millisecond):
 	}
-	b.done(first, 50)
-	if !<-got {
-		t.Fatal("acquire should succeed once the oldest response is done")
+	if !b.acquire(second, 40) {
+		t.Fatal("the oldest response that holds anything may always continue")
 	}
-	b.done(second, 90)
+	b.done(second)
+	if !<-got {
+		t.Fatal("acquire should succeed once the other response is done")
+	}
+	b.release(first, 20)
+	if b.used != 30 {
+		t.Fatalf("after releasing 20 of 50: used %d", b.used)
+	}
+	b.done(first)
 	if b.used != 0 || len(b.active) != 0 {
 		t.Fatalf("not released: used %d, active %d", b.used, len(b.active))
 	}

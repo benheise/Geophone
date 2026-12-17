@@ -77,6 +77,9 @@ jobs:
       - name: Field-test script tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 
+      - name: Vulnerability gate tests
+        run: ci/test-gate.sh
+
       - name: actionlint
         run: >-
           docker run --rm -v "$PWD:/repo" -w /repo --entrypoint /bin/sh "$GO_IMAGE"

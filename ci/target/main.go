@@ -277,15 +277,20 @@ func special(w http.ResponseWriter, r *http.Request) bool {
 		w.Header().Set("Content-Encoding", "br")
 		_, _ = w.Write([]byte("not really brotli"))
 	case "/ws":
-		websocketEcho(w, r)
+		websocketEcho(w, r, false)
+	case "/ws-big":
+		websocketEcho(w, r, true)
 	default:
 		return false
 	}
 	return true
 }
 
-// websocketEcho is a minimal RFC 6455 server: it echoes one text frame.
-func websocketEcho(w http.ResponseWriter, r *http.Request) {
+// websocketEcho is a minimal RFC 6455 server: it echoes one text frame. With
+// big, it answers instead with the header of a 1.5 GiB frame and the start
+// of its payload: ZAP allocates a frame's declared length when it reads the
+// header, so the egress guard must stop that header.
+func websocketEcho(w http.ResponseWriter, r *http.Request, big bool) {
 	key := r.Header.Get("Sec-WebSocket-Key")
 	if key == "" {
 		http.Error(w, "not a websocket request", http.StatusBadRequest)
@@ -303,6 +308,12 @@ func websocketEcho(w http.ResponseWriter, r *http.Request) {
 	_ = brw.Flush()
 	payload, err := readFrame(brw.Reader)
 	if err != nil {
+		return
+	}
+	if big {
+		_, _ = conn.Write([]byte{0x82, 127, 0, 0, 0, 0, 0x60, 0, 0, 0})
+		_, _ = conn.Write(make([]byte, 64<<10))
+		_, _ = io.Copy(io.Discard, conn) // until the guard hangs up, or the deadline
 		return
 	}
 	frame := append([]byte{0x81, byte(len(payload))}, payload...)

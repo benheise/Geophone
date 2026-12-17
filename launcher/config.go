@@ -113,6 +113,7 @@ type Config struct {
 
 	APIHTTPS      bool     // api.secure: the API answers over HTTPS only
 	Guard         bool     // route ZAP's outbound traffic through the egress guard
+	PublicOnly    bool     // the guard refuses destinations that are not public addresses
 	SkipVerify    []string // host regexes the guard does not verify
 	TLSCAFile     string   // extra roots the guard trusts
 	MaxResponseMB int      // per-response cap (decoded) in the guard
@@ -332,22 +333,32 @@ func ParseRuleIDs(s string) ([]int, error) {
 	return ids, nil
 }
 
-// launcherOwned are ZAP options the launcher sets itself. Passing them as
-// extra arguments would silently weaken or break the configuration.
-var launcherOwned = []string{"api.key", "api.disablekey", "api.addrs", "api.nokeyforsafeops", "api.secure",
-	"network.localServers.mainProxy", "network.connection.httpProxy"}
+// launcherOwned are the ZAP option prefixes the launcher sets itself: every
+// api.* key (the key, who may call the API, HTTPS, and switches such as
+// api.disablekey or api.autofillkey that would undo them) and the proxy
+// settings. Passing them as extra arguments would silently weaken or break
+// the configuration.
+var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy"}
 
+// checkExtraArgs refuses extra ZAP arguments that would undo what the
+// launcher or the image sets up. The add-on options make ZAP download
+// add-ons from the marketplace at start: unpinned code, and possibly the
+// active scan rules the image leaves out.
 func checkExtraArgs(args []string) error {
 	for i, a := range args {
-		switch a {
+		switch strings.ToLower(a) {
 		case "-host", "-port", "-dir", "-installdir", "-certload", "-session", "-newsession", "-configfile", "-cmd", "-daemon":
 			return fmt.Errorf("argument %s is set by the launcher and cannot be overridden", a)
+		case "-addoninstall", "-addoninstallall", "-addonuninstall", "-addonupdate":
+			return fmt.Errorf("argument %s is refused: the image's add-ons are pinned and checked at build time (addons.lock)", a)
 		case "-config":
-			if i+1 < len(args) {
-				for _, p := range launcherOwned {
-					if strings.HasPrefix(strings.TrimSpace(args[i+1]), p) {
-						return fmt.Errorf("-config %s: %s is set by the launcher (see the README for the environment variables)", args[i+1], p)
-					}
+			if i+1 >= len(args) {
+				return fmt.Errorf("-config needs key=value")
+			}
+			key := strings.ToLower(strings.TrimSpace(args[i+1]))
+			for _, p := range launcherOwned {
+				if strings.HasPrefix(key, strings.ToLower(p)) {
+					return fmt.Errorf("-config %s: %s options are set by the launcher (see the README for the environment variables)", args[i+1], strings.TrimSuffix(p, "."))
 				}
 			}
 		}
@@ -406,6 +417,12 @@ func LoadConfig(args []string, create bool) (*Config, error) {
 	}
 	if c.Guard, err = boolEnv("ZAP_EGRESS_GUARD", true); err != nil {
 		return nil, err
+	}
+	if c.PublicOnly, err = boolEnv("ZAP_EGRESS_PUBLIC_ONLY", false); err != nil {
+		return nil, err
+	}
+	if c.PublicOnly && !c.Guard {
+		return nil, fmt.Errorf("ZAP_EGRESS_PUBLIC_ONLY needs the egress guard (ZAP_EGRESS_GUARD=true)")
 	}
 	for _, item := range splitList(os.Getenv("ZAP_TLS_SKIP_VERIFY")) {
 		re, err := SkipVerifyRegex(item)

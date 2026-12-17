@@ -45,16 +45,26 @@ type Sink struct {
 	api    *zapapi.Client // nil: log only (scan-har)
 	stdout *json.Encoder  // scan-har output
 
-	mu       sync.Mutex
-	session  string
-	seen     map[string]bool
-	seenFile *os.File
-	out      *os.File
-	outSize  int64
-	queue    chan detect.Finding
-	dropped  int
-	raised   int
-	recorded int
+	mu      sync.Mutex
+	session string
+	seen    map[string]bool
+	perHost map[string]int // host + detector -> findings this session
+	capped  int            // findings left out by the limits below
+	full    bool
+	// perHostMax bounds what one detector records for one site in a session,
+	// and seenMax all findings of a session: a site chooses how many distinct
+	// findings its pages produce (3,000 small responses made 69,000), and
+	// each one is a line in findings.jsonl, an entry in memory and an alert
+	// queued for ZAP ahead of everyone else's.
+	perHostMax int
+	seenMax    int
+	seenFile   *os.File
+	out        *os.File
+	outSize    int64
+	queue      chan detect.Finding
+	dropped    int
+	raised     int
+	recorded   int
 }
 
 const (
@@ -64,7 +74,8 @@ const (
 )
 
 func NewSink(dir, prefix string, perMin int, api *zapapi.Client) *Sink {
-	return &Sink{dir: dir, prefix: prefix, perMin: perMin, api: api, seen: map[string]bool{}, queue: make(chan detect.Finding, queueLen)}
+	return &Sink{dir: dir, prefix: prefix, perMin: perMin, api: api, seen: map[string]bool{}, perHost: map[string]int{},
+		perHostMax: 200, seenMax: 200000, queue: make(chan detect.Finding, queueLen)}
 }
 
 func dedupeKey(f detect.Finding) string {
@@ -91,6 +102,8 @@ func (s *Sink) SetSession(session string) error {
 	}
 	s.session = session
 	s.seen = map[string]bool{}
+	s.perHost = map[string]int{}
+	s.full = false
 	if s.dir == "" {
 		return nil
 	}
@@ -141,13 +154,40 @@ func (s *Sink) rotate() {
 	os.Rename(p, p+".1")
 }
 
-// Emit records a finding once per session.
+// Emit records a finding once per session, within the limits per site and
+// per session.
 func (s *Sink) Emit(f detect.Finding) {
+	f.Scrub(nil) // findings that did not come through Set.Inspect (origins, enrichment)
 	k := dedupeKey(f)
 	s.mu.Lock()
 	if s.seen[k] {
 		s.mu.Unlock()
 		return
+	}
+	hk := f.Host + "\x00" + f.Detector
+	switch n := s.perHost[hk]; {
+	case len(s.seen) >= s.seenMax:
+		if !s.full {
+			s.full = true
+			log.Printf("findings: %d recorded in this session, the limit; further findings are counted, not recorded, until the session rotates", len(s.seen))
+		}
+		s.capped++
+		s.mu.Unlock()
+		return
+	case n > s.perHostMax:
+		s.capped++
+		s.mu.Unlock()
+		return
+	case n == s.perHostMax:
+		// The last one recorded for this site and detector says so.
+		s.perHost[hk]++
+		log.Printf("findings: %s reached %d %s findings in this session; further ones are counted, not recorded", detect.CleanText(f.Host), n, f.Detector)
+		f = detect.Finding{Detector: f.Detector, MessageID: f.MessageID, URL: f.URL, Host: f.Host, Key: "limit", Risk: detect.Info, Confidence: detect.ConfHigh,
+			Name:        "Finding Limit Reached",
+			Description: fmt.Sprintf("The %s detector recorded %d findings for this site in this session, the limit (SIDECAR_MAX_FINDINGS_PER_HOST). Further ones are not recorded or raised until the session rotates. A site that produces this many distinct findings may be doing so deliberately.", f.Detector, n)}
+		k = dedupeKey(f)
+	default:
+		s.perHost[hk]++
 	}
 	s.seen[k] = true
 	if s.seenFile != nil {
@@ -182,11 +222,12 @@ func (s *Sink) Emit(f detect.Finding) {
 	}
 }
 
-// Stats returns counters for the log.
+// Stats returns counters for the log. dropped counts findings that were not
+// raised in ZAP (the queue was full) or not recorded at all (the limits).
 func (s *Sink) Stats() (recorded, raised, dropped, queued int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.recorded, s.raised, s.dropped, len(s.queue)
+	return s.recorded, s.raised, s.dropped + s.capped, len(s.queue)
 }
 
 func (s *Sink) alertText(f detect.Finding) zapapi.NewAlert {

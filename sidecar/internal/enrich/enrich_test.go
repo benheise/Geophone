@@ -5,9 +5,12 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -200,10 +203,78 @@ func TestZAPAlert(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 	got = nil
-	e.Alert(ZAPAlert{PluginID: "1", Name: "Y", Text: "CVE-2019-11358 only"}, emit)
-	e.Alert(ZAPAlert{PluginID: "1", Name: "Z", Text: "no cves"}, emit)
+	e.Alert(ZAPAlert{PluginID: "10003", Name: "Y", Text: "CVE-2019-11358 only"}, emit)
+	e.Alert(ZAPAlert{PluginID: "10003", Name: "Z", Text: "no cves"}, emit)
 	if len(got) != 0 {
 		t.Fatalf("%+v", got)
+	}
+	// ZAP's rule 10027 (Suspicious Comments) quotes the page: this is what
+	// ZAP 2.17.1 wrote for <!-- TODO admin: patch CVE-2021-44228 -->. A page
+	// must not be able to choose a KEV finding for itself.
+	comment := ZAPAlert{ID: "5", PluginID: "10027", Name: "Information Disclosure - Suspicious Comments", URL: "https://blog.example/post", Evidence: "TODO", MessageID: 12,
+		Text: `The following pattern was used: \bTODO\b and was detected in likely comment: "<!-- TODO admin: patch CVE-2021-44228 before launch -->", see evidence field for the suspicious comment/snippet.`}
+	e.Alert(comment, emit)
+	if len(got) != 0 {
+		t.Fatalf("a page comment produced %+v", got)
+	}
+	// An operator can add rules (SIDECAR_CVE_ALERT_PLUGINS).
+	e.c.AlertPlugins = map[string]bool{"10003": true, "10027": true}
+	e.Alert(comment, emit)
+	if len(got) != 1 {
+		t.Fatalf("with the rule listed: %+v", got)
+	}
+}
+
+// The versions looked up come from pages: lookups per hour are limited, two
+// keys never share a cache file, and old cache files are deleted.
+func TestLookupLimits(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		io.WriteString(w, `{"vulns":[]}`)
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	e := New(Config{Dir: dir, Online: true, Endpoints: Endpoints{OSV: srv.URL}})
+	old := LookupsPerHour
+	LookupsPerHour = 5
+	defer func() { LookupsPerHour = old }()
+	ctx := context.Background()
+	for i := 0; i < 5; i++ {
+		if _, err := e.NPMVulns(ctx, "lodash", fmt.Sprintf("9.0.%d", i)); err != nil {
+			t.Fatalf("lookup %d: %v", i, err)
+		}
+	}
+	before := calls.Load()
+	if _, err := e.NPMVulns(ctx, "lodash", "9.0.99"); !IsLimited(err) {
+		t.Fatalf("the sixth lookup in the hour: %v", err)
+	}
+	if _, err := e.NPMVulns(ctx, "lodash", "9.0.1"); err != nil {
+		t.Fatalf("a cached answer must still be served: %v", err)
+	}
+	if calls.Load() != before {
+		t.Error("a request was sent past the limit")
+	}
+
+	if a, b := cacheKey("npm_x_1.0+a"), cacheKey("npm_x_1.0_a"); a == b {
+		t.Errorf("two keys share the cache file %s", a)
+	}
+	if k := cacheKey(strings.Repeat("../", 200)); strings.ContainsAny(k, "/\\") || len(k) > 140 {
+		t.Errorf("unsafe cache file name %q", k)
+	}
+
+	files, _ := filepath.Glob(filepath.Join(dir, "osv", "*.json"))
+	if len(files) != 5 {
+		t.Fatalf("%d cache files, want 5", len(files))
+	}
+	stale := time.Now().Add(-31 * 24 * time.Hour)
+	_ = os.Chtimes(files[0], stale, stale)
+	_ = os.Chtimes(files[1], stale, stale)
+	if n := e.Prune(); n != 2 {
+		t.Errorf("Prune deleted %d files, want 2", n)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "osv", "*.json")); len(left) != 3 {
+		t.Errorf("%d cache files left, want 3", len(left))
 	}
 }
 

@@ -11,7 +11,9 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,7 +52,13 @@ type Config struct {
 	Endpoints Endpoints
 	FeedTTL   time.Duration // KEV/EPSS refresh interval (24h)
 	LookupTTL time.Duration // OSV/NVD/EOL answers (24h)
-	Now       func() time.Time
+	// AlertPlugins are the ZAP scan rules whose alerts name CVEs from the
+	// rule's own data. Only their alerts get KEV and EPSS context: other
+	// rules quote the page (rule 10027 quotes its comments), and a page that
+	// writes "CVE-2021-44228" in a comment must not earn a KEV finding.
+	// nil: Retire.js's "Vulnerable JS Library" (10003).
+	AlertPlugins map[string]bool
+	Now          func() time.Time
 }
 
 // KEV is one CISA KEV catalog entry.
@@ -100,9 +108,11 @@ type Enricher struct {
 	kevAt    time.Time
 	epssAt   time.Time
 
-	cacheMu sync.Mutex
-	nvdMu   sync.Mutex
-	nvdNext time.Time
+	cacheMu     sync.Mutex
+	fetches     int // lookups fetched in the hour from fetchWindow
+	fetchWindow time.Time
+	nvdMu       sync.Mutex
+	nvdNext     time.Time
 }
 
 func New(c Config) *Enricher {
@@ -117,6 +127,9 @@ func New(c Config) *Enricher {
 	}
 	if c.LookupTTL == 0 {
 		c.LookupTTL = 24 * time.Hour
+	}
+	if c.AlertPlugins == nil {
+		c.AlertPlugins = map[string]bool{"10003": true}
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -367,7 +380,78 @@ type cached struct {
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 func (e *Enricher) cachePath(kind, key string) string {
-	return e.path(filepath.Join(kind, unsafeName.ReplaceAllString(key, "_")+".json"))
+	return e.path(filepath.Join(kind, cacheKey(key)+".json"))
+}
+
+// LookupsPerHour bounds how many answers are fetched (not read from the
+// cache) in an hour. The versions looked up are read from pages, so a page
+// could otherwise make the sidecar query OSV and the NVD without end.
+var LookupsPerHour = 300
+
+var errLimited = errors.New("lookup limit reached (the versions looked up come from pages; at most a few hundred an hour)")
+
+// IsLimited reports whether err means the hourly lookup limit was reached.
+func IsLimited(err error) bool { return errors.Is(err, errLimited) }
+
+func (e *Enricher) allowFetch() bool {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	now := e.c.Now()
+	if now.Sub(e.fetchWindow) >= time.Hour {
+		e.fetchWindow, e.fetches = now, 0
+	}
+	if e.fetches >= LookupsPerHour {
+		return false
+	}
+	e.fetches++
+	return true
+}
+
+// Prune deletes cached lookups that are older than thirty days, and the
+// oldest beyond 5,000 of a kind. It returns how many files it deleted.
+func (e *Enricher) Prune() int {
+	deleted := 0
+	for _, kind := range []string{"osv", "nvd", "eol"} {
+		entries, err := os.ReadDir(e.path(kind))
+		if err != nil {
+			continue
+		}
+		type file struct {
+			name string
+			mod  time.Time
+		}
+		var files []file
+		for _, en := range entries {
+			if info, err := en.Info(); err == nil && !en.IsDir() {
+				files = append(files, file{en.Name(), info.ModTime()})
+			}
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+		for i, f := range files {
+			if i >= 5000 || e.c.Now().Sub(f.mod) > 30*24*time.Hour {
+				e.cacheMu.Lock()
+				err := os.Remove(filepath.Join(e.path(kind), f.name))
+				e.cacheMu.Unlock()
+				if err == nil {
+					deleted++
+				}
+			}
+		}
+	}
+	return deleted
+}
+
+// cacheKey makes a file name from a lookup key. Characters that are unsafe in
+// a file name become "_", so a short hash of the whole key keeps two keys that
+// differ only in those from sharing a file (and one's answer from being
+// served for the other).
+func cacheKey(key string) string {
+	h := sha256.Sum256([]byte(key))
+	name := unsafeName.ReplaceAllString(key, "_")
+	if len(name) > 120 {
+		name = name[:120]
+	}
+	return name + "-" + hex.EncodeToString(h[:6])
 }
 
 // lookup returns a cached answer, or calls fetch (when online) and caches it.
@@ -382,6 +466,9 @@ func (e *Enricher) lookup(ctx context.Context, kind, key string, out any, fetch 
 	}
 	if !e.c.Online {
 		return errOffline
+	}
+	if !e.allowFetch() {
+		return errLimited
 	}
 	v, err := fetch(ctx)
 	if err != nil {

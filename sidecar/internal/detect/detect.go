@@ -5,6 +5,7 @@ package detect
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -45,6 +46,12 @@ type Message struct {
 	RespHeader http.Header
 	RespBody   []byte
 	MIME       string // response media type, lower case, no parameters
+
+	// Sensitive collects secret values detectors found in this message. They
+	// are removed from every finding about it before one is stored or
+	// raised (Finding.Scrub): a token in the query string would otherwise
+	// be kept in full in each finding's URL.
+	Sensitive []string
 }
 
 // Host is the scheme://host:port key used for per-site deduplication.
@@ -123,6 +130,56 @@ type Detector interface {
 // Base fills the fields every finding about m shares.
 func Base(detector string, m *Message, key string) Finding {
 	return Finding{Detector: detector, MessageID: m.ID, URL: m.URL.String(), Host: m.Host(), Key: key, Confidence: ConfMedium}
+}
+
+// Scrub prepares a finding for storage: it takes the user name and password
+// out of the URL, replaces every secret value in the text fields with
+// "[redacted]", and writes control characters as escapes (pages choose much of
+// this text, and it ends up in logs, terminals and reports).
+func (f *Finding) Scrub(secrets []string) {
+	if u, err := url.Parse(f.URL); err == nil && u.User != nil {
+		u.User = nil
+		f.URL = u.String()
+	}
+	fields := []*string{&f.URL, &f.Param, &f.Evidence, &f.Description, &f.OtherInfo}
+	for _, s := range secrets {
+		if len(s) < 6 {
+			continue // too short to tell from ordinary text
+		}
+		for _, p := range fields {
+			if strings.Contains(*p, s) {
+				*p = strings.ReplaceAll(*p, s, "[redacted]")
+			}
+			if e := url.QueryEscape(s); e != s && strings.Contains(*p, e) {
+				*p = strings.ReplaceAll(*p, e, "[redacted]")
+			}
+		}
+	}
+	for _, p := range fields[1:] {
+		*p = CleanText(*p)
+	}
+	f.Name = CleanText(f.Name)
+}
+
+// CleanText writes control characters other than newline and tab, and the
+// bidirectional override characters, as visible escapes.
+func CleanText(s string) string {
+	bad := func(r rune) bool {
+		return r < 0x20 && r != '\n' && r != '\t' || r >= 0x7f && r <= 0x9f ||
+			r >= 0x202a && r <= 0x202e || r >= 0x2066 && r <= 0x2069
+	}
+	if strings.IndexFunc(s, bad) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		if bad(r) {
+			fmt.Fprintf(&b, "\\u%04x", r)
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // Truncate shortens s for evidence fields.

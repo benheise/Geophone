@@ -774,7 +774,11 @@ _resolved: dict[str, bool] = {}
 def public_host(host: str) -> bool:
     """True when every address the name resolves to is public. Run before a
     visit and on every request the page makes, so a public name pointing at
-    your LAN (or a redirect to 192.168.x.x) can't make ZAP fetch from it."""
+    your LAN (or a redirect to 192.168.x.x) is not fetched. The answer is
+    this machine's resolver's, at this moment: ZAP resolves the name again
+    when it connects, and a hostile name can answer differently then. Run
+    the field-test ZAP with ZAP_EGRESS_PUBLIC_ONLY=true (README), whose guard
+    checks the address it actually connects to."""
     host = host.strip("[]").lower()
     if host in _resolved:
         return _resolved[host]
@@ -907,6 +911,8 @@ class Browser:
     names that don't resolve to public addresses are blocked, and so are
     methods other than GET and HEAD unless allow_posts."""
 
+    warned_ws = False
+
     def __init__(self, proxy: str, kind: str, headless: bool, timeout: int, settle: float,
                  allow_posts: bool, executable: str | None):
         try:
@@ -950,7 +956,23 @@ class Browser:
             else:
                 route.continue_()
 
+        # WebSockets do not pass through route(): without this a page could
+        # open ws://192.168.1.1/ through ZAP whatever guard() says.
+        def ws_guard(ws: Any) -> None:
+            host = urllib.parse.urlsplit(ws.url).hostname or ""
+            if host.lower() not in allow_private and not public_host(host):
+                blocked.append(f"non-public {host} (websocket)")
+                ws.close()
+            else:
+                ws.connect_to_server()
+
         ctx.route("**/*", guard)
+        if hasattr(ctx, "route_web_socket"):
+            ctx.route_web_socket("**/*", ws_guard)
+        elif not Browser.warned_ws:
+            Browser.warned_ws = True
+            log("warning: this Playwright cannot filter WebSockets (needs 1.48 or newer); "
+                "run ZAP with ZAP_EGRESS_PUBLIC_ONLY=true so it refuses private addresses itself")
         page = ctx.new_page()
         ctx.on("page", lambda p: p.close() if p != page else None)  # no pop-ups
         result: dict[str, Any] = {"error": None, "blocked": blocked, "answer": None, "title": ""}
