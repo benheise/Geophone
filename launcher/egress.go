@@ -292,11 +292,7 @@ func NewGuard(c *Config) (*Guard, error) {
 		}
 	}
 	g.proxy = &httputil.ReverseProxy{
-		Rewrite: func(pr *httputil.ProxyRequest) {
-			// The transport then asks for gzip itself and decodes it, so the
-			// decoded size is what the cap measures.
-			pr.Out.Header.Del("Accept-Encoding")
-		},
+		Rewrite:        rewriteOutbound,
 		Transport:      g,
 		FlushInterval:  -1,
 		ModifyResponse: g.checkResponse,
@@ -304,6 +300,36 @@ func NewGuard(c *Config) (*Guard, error) {
 		ErrorLog:       log.New(io.Discard, "", 0),
 	}
 	return g, nil
+}
+
+// rewriteOutbound prepares the request the guard sends to a site.
+func rewriteOutbound(pr *httputil.ProxyRequest) {
+	// The transport then asks for gzip itself and decodes it, so the
+	// decoded size is what the cap measures.
+	pr.Out.Header.Del("Accept-Encoding")
+	// ZAP names the port in every request it hands its upstream proxy, the
+	// default one included, and that would go out as "Host: example.com:80".
+	// A browser never sends the default port (RFC 9110, section 7.2), and
+	// applications that compare Host with their own address treat the two
+	// as different: WordPress answers such a request with a redirect to the
+	// same URL, without end.
+	pr.Out.Host = withoutDefaultPort(pr.Out.URL.Scheme, pr.Out.Host)
+}
+
+// withoutDefaultPort drops ":80" from an http authority and ":443" from an
+// https one. Any other port, and an IPv6 literal, is left as it is.
+func withoutDefaultPort(scheme, authority string) string {
+	host, port, err := net.SplitHostPort(authority)
+	if err != nil {
+		return authority
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return authority
 }
 
 // StartGuard listens on a random loopback port and serves until Close.

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -74,6 +75,41 @@ func caFile(t *testing.T, srv *httptest.Server) string {
 		t.Fatal(err)
 	}
 	return f
+}
+
+func TestOutboundHostHasNoDefaultPort(t *testing.T) {
+	for _, c := range []struct{ scheme, in, want string }{
+		{"http", "example.com:80", "example.com"},
+		{"https", "example.com:443", "example.com"},
+		{"http", "example.com", "example.com"},
+		{"http", "example.com:8080", "example.com:8080"},
+		{"http", "example.com:443", "example.com:443"}, // not the default for http
+		{"https", "example.com:80", "example.com:80"},
+		{"http", "[2001:db8::1]:80", "[2001:db8::1]"},
+		{"https", "[2001:db8::1]:8443", "[2001:db8::1]:8443"},
+		{"http", "10.0.0.7:80", "10.0.0.7"},
+	} {
+		if got := withoutDefaultPort(c.scheme, c.in); got != c.want {
+			t.Errorf("%s %s: got %q, want %q", c.scheme, c.in, got, c.want)
+		}
+	}
+	// As ZAP sends it: the port is in the request line, and Go takes Host from there.
+	in := httptest.NewRequest("GET", "http://wordpress.example:80/wp-login.php", nil)
+	if in.Host != "wordpress.example:80" {
+		t.Fatalf("test setup: inbound Host is %q", in.Host)
+	}
+	out := in.Clone(in.Context())
+	out.Header.Set("Accept-Encoding", "br")
+	rewriteOutbound(&httputil.ProxyRequest{In: in, Out: out})
+	if out.Host != "wordpress.example" {
+		t.Errorf("outbound Host is %q, want it without the default port", out.Host)
+	}
+	if out.URL.Host != "wordpress.example:80" {
+		t.Errorf("the address to connect to changed: %q", out.URL.Host)
+	}
+	if out.Header.Get("Accept-Encoding") != "" {
+		t.Error("Accept-Encoding was kept")
+	}
 }
 
 func TestGuardVerifiesOrigins(t *testing.T) {
