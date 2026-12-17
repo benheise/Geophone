@@ -40,6 +40,12 @@ type Config struct {
 	AlertsPerMin int
 	AlertPrefix  string
 	Heartbeat    string
+	// CVEPlugins are the ZAP scan rules whose alerts get KEV and EPSS
+	// context (enrich.Config.AlertPlugins; nil: Retire.js only).
+	CVEPlugins map[string]bool
+	// MaxPerHost caps the findings of one detector for one site in a
+	// session (0: the default).
+	MaxPerHost int
 }
 
 // AllDetectors lists every detector name, for SIDECAR_DETECTORS.
@@ -137,23 +143,31 @@ func Build(c *Config) (*Set, error) {
 		if c.DataDir != "" {
 			dir = filepath.Join(c.DataDir, "cache")
 		}
-		s.Enrich = enrich.New(enrich.Config{Dir: dir, Online: c.Online, NVDKey: c.NVDKey, UserAgent: "geophone-sidecar (+https://github.com/benheise/Geophone)"})
+		s.Enrich = enrich.New(enrich.Config{Dir: dir, Online: c.Online, NVDKey: c.NVDKey, AlertPlugins: c.CVEPlugins, UserAgent: "geophone-sidecar (+https://github.com/benheise/Geophone)"})
 	}
 	return s, nil
 }
 
 // Inspect runs the message detectors on m, isolating panics so one bad
 // detector or message can't stop the sidecar.
+// Inspect runs every detector over a message. Findings are passed on when
+// all detectors are done, with the secret values any of them found removed
+// (detect.Finding.Scrub): a token in the URL is in every finding's URL.
 func (s *Set) Inspect(ctx context.Context, m *detect.Message, emit detect.Emit) {
+	var found []detect.Finding
 	for _, d := range s.Message {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("detector %s panicked on message %d (%s): %v", d.Name(), m.ID, m.URL, r)
+					log.Printf("detector %s panicked on message %d (%s): %v", d.Name(), m.ID, m.Host(), r)
 				}
 			}()
-			d.Inspect(ctx, m, emit)
+			d.Inspect(ctx, m, func(f detect.Finding) { found = append(found, f) })
 		}()
+	}
+	for i := range found {
+		found[i].Scrub(m.Sensitive)
+		emit(found[i])
 	}
 }
 
@@ -214,7 +228,11 @@ type Runner struct {
 
 func New(c *Config, set *Set) *Runner {
 	api := zapapi.New(c.ZAPAddr, filepath.Join(c.ShareDir, "api-key"), filepath.Join(c.ShareDir, "zap-root-ca.crt"), c.MaxHAR)
-	return &Runner{c: c, api: api, set: set, sink: NewSink(c.DataDir, c.AlertPrefix, c.AlertsPerMin, api),
+	sink := NewSink(c.DataDir, c.AlertPrefix, c.AlertsPerMin, api)
+	if c.MaxPerHost > 0 {
+		sink.perHostMax = c.MaxPerHost
+	}
+	return &Runner{c: c, api: api, set: set, sink: sink,
 		hosts: map[string]hostMsg{}, enrichQ: make(chan detect.Finding, 2000)}
 }
 
@@ -252,27 +270,88 @@ func (r *Runner) enrichLoop(ctx context.Context) {
 	refresh()
 	t := time.NewTicker(6 * time.Hour)
 	defer t.Stop()
-	done := map[string]bool{}
+	gate := newEnrichGate()
+	limited := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 			refresh()
+			if n := r.set.Enrich.Prune(); n > 0 {
+				log.Printf("enrichment: %d old cached lookups deleted", n)
+			}
+			gate, limited = newEnrichGate(), false
 		case f := <-r.enrichQ:
-			k := f.Host + "|" + f.Key
-			if done[k] {
+			ok, over := gate.admit(f.Host, f.Key)
+			if over {
+				log.Printf("enrichment: %s showed more than %d component versions; no more are looked up for it for now", detect.CleanText(f.Host), enrichPerHost)
+			}
+			if !ok {
 				continue
 			}
-			done[k] = true
 			cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 			err := r.set.Enrich.Component(cctx, f, r.sink.Emit)
 			cancel()
-			if err != nil && !strings.Contains(err.Error(), "offline") {
+			switch {
+			case err == nil || strings.Contains(err.Error(), "offline"):
+			case enrich.IsLimited(err):
+				if !limited {
+					limited = true
+					log.Printf("enrichment: %v; more versions are looked up later", err)
+				}
+				gate.retry(f.Host, f.Key)
+			default:
 				log.Printf("enrichment: %v", err)
-				delete(done, k) // try again when it's seen next
+				gate.retry(f.Host, f.Key) // try again when it's seen next
 			}
 		}
+	}
+}
+
+// enrichPerHost is how many component versions of one site are looked up
+// between feed refreshes (six hours).
+var enrichPerHost = 40
+
+// enrichGate decides which technology findings are looked up. A page chooses
+// the versions it shows (a script URL is enough), and each new one is a
+// request to OSV or the NVD and a cache file. So a site gets enrichPerHost
+// versions looked up between feed refreshes; the enricher also limits
+// lookups per hour and deletes old cache files.
+type enrichGate struct {
+	done    map[string]bool
+	perHost map[string]int
+}
+
+func newEnrichGate() *enrichGate {
+	return &enrichGate{done: map[string]bool{}, perHost: map[string]int{}}
+}
+
+// admit reports whether to look the finding up, and whether its site has
+// just gone over the limit (to log it once).
+func (g *enrichGate) admit(host, key string) (ok, over bool) {
+	k := host + "|" + key
+	if g.done[k] {
+		return false, false
+	}
+	if g.perHost[host] >= enrichPerHost {
+		over = g.perHost[host] == enrichPerHost
+		g.perHost[host]++
+		return false, over
+	}
+	if len(g.done) >= 20000 {
+		g.done = map[string]bool{}
+	}
+	g.done[k] = true
+	g.perHost[host]++
+	return true, false
+}
+
+// retry forgets a lookup that failed, so it is tried when seen again.
+func (g *enrichGate) retry(host, key string) {
+	if g.done[host+"|"+key] {
+		delete(g.done, host+"|"+key)
+		g.perHost[host]--
 	}
 }
 
@@ -323,7 +402,7 @@ func (r *Runner) heartbeat() {
 	if time.Since(r.lastSummary) > 15*time.Minute {
 		rec, raised, dropped, queued := r.sink.Stats()
 		if r.messages > 0 || rec > 0 {
-			log.Printf("%d messages inspected, %d findings recorded, %d raised in ZAP, %d queued, %d not raised (queue full)", r.messages, rec, raised, queued, dropped)
+			log.Printf("%d messages inspected, %d findings recorded, %d raised in ZAP, %d queued, %d left out (alert queue full, or a per-site or session limit)", r.messages, rec, raised, queued, dropped)
 		}
 		r.lastSummary = time.Now()
 	}
@@ -402,6 +481,12 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 		r.mu.Lock()
 		r.hosts[m.Host()] = hostMsg{id: zid, url: m.URL.String()}
 		r.mu.Unlock()
+		// Before a large message, record that it was reached: if a detector
+		// exhausts memory on it, the restarted sidecar goes on with the next
+		// message instead of dying on this one again.
+		if len(m.RespBody) >= 128<<10 {
+			r.saveState()
+		}
 		r.set.Inspect(ctx, m, r.emit)
 	}
 	return nil
@@ -593,7 +678,7 @@ func ScanHAR(ctx context.Context, set *Set, path string, maxBody int, w io.Write
 		set.Inspect(ctx, m, func(f detect.Finding) {
 			sink.Emit(f)
 			if f.Detector == "tech" && set.Enrich != nil {
-				if err := set.Enrich.Component(ctx, f, sink.Emit); err != nil && !enrich.IsOffline(err) && !strings.Contains(err.Error(), "offline") {
+				if err := set.Enrich.Component(ctx, f, sink.Emit); err != nil && !enrich.IsOffline(err) && !enrich.IsLimited(err) && !strings.Contains(err.Error(), "offline") {
 					log.Printf("enrichment: %v", err)
 				}
 			}

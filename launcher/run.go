@@ -198,6 +198,9 @@ func Run(args []string) int {
 		_, extra, _ := rootPool(c.TLSCAFile)
 		logf("egress guard on %s: origin certificates verified (system roots + %d from ZAP_TLS_CA_FILE), %d host rule(s) not verified (ZAP_TLS_SKIP_VERIFY), responses capped at %d MiB each and %d MiB in flight",
 			g.Addr, extra, len(c.SkipVerify), c.MaxResponseMB, c.MaxInflightMB)
+		if c.PublicOnly {
+			logf("egress guard: ZAP_EGRESS_PUBLIC_ONLY is set: connections to private, loopback and link-local addresses are refused")
+		}
 		// The guard's own buffers are small; keep the Go heap from growing
 		// into the room the JVM needs.
 		debug.SetMemoryLimit(128 << 20)

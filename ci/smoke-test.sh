@@ -176,6 +176,8 @@ br=$(pcurl -w '\n%{http_code}' "http://$target:8080/br" 2>/dev/null || true)
 check "an unrequested Content-Encoding is refused (HTTP $(sed -n '$p' <<<"$br"))" bash -c '[[ $(sed -n "\$p" <<<"$1") == 502 ]] && grep -q "\"br\"" <<<"$1"' _ "$br"
 for _ in 1 2 3; do pcurl -o /dev/null "http://$target:8080/bomb" 2>/dev/null || true; done
 check "ZAP survives three 1 GiB gzip bombs (healthcheck)" bash -c 'docker exec "$1" /usr/bin/zap-launcher healthcheck >/dev/null && docker logs "$1" 2>&1 | grep -q "cut off a response"' _ "$main"
+python3 "$root/ci/ws-check.py" "$port" "ws://$target:8080/ws-big" >/dev/null 2>&1 || true
+check "ZAP survives a 1.5 GiB WebSocket frame: the guard closes it at the frame header" bash -c 'docker exec "$1" /usr/bin/zap-launcher healthcheck >/dev/null && docker logs "$1" 2>&1 | grep -q "closed a WebSocket from .*over the .* MiB limit"' _ "$main"
 check "WebSocket (ws://) through ZAP and the guard: $(python3 "$root/ci/ws-check.py" "$port" "ws://$target:8080/ws" 2>&1)" \
   python3 "$root/ci/ws-check.py" "$port" "ws://$target:8080/ws"
 check "WebSocket (wss://) through ZAP and the guard: $(python3 "$root/ci/ws-check.py" "$port" "wss://$target:8443/ws" "$tmp/ca.crt" 2>&1)" \

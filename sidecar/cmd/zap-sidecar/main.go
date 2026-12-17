@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -94,6 +95,19 @@ func config() (*runner.Config, error) {
 	if c.AlertsPerMin, err = envInt("SIDECAR_ALERTS_PER_MINUTE", 120, 1, 6000); err != nil {
 		return nil, err
 	}
+	if c.MaxPerHost, err = envInt("SIDECAR_MAX_FINDINGS_PER_HOST", 200, 10, 100000); err != nil {
+		return nil, err
+	}
+	c.CVEPlugins = map[string]bool{}
+	for _, id := range strings.Split(env("SIDECAR_CVE_ALERT_PLUGINS", "10003"), ",") {
+		if id = strings.TrimSpace(id); id == "" {
+			continue
+		}
+		if n, err := strconv.Atoi(id); err != nil || n <= 0 {
+			return nil, fmt.Errorf("SIDECAR_CVE_ALERT_PLUGINS: %q is not a ZAP scan rule ID", id)
+		}
+		c.CVEPlugins[id] = true
+	}
 	if d := strings.TrimSpace(env("SIDECAR_DETECTORS", "all")); d != "" && d != "all" {
 		c.Detectors, err = parseDetectors(d)
 		if err != nil {
@@ -161,9 +175,29 @@ func checkDirs(c *runner.Config) error {
 	return os.Remove(probe)
 }
 
+// limitMemory tells the Go runtime about the container's memory limit, so
+// it collects garbage harder as the limit nears instead of growing into it
+// and being killed. GOMEMLIMIT, when set, is left alone.
+func limitMemory() {
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return
+	}
+	for _, p := range []string{"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		if n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); err == nil && n >= 64<<20 && n < 1<<40 {
+			debug.SetMemoryLimit(n / 4 * 3)
+		}
+		return
+	}
+}
+
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("zap-sidecar: ")
+	limitMemory()
 	cmd := "run"
 	if len(os.Args) > 1 {
 		cmd = os.Args[1]

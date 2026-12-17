@@ -364,5 +364,84 @@ class Searching(unittest.TestCase):
         self.assertEqual(stats["excluded"], 1)
 
 
+class BrowserGuards(unittest.TestCase):
+    """The request filters visit() installs, driven with stand-ins for Playwright."""
+
+    def visit(self, allow_posts=False, allow_private=frozenset()):
+        handlers = {}
+
+        class Page:
+            def goto(self, url, wait_until=None): pass
+            def wait_for_timeout(self, ms): pass
+            def title(self): return "t"
+
+        class Ctx:
+            def set_default_navigation_timeout(self, ms): pass
+            def route(self, pattern, handler): handlers["http"] = handler
+            def route_web_socket(self, pattern, handler): handlers["ws"] = handler
+            def new_page(self): return Page()
+            def on(self, event, handler): pass
+            def close(self): pass
+
+        class Engine:
+            def new_context(self, **kw): return Ctx()
+
+        b = object.__new__(ff.Browser)
+        b.browser, b.timeout, b.settle, b.allow_posts = Engine(), 5, 0, allow_posts
+        with tempfile.TemporaryDirectory() as d:
+            result = b.visit(["http://8.8.8.8/"], Path(d) / "x.har", set(allow_private))
+        return handlers, result
+
+    @staticmethod
+    def route():
+        class Route:
+            did = None
+            def continue_(self): self.did = "continue"
+            def abort(self, reason): self.did = "abort"
+        return Route()
+
+    @staticmethod
+    def request(url, method="GET"):
+        return type("Request", (), {"url": url, "method": method})()
+
+    @staticmethod
+    def websocket(url):
+        class WS:
+            did = None
+            def __init__(self): self.url = url
+            def close(self): self.did = "close"
+            def connect_to_server(self): self.did = "connect"
+        return WS()
+
+    def test_http_requests(self):
+        handlers, result = self.visit()
+        for url, method, want in [("http://8.8.8.8/x", "GET", "continue"), ("http://8.8.8.8/x", "HEAD", "continue"),
+                                  ("http://8.8.8.8/x", "POST", "abort"), ("http://192.168.1.1/", "GET", "abort"),
+                                  ("http://127.0.0.1:8090/", "GET", "abort"), ("http://router.lan/", "GET", "abort"),
+                                  ("http://[::ffff:10.0.0.1]/", "GET", "abort"), ("http://2130706433/", "GET", "abort"),
+                                  ("data:text/plain,x", "GET", "continue")]:
+            r = self.route()
+            handlers["http"](r, self.request(url, method))
+            self.assertEqual(r.did, want, f"{method} {url}")
+        self.assertEqual(len(result["blocked"]), 6)
+
+    def test_websockets_are_filtered(self):
+        handlers, result = self.visit()
+        self.assertIn("ws", handlers, "no WebSocket filter installed")
+        for url, want in [("ws://192.168.1.1/", "close"), ("wss://printer.local/socket", "close"),
+                          ("ws://127.0.0.1:8090/", "close"), ("wss://8.8.8.8/live", "connect")]:
+            ws = self.websocket(url)
+            handlers["ws"](ws)
+            self.assertEqual(ws.did, want, url)
+        self.assertEqual(sum("websocket" in b for b in result["blocked"]), 3)
+
+    def test_listed_private_hosts_are_allowed(self):
+        handlers, _ = self.visit(allow_private={"192.168.1.1"})
+        r, ws = self.route(), self.websocket("ws://192.168.1.1/")
+        handlers["http"](r, self.request("http://192.168.1.1/"))
+        handlers["ws"](ws)
+        self.assertEqual((r.did, ws.did), ("continue", "connect"))
+
+
 if __name__ == "__main__":
     unittest.main()

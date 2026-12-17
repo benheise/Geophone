@@ -36,7 +36,7 @@ Removed add-ons include every browser and webdriver (`selenium`, `webdriverlinux
 
 - **Passive only.** ZAP runs headless with no breakpoints, so requests are never held. The passive scanner reads a copy of each message in the background, with the rule sets listed under [What it detects](#what-it-detects). The other pinned add-ons are alert filters, reports and WebSockets.
 - **HTTPS needs decryption.** To analyse HTTPS, ZAP terminates TLS and re-signs each site's certificate with its own root CA, which the browser must trust. Without that, ZAP sees only the hostname of each connection and passive rules have nothing to read. `ZAP_PASSTHROUGH` lists sites that are tunnelled untouched instead.
-- **Egress guard.** ZAP's own client accepts any certificate. The launcher therefore starts a small forward proxy on loopback and makes it ZAP's upstream proxy, so everything ZAP fetches goes through it. It checks each site's certificate chain, expiry and hostname against the system roots (plus `ZAP_TLS_CA_FILE`). It caps each response at `ZAP_MAX_RESPONSE_MB` after decoding, and all responses in flight at `ZAP_MAX_INFLIGHT_MB`. It asks sites for gzip only, decodes it, and refuses encodings it can't decode. It also drops hop-by-hop headers and uses HTTP/2 where the site offers it. See [Egress guard](#egress-guard).
+- **Egress guard.** ZAP's own client accepts any certificate. The launcher therefore starts a small forward proxy on loopback and makes it ZAP's upstream proxy, so everything ZAP fetches goes through it. It checks each site's certificate chain, expiry and hostname against the system roots (plus `ZAP_TLS_CA_FILE`). It caps each response at `ZAP_MAX_RESPONSE_MB` after decoding, and all responses in flight at `ZAP_MAX_INFLIGHT_MB`. It asks sites for gzip only, decodes it, and refuses encodings it can't decode. It applies the same cap to each WebSocket message a site sends, at the frame header, before ZAP reads it. It also drops hop-by-hop headers and uses HTTP/2 where the site offers it. See [Egress guard](#egress-guard).
 - **One port.** 8090 is both the HTTP proxy and ZAP's API. Through the proxy, `https://zap/` reaches the API, whatever host it runs on. The API answers over HTTPS only, so the key never crosses the network in plaintext.
 - **State in one volume** (`/home/zap`): the root CA and its private key, the API key, ZAP's settings, and the session database holding every request and response that went through the proxy.
 
@@ -73,14 +73,18 @@ Size limits, measured in this repository's tests:
 - **With the guard at 2 GB:** ZAP stayed up through three gzip bombs, eight concurrent bombs and 24 concurrent 30 MB downloads (peak 1.75 GiB).
 - **With the guard at 1 GB:** the same tests passed, with a peak of 945 MiB.
 
-Under such a flood, some requests fail rather than ZAP: responses beyond the in-flight budget wait, and ZAP's own 20-second upstream timeout drops the ones that wait too long.
+- **WebSockets without the guard's check:** ZAP allocates a frame's declared length when it reads the frame header. At 2 GB, one header declaring 1.5 GiB killed it after 12 MiB had arrived; so did a message sent as 1 MiB fragments, at about 340 MiB. The guard closes the connection before such a header reaches ZAP.
+
+Under such a flood, some requests fail rather than ZAP: responses beyond the in-flight budget wait, and ZAP's own 20-second upstream timeout drops the ones that wait too long. A page can't hold the budget by parking responses just under the cap: once another response has waited five seconds for room, the guard drops one that has stopped sending, or failing that the one holding the most, and logs it.
 
 - **Responses with a known length over the cap** get a clean 502 that names the limit.
 - **Responses of unknown length** (chunked, or gzip decoded on the fly) are cut off at the cap instead.
 
 Fetch large files outside the proxied container; ZAP buffers every response in memory to scan it.
 
-The guard does not restrict where ZAP may connect: anything the Pi can reach, the proxy can reach. `ZAP_EGRESS_GUARD=false` turns the guard off. The launcher then warns at every start, and ZAP is back to accepting any certificate.
+The guard sits between ZAP and the sites, so it limits what sites send. It does not see what the browser sends before ZAP does: a page's own script can still exhaust ZAP by sending a WebSocket frame of 1.5 GiB (measured: ZAP died after 30 MiB of it). ZAP restarts with its session intact; the fix belongs in ZAP.
+
+By default the guard does not restrict where ZAP may connect: anything the Pi can reach, the proxy can reach. `ZAP_EGRESS_PUBLIC_ONLY=true` makes it refuse private, loopback and link-local addresses, judged by the address it actually connects to, so a public name that resolves to your LAN is refused too; that suits a proxy used only for the internet, such as the [field-test](#field-testing-fingerprints) one. `ZAP_EGRESS_GUARD=false` turns the guard off. The launcher then warns at every start, and ZAP is back to accepting any certificate.
 
 ## Deploy on a Raspberry Pi (Portainer)
 
@@ -157,8 +161,8 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 | Detector | Finds | Risk |
 |---|---|---|
 | `tech` | Servers, frameworks, CMSs, JavaScript libraries, admin consoles, edge appliances and third-party services, with versions, from headers, cookies, meta tags, page titles, script and stylesheet URLs (including the version in jsDelivr, unpkg, cdnjs and Google CDN URLs) and content. Its own fingerprint database: 657 technologies, written for this project and not derived from Wappalyzer's GPL-3.0 data (see [Fingerprint database](#fingerprint-database)) | Info |
-| `enrich` | For each version found: known vulnerabilities from OSV (npm packages) or the NVD (by CPE), with CISA KEV and EPSS for each CVE, and end-of-life status from endoflife.date. Also adds KEV and EPSS context to ZAP's own alerts that name CVEs, Retire.js's included | KEV: High. Vulnerable component: High at EPSS ≥ 10% or CVSS ≥ 9, else Medium. End of life: Medium |
-| `secrets` | Credentials in responses and in URLs, with gitleaks' default rules (221 content patterns, with their entropy checks and allowlists). The value is never stored or sent to ZAP: alerts carry a redacted prefix and an HMAC fingerprint | High in a response, Medium in a URL, Low for gitleaks' generic rule |
+| `enrich` | For each version found: known vulnerabilities from OSV (npm packages) or the NVD (by CPE), with CISA KEV and EPSS for each CVE, and end-of-life status from endoflife.date. Also adds KEV and EPSS context to the CVEs in ZAP's Retire.js alerts (rule 10003). Other rules' alerts are left alone, because they quote the page: a comment that names a CVE must not earn the page a KEV finding (`SIDECAR_CVE_ALERT_PLUGINS` adds rules) | KEV: High. Vulnerable component: High at EPSS ≥ 10% or CVSS ≥ 9, else Medium. End of life: Medium |
+| `secrets` | Credentials in responses and in URLs, with gitleaks' default rules (221 content patterns, with their entropy checks and allowlists). The value is never stored or sent to ZAP: alerts carry a redacted prefix and an HMAC fingerprint, and a secret found in a message is replaced with `[redacted]` in the URL and text of every finding about that message. A response is scanned for at most 3 seconds; if that runs out, an Info finding says the scan was incomplete | High in a response, Medium in a URL, Low for gitleaks' generic rule |
 | `exposure` | OpenAPI/Swagger documents, GraphQL introspection, source maps (served or referenced), phpinfo, the Werkzeug debugger, Django/Laravel/Rails debug pages, Spring Boot Actuator, `.git`, `.env`, Apache server-status, nginx stub_status, Prometheus metrics, backup files | Werkzeug, `.git` and `.env`: High. Others Low to Medium |
 | `jwt` | Tokens with `alg: none` or no signature, key-source headers (`jku`, `x5u`, `jwk`), path characters in `kid`, no expiry or a long life, tokens in URLs, sensitive claims | High to Low |
 | `oauth` | Implicit flow, missing `state` and PKCE, `plain` PKCE, HTTP redirect URIs, tokens in URLs | Medium to Low |
@@ -168,7 +172,7 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 | `cdn` | The CDN, WAF or cloud provider in front of each site, from the address the guard connected to (ProjectDiscovery cdncheck's ranges) or its CNAME | Info |
 | `takeover` | A provider's "unclaimed resource" page on a host whose CNAME points at that provider (can-i-take-over-xyz fingerprints). Needs DNS, so it is off when offline | High |
 | `refs` | Cloud storage buckets (S3, GCS, Azure, DigitalOcean, Firebase) and internal hostnames named in pages and scripts; Azure SAS URLs | Info, Low, Medium |
-| `js-endpoints` | Paths and URLs a script refers to, read from its syntax tree, so concatenated and template-literal paths (`/api/orders/{var}/lines`) are found | Info |
+| `js-endpoints` | Paths and URLs a script refers to, read from its syntax tree, so concatenated and template-literal paths (`/api/orders/{var}/lines`) are found. Scripts over 256 KiB are not parsed (a syntax tree can take 200 times the script's size): their quoted paths and URLs are still listed, without the joined ones | Info |
 | `favicon` | Each site's favicon hash in Shodan's format (`http.favicon.hash:`), to find other hosts running the same thing | Info |
 | `params` | Parameters named like redirect, URL-fetch, file and command inputs, worth a manual look | Info |
 
@@ -183,6 +187,8 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 | `SIDECAR_DETECTORS` | `all` | A list (`tech,secrets,exposure`) or exclusions (`-params,-js-endpoints`). Unknown names are refused. |
 | `SIDECAR_ALERT_PREFIX` | `Sidecar: ` | Put in front of each alert name. |
 | `SIDECAR_ALERTS_PER_MINUTE` | `120` | Rate at which findings become ZAP alerts. The rest wait in a queue of 5,000; every finding is in `findings.jsonl` either way. |
+| `SIDECAR_MAX_FINDINGS_PER_HOST` | `200` | Findings one detector records for one site in a session (10–100000). The last one says the limit was reached; further ones are counted in the log only. |
+| `SIDECAR_CVE_ALERT_PLUGINS` | `10003` | ZAP scan rules whose alerts get KEV and EPSS context. List only rules that take their CVEs from their own data, not from the page. |
 | `SIDECAR_NVD_API_KEY_FILE` | unset | File holding an NVD API key. Without one, NVD lookups are spaced 6 s apart. |
 | `SIDECAR_POLL_SECONDS` | `3` | How often to look for new messages. |
 | `SIDECAR_MAX_BODY_MB` | `4` | How much of each response the detectors read. |
@@ -232,6 +238,8 @@ docker run --rm -v "$PWD/site.har:/in.har:ro" ghcr.io/benheise/geophone-sidecar:
 - The NVD's matching can over- or under-report for a product; OSV is used instead for npm packages because it matches package versions exactly.
 - `cors` sees only the origins your browser sends. A reflected cross-site origin may be an allow-listed partner, so that alert has Low confidence until you repeat the request with an unrelated `Origin`.
 - `js-endpoints` and `params` are leads for manual testing, not vulnerabilities.
+- Sites choose much of what the detectors read, so each has a bound: 200 findings per detector, site and session (200,000 per session in all); 40 component versions per site looked up between feed refreshes, and 300 lookups an hour in all; cached lookups deleted after 30 days. A site that hits a bound gets a log line, and for findings an Info finding.
+- Text from pages is stored with control characters written as escapes. ZAP's Markdown and JSON reports do not escape `<` and `>` in alert text (its HTML report does), for its own alerts as for the sidecar's: treat those two formats as untrusted input wherever they are rendered.
 - Online, the sidecar tells OSV, the NVD and endoflife.date which components and versions you came across, and resolves the hostnames you visit.
 - Data it bundles, pinned by SHA-256 in `sidecar/data.lock`: gitleaks' rules (MIT), cdncheck's ranges (MIT), can-i-take-over-xyz's fingerprints (CC BY 4.0). Attribution and licences are in `/usr/share/zap-sidecar/` (`NOTICE`, `licenses/`).
 
@@ -260,13 +268,14 @@ How a host was identified decides what its result proves:
 ```sh
 docker run -d --rm --name zap-field -p 127.0.0.1:8090:8090 \
   -e ZAP_SESSION=none -e ZAP_API_ALLOW=127.0.0.1 \
+  -e ZAP_EGRESS_PUBLIC_ONLY=true \
   -e 'ZAP_TLS_SKIP_VERIFY=re:^[0-9.]+$' \
   ghcr.io/benheise/geophone:latest
 ```
 
 Verify the image first with `scripts/verify-image.sh`, as for the Pi.
 
-Appliances found by address present self-signed certificates, which the egress guard refuses. `ZAP_TLS_SKIP_VERIFY` here skips the check for IP addresses only; names are still verified (one with a bad certificate counts as unreachable), and the size limits stay. Keep 8090 on both sides. Don't point the script at your everyday instance: the guard there refuses those hosts, and the session would fill with third-party traffic.
+Appliances found by address present self-signed certificates, which the egress guard refuses. `ZAP_TLS_SKIP_VERIFY` here skips the check for IP addresses only; names are still verified (one with a bad certificate counts as unreachable), and the size limits stay. `ZAP_EGRESS_PUBLIC_ONLY` makes the guard refuse private addresses itself; leave it out only for `visit --targets` runs against your own LAN hosts. Keep 8090 on both sides. Don't point the script at your everyday instance: the guard there refuses those hosts, and the session would fill with third-party traffic.
 
 **Running it**, from the repository root:
 
@@ -283,7 +292,7 @@ A run visits up to `--max-hosts` (40) hosts and `--per-tech` (4) per technology.
 
 `fieldtest/` is git-ignored: its results, HARs, cache and report name third-party hosts, so keep them to yourself. `fingerprints/field.json` holds only per-technology counts, the versions seen and which engines and oracles confirmed them. `fpcheck lint` requires basis `field` to have at least two confirmed hosts and no false positives there. Third-party pages never go into the corpus.
 
-**Safeguards.** The browser only reads. It sends GET and HEAD only (anything else is blocked unless `--allow-posts`), fills in no forms, and uses no credentials. It opens the page the engine found plus at most two paths taken from `url` rules or `field-queries.json`. Each host gets a fresh browser context; pop-ups are closed, downloads refused and service workers blocked; it waits 3 seconds between hosts. Requests to names that resolve to non-public addresses are blocked, so a public page can't steer ZAP onto your network (the egress guard doesn't restrict destinations). Never visited: government and military names (`.gov`, `.mil` and national equivalents), organizations matching `--exclude-org`, the US DoD's /8 networks, hosts tagged as honeypots, urlscan pages with a malicious verdict, and anything in `fieldtest/exclude.txt` (domains, addresses and CIDR ranges, one per line). `--include-gov` lifts the government exclusions.
+**Safeguards.** The browser only reads. It sends GET and HEAD only (anything else is blocked unless `--allow-posts`), fills in no forms, and uses no credentials. It opens the page the engine found plus at most two paths taken from `url` rules or `field-queries.json`. Each host gets a fresh browser context; pop-ups are closed, downloads refused and service workers blocked; it waits 3 seconds between hosts. Requests and WebSockets to names that resolve to non-public addresses are blocked in the browser, so a public page can't steer ZAP onto your network. That check uses this machine's resolver; a name can answer differently when ZAP connects, which is why the field-test ZAP above runs with `ZAP_EGRESS_PUBLIC_ONLY=true`: its guard checks the address it connects to. Never visited: government and military names (`.gov`, `.mil` and national equivalents), organizations matching `--exclude-org`, the US DoD's /8 networks, hosts tagged as honeypots, urlscan pages with a malicious verdict, and anything in `fieldtest/exclude.txt` (domains, addresses and CIDR ranges, one per line). `--include-gov` lifts the government exclusions.
 
 This still visits hosts you don't own. They are public pages that search engines have already fetched, and the script only views them. Even so, check the engines' terms and your employer's policy, and run it from your own connection, not a work network or VPN. Pages can carry hostile script; the browser profile is fresh each time, but a VM is better still.
 
@@ -299,10 +308,11 @@ The engine clients follow each API's documentation and are tested against record
 | `ZAP_API_HTTPS` | `true` | The API answers over HTTPS only (ZAP's `api.secure`); the launcher's own calls use HTTPS on loopback and check ZAP's certificate. `false` restores plain HTTP. |
 | `ZAP_PASSTHROUGH` | empty | Sites not to decrypt or record. A domain covers itself and its subdomains on any port; `re:<regex>` is matched against `host:port`. HTTPS to them is tunnelled untouched; plain HTTP is forwarded but kept out of the session (ZAP's "exclude from proxy" list, re-applied at every start and session change). Separate entries with commas or spaces. |
 | `ZAP_EGRESS_GUARD` | `true` | Route ZAP's outbound traffic through the egress guard. `false` makes ZAP connect directly, without certificate checks or size limits. |
+| `ZAP_EGRESS_PUBLIC_ONLY` | `false` | The guard refuses connections to addresses that are not public (private, loopback, link-local, carrier-grade NAT, and IPv4 addresses of those kinds carried in IPv6). Leave it off to browse LAN sites through the proxy. |
 | `ZAP_TLS_CA_FILE` | unset | PEM file of extra CA certificates the guard trusts, on top of the system roots. |
 | `ZAP_TLS_SKIP_VERIFY` | empty | Hosts whose certificates the guard does not check: domains (with subdomains), IP addresses, `re:<regex>` on the host name. |
-| `ZAP_MAX_RESPONSE_MB` | `32` | Largest response the guard passes to ZAP, after decoding (1–1024). |
-| `ZAP_MAX_INFLIGHT_MB` | an eighth of the memory limit, 64–1024 (256 at 2 GB) | All responses the guard is passing at once. Beyond it, responses wait (the oldest always proceeds). At least `ZAP_MAX_RESPONSE_MB`. |
+| `ZAP_MAX_RESPONSE_MB` | `32` | Largest response the guard passes to ZAP, after decoding (1–1024). Also the largest WebSocket message from a site. |
+| `ZAP_MAX_INFLIGHT_MB` | an eighth of the memory limit, 64–1024 (256 at 2 GB) | All responses and unfinished WebSocket messages the guard is passing at once. Beyond it, responses wait (the oldest that holds anything always proceeds), and after five seconds of waiting the guard drops a stalled one, or the largest, to make room. At least `ZAP_MAX_RESPONSE_MB`. |
 | `ZAP_PSCAN_DISABLE` | `10094,90005` | Passive rule IDs to switch off at every start (commas or spaces). Empty switches nothing off; rules already off stay off until re-enabled through the API (`/JSON/pscan/action/enableScanners/?ids=...`). Rule IDs are listed by `/JSON/pscan/view/scanners/`. Technology Detection isn't in that list; to drop it, remove it from `addons.lock` and rebuild. |
 | `ZAP_SESSION` | `passive` | Base name of the persistent session in `/home/zap/session`. `none` gives a fresh, temporary session on every start. |
 | `ZAP_SESSION_ROTATE` | `weekly` | `off`, `daily`, `weekly` (ISO week) or `monthly`. The period is appended to the name (`passive-2026-W49`); when it changes, the launcher switches ZAP to a new session through the API. |
@@ -315,7 +325,7 @@ The engine clients follow each API's documentation and are tested against record
 
 `regex` entries are checked with Go's RE2 syntax before use, which is a subset of the Java syntax ZAP applies, and must not contain commas or spaces.
 
-Further ZAP options can be passed as the container command, after `run`, for example `command: ["run", "-config", "pscans.maxAlertsPerRule=10"]`. The launcher refuses options it controls (`api.*` keys, `network.connection.httpProxy.*`, `-host`, `-port`, `-dir`, `-session` and similar) rather than let them silently weaken the setup. Settings changed through the API (alert filters, passive rule thresholds) are saved in the volume when ZAP shuts down cleanly.
+Further ZAP options can be passed as the container command, after `run`, for example `command: ["run", "-config", "pscans.maxAlertsPerRule=10"]`. The launcher refuses options it controls (every `api.*` key, `network.connection.httpProxy.*`, `network.localServers.mainProxy.*`, `-host`, `-port`, `-dir`, `-session` and similar) rather than let them silently weaken the setup. It also refuses `-addoninstall`, `-addoninstallall`, `-addonuninstall` and `-addonupdate`: they make ZAP download add-ons at start, which are not pinned or checked, and could bring in the active scan rules the image leaves out. Settings changed through the API (alert filters, passive rule thresholds) are saved in the volume when ZAP shuts down cleanly.
 
 The launcher fails closed. It stops the container with a message saying what to fix on any of these:
 
@@ -419,7 +429,7 @@ The smoke test (`ci/smoke-test.sh`) needs no internet. It starts a local target 
 - the API: refused without the key; refused, even with the key, for a client outside `ZAP_API_ALLOW`;
 - the API over HTTPS only (plaintext refused even with the key); the launcher's warnings about the default allowlist and an environment-variable key;
 - the root CA export (2-year validity), and that ZAP serves the same CA;
-- the egress guard: self-signed, wrong-name and expired certificates refused with the reason; a `ZAP_TLS_SKIP_VERIFY` host and a `ZAP_TLS_CA_FILE` CA accepted; HTTP/2 to the origin; hop-by-hop headers dropped; a 64 MiB response and an unrequested encoding refused; three 1 GiB gzip bombs survived; WebSockets (ws and wss) through ZAP and the guard;
+- the egress guard: self-signed, wrong-name and expired certificates refused with the reason; a `ZAP_TLS_SKIP_VERIFY` host and a `ZAP_TLS_CA_FILE` CA accepted; HTTP/2 to the origin; hop-by-hop headers dropped; a 64 MiB response and an unrequested encoding refused; three 1 GiB gzip bombs survived; a WebSocket frame declaring 1.5 GiB closed at its header; WebSockets (ws and wss) through ZAP and the guard;
 - plain HTTP to a pass-through site forwarded but not recorded;
 - session rotation: the week's session opened, and old sessions pruned to `ZAP_SESSION_KEEP` on restart;
 - proxying: HTTP; HTTPS intercepted and trusted through the exported CA; HTTP/2 fallback; a pass-through host left untouched;
@@ -462,7 +472,7 @@ scripts/verify-image.sh ghcr.io/benheise/geophone:latest ./attestations
 scripts/verify-image.sh ghcr.io/benheise/geophone-sidecar:latest ./attestations-sidecar
 ```
 
-This checks the keyless signature on the index and each platform, the SBOM and vulnerability attestations, and the GitHub build provenance (needs `gh`, logged in). It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path (for the sidecar, the repository without `-sidecar`), and rejects provenance from self-hosted runners. Signatures record the repository as GitHub spells it, so the script checks `ghcr.io/benheise/geophone` against `benheise/Geophone`, and images published before the rename against `benheise/zap-hardened`. For a fork, set `GITHUB_REPOSITORY` to its exact `owner/name`. With a directory argument, it writes each platform's verified SBOM and vulnerability report there. It needs docker (buildx), cosign 3.x and jq. On the Pi, a wrapper that runs the cosign image works.
+This checks the keyless signature on the index and each platform, the SBOM and vulnerability attestations, and the GitHub build provenance (needs `gh`, logged in). Without `gh` the script fails instead of passing with that check left out; `SKIP_PROVENANCE=1` leaves it out on purpose, and the last line then says so. A tag is resolved once and everything is then checked by digest. It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path (for the sidecar, the repository without `-sidecar`), and rejects provenance from self-hosted runners. Signatures record the repository as GitHub spells it, so the script checks `ghcr.io/benheise/geophone` against `benheise/Geophone`, and images published before the rename against `benheise/zap-hardened`. For a fork, set `GITHUB_REPOSITORY` to its exact `owner/name`. With a directory argument, it writes each platform's verified SBOM and vulnerability report there. It needs docker (buildx), cosign 3.x and jq. On the Pi, a wrapper that runs the cosign image works.
 
 ### Setting up the repository
 
@@ -493,6 +503,8 @@ The scanners run as digest-pinned containers, so local results match CI.
 ## Caveats
 
 - **The egress guard is this repository's code in the TLS path.** It uses only Go's standard library (`crypto/tls`, `net/http/httputil`). Unit tests and the smoke test cover bad certificates, size limits and WebSockets, but report problems here.
+- **The guard passes only WebSocket upgrades, without extensions.** Another protocol after a 101, or a WebSocket extension the server chose (ZAP offers none), gets a 502: the guard could not tell how large a message is.
+- **A page can still exhaust ZAP from the browser side** by sending a huge WebSocket frame; see [Egress guard](#egress-guard). ZAP restarts and the session survives.
 - **ZAP sometimes drops a WebSocket frame** sent the instant the handshake completes, with or without the guard: 19 of 30 immediate sends were echoed through the published image without the guard. The smoke test waits 0.3 s after the handshake. This is ZAP's behaviour, not the guard's.
 - **The Netty replacement is a deviation from upstream.** The network add-on runs with Netty modules it wasn't released with. They are patch releases of the same 4.1 line, and the smoke test exercises HTTP, HTTPS interception and pass-through through them, but report problems here first, not to ZAP.
 - **Not yet run on the Pi itself.** CI builds and smoke-tests arm64 on a native GitHub runner before anything is published, and that passed from the first run; a run on the Pi is still to come.

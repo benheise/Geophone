@@ -7,7 +7,8 @@
 # For the multi-platform index and each platform image, checks:
 #   - a keyless cosign signature made by this repository's build workflow
 #   - SPDX SBOM and vulnerability-report attestations from that workflow
-#   - GitHub build provenance on the index (needs gh; skipped with a warning)
+#   - GitHub build provenance on the index, from a GitHub-hosted runner (needs
+#     gh; without it the script fails, unless SKIP_PROVENANCE=1)
 # With OUTDIR, the verified SBOM and vulnerability report for each platform
 # are written there.
 #
@@ -19,6 +20,9 @@
 #                      published before the rename (ghcr.io/benheise/
 #                      zap-hardened, -sidecar) against benheise/zap-hardened.
 #   WORKFLOW_REF       ref the workflow ran on (default: refs/heads/main)
+#   SKIP_PROVENANCE    set to 1 to leave out the build provenance check
+#                      (signatures and attestations are still checked); the
+#                      last line then says so
 #   COSIGN_KEY         verify with a public key instead (testing only)
 #   COSIGN_IGNORE_TLOG set to 1 to skip transparency-log checks (testing only)
 #
@@ -56,9 +60,15 @@ else
   echo "trust: $identity"
 fi
 
-raw=$(docker buildx imagetools inspect "$ref" --raw)
+# Resolve the tag once; everything after that is read and checked by digest,
+# so a tag that moves between two lookups cannot have one image's platforms
+# checked under another image's digest.
 index=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -r '.digest')
 [[ "$index" == sha256:* ]] || { echo "verify-image.sh: could not resolve $ref" >&2; exit 1; }
+if [[ "$ref" == *@sha256:* && "${ref##*@}" != "$index" ]]; then
+  echo "verify-image.sh: $ref resolved to $index" >&2; exit 1
+fi
+raw=$(docker buildx imagetools inspect "$repo_path@$index" --raw)
 echo "image: $repo_path@$index"
 
 mapfile -t platforms < <(jq -r '.manifests[]?
@@ -67,6 +77,7 @@ mapfile -t platforms < <(jq -r '.manifests[]?
 [[ ${#platforms[@]} -gt 0 ]] || { echo "verify-image.sh: $ref is not a multi-platform index" >&2; exit 1; }
 
 failures=0
+skipped=""
 ok=0
 check() { # description command... ; sets ok=1 on success, never aborts
   local what=$1; shift
@@ -85,12 +96,19 @@ echo "index"
 check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$index"
 if [[ -n "${COSIGN_KEY:-}" ]]; then
   echo "  skip  build provenance (key mode)"
+elif [[ "${SKIP_PROVENANCE:-}" == 1 ]]; then
+  echo "  skip  build provenance (SKIP_PROVENANCE=1)"
+  skipped=" except build provenance, which was not checked (SKIP_PROVENANCE=1)"
 elif command -v gh >/dev/null; then
   check "GitHub build provenance" gh attestation verify "oci://$repo_path@$index" \
     --repo "$gh_repo" --signer-workflow "${gh_repo}/.github/workflows/build.yml" --source-ref "$workflow_ref" \
     --deny-self-hosted-runners
 else
-  echo "  warn  build provenance not checked (install gh)"
+  # Not a warning: this is the check that ties the image to a GitHub-hosted
+  # run of this repository's workflow, and a result that says "passed" must
+  # not leave it out silently.
+  echo "  FAIL  GitHub build provenance: gh is not installed (install it, or set SKIP_PROVENANCE=1 to leave this check out)"
+  failures=$((failures + 1))
 fi
 
 [[ -n "$outdir" ]] && mkdir -p "$outdir"
@@ -118,4 +136,4 @@ for entry in "${platforms[@]}"; do
 done
 
 if (( failures )); then echo "verify-image.sh: $failures check(s) failed"; exit 1; fi
-echo "verify-image.sh: all checks passed"
+echo "verify-image.sh: all checks passed$skipped"

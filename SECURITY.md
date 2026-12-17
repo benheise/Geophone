@@ -33,9 +33,12 @@ applying, so every waiver is revisited.
   one, so a bad certificate becomes an error page instead of a padlock.
   Hosts listed in `ZAP_TLS_SKIP_VERIFY` are not checked, and with
   `ZAP_EGRESS_GUARD=false` nothing is.
-- **Memory.** The guard caps each response and all responses in flight, so a
-  page cannot crash ZAP with a large or compressed response. Under a flood,
-  requests fail instead.
+- **Memory.** The guard caps each response, each WebSocket message a site
+  sends, and all of them in flight, so a site cannot crash ZAP with a large
+  or compressed response or a huge WebSocket frame. Under a flood, requests
+  fail instead. The guard does not see what the browser sends before ZAP
+  does: a page's script can still exhaust ZAP by sending a huge WebSocket
+  frame from the browser. ZAP restarts with its session intact.
 - **The API key** crosses the network only inside TLS (`https://zap/`). It
   is a master key: it reads every captured request and can reconfigure ZAP,
   including its upstream proxy and root CA.
@@ -52,7 +55,14 @@ applying, so every waiver is revisited.
   sidecar, can drive ZAP's API. The share volume never holds the CA's private
   key. The sidecar reads every response ZAP recorded; it stores findings,
   never captured traffic, and stores secrets only as a redacted prefix and an
-  HMAC fingerprint keyed by `/data/hmac.key`.
+  HMAC fingerprint keyed by `/data/hmac.key`. A secret it finds in a message
+  is also taken out of the URL and text of every finding about that message,
+  and user names and passwords are taken out of URLs. Findings keep the rest
+  of the URL, query string included, as ZAP's own session does.
+- **What sites can make the sidecar do** is bounded: findings per site,
+  version lookups per site and per hour, time spent scanning one response,
+  and the size of script it parses. Only ZAP's Retire.js alerts get KEV and
+  EPSS context, so a page cannot earn itself a KEV finding by naming a CVE.
 - **The sidecar's outbound requests.** Online (the default), it downloads the
   CISA KEV catalog and EPSS scores, sends component names and versions to
   OSV, the NVD and endoflife.date, and resolves the CNAMEs of sites you

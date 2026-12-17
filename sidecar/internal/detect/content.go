@@ -275,6 +275,7 @@ var cloudRefs = []struct {
 var (
 	// Only in URLs: minified code is full of "e.local" and "t.internal".
 	internalHostRe = regexp.MustCompile(`\b(?:https?|wss?|ftp)://(?:[^/@\s"'<>]+@)?((?:[a-z0-9-]+\.)+(?:internal|local|corp|lan|intranet|localdomain|home\.arpa))(?::\d{2,5})?\b`)
+	userinfoRe     = regexp.MustCompile(`://[^/@\s"'<>]+@`) // user:password@ in a URL: never evidence
 	sasRe          = regexp.MustCompile(`https://[a-z0-9]{3,24}\.(?:blob|file|queue|table|dfs)\.core\.windows\.net/[^\s"'<>]*\bsig=[A-Za-z0-9%+/=]{20,}`)
 )
 
@@ -306,7 +307,7 @@ func (d ReferencesDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		f := Base(d.Name(), m, "internal:"+host)
 		f.Name = "Internal Hostname Referenced"
 		f.Risk = Low
-		f.Evidence = mm[0]
+		f.Evidence = userinfoRe.ReplaceAllString(mm[0], "://")
 		f.Description = fmt.Sprintf("The response names the internal host %q, which reveals internal naming and network layout.", host)
 		f.Solution = "Keep internal hostnames out of client-side code and responses."
 		f.CWE = 200
@@ -377,17 +378,37 @@ func (c *literalCollector) Enter(n js.INode) js.IVisitor {
 
 func (c *literalCollector) Exit(js.INode) {}
 
-// ExtractEndpoints parses a script and returns the endpoint-like strings in it.
+// ParseMax is the largest script that is parsed into a syntax tree. The tree
+// of a hostile script can take 200 times the script's size (a 4 MiB object
+// literal of shorthand properties took 880 MiB here, and killed the sidecar
+// at its 384 MiB limit on every restart). Larger scripts are read with
+// stringLiteralRe instead, which finds quoted paths and URLs but does not
+// join concatenations or templates.
+var ParseMax = 256 << 10
+
+// stringLiteralRe matches a quoted path or URL: the same strings the syntax
+// tree gives, without the concatenations.
+var stringLiteralRe = regexp.MustCompile("[\"'`]((?:/|https?://)[^\"'`\\s\\\\<>]{2,300})[\"'`]")
+
+// ExtractEndpoints returns the endpoint-like strings in a script.
 func ExtractEndpoints(src []byte) ([]string, error) {
-	tree, err := js.Parse(parse.NewInputBytes(src), js.Options{})
-	if err != nil {
-		return nil, err
+	var found []string
+	if len(src) > ParseMax {
+		for _, m := range stringLiteralRe.FindAllSubmatch(src, 20000) {
+			found = append(found, string(m[1]))
+		}
+	} else {
+		tree, err := js.Parse(parse.NewInputBytes(src), js.Options{})
+		if err != nil {
+			return nil, err
+		}
+		c := &literalCollector{}
+		js.Walk(c, tree)
+		found = c.out
 	}
-	c := &literalCollector{}
-	js.Walk(c, tree)
 	seen := map[string]bool{}
 	var out []string
-	for _, s := range c.out {
+	for _, s := range found {
 		s = strings.TrimSpace(s)
 		if len(s) < 3 || len(s) > 300 || s == "/{var}" || strings.HasPrefix(s, "//") || strings.Contains(s, " ") {
 			continue

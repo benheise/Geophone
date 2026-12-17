@@ -17,6 +17,13 @@ today=$(date -u +%F)
 for f in trivy.json grype.json; do
   [[ -s "$out/$f" ]] || { echo "gate.sh: missing $out/$f" >&2; exit 2; }
 done
+# A report that isn't a scanner's report must fail the gate, not pass it with
+# nothing found: a truncated file, an error message, or JSON of another shape.
+jq -e '(.SchemaVersion | type == "number") and (.ArtifactName | type == "string")
+       and ((.Results // []) | type == "array")' "$out/trivy.json" >/dev/null 2>&1 \
+  || { echo "gate.sh: $out/trivy.json is not a Trivy report" >&2; exit 2; }
+jq -e '(.matches | type == "array") and (.descriptor.name == "grype")' "$out/grype.json" >/dev/null 2>&1 \
+  || { echo "gate.sh: $out/grype.json is not a Grype report" >&2; exit 2; }
 
 # Allowlist: "ID YYYY-MM-DD reason...". Expired or malformed lines don't apply.
 declare -A allowed=()
@@ -35,6 +42,7 @@ fi
 
 # One line per fixable HIGH/CRITICAL finding: tool|id|aliases|severity|package|installed|fixed
 fixable=$(
+  set -e # a failing jq must fail the gate; without this only the last command counts
   jq -r '.Results[]?.Vulnerabilities[]?
     | select(.Severity == "HIGH" or .Severity == "CRITICAL")
     | select((.FixedVersion // "") != "")

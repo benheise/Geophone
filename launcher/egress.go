@@ -12,14 +12,17 @@ package main
 //   - It caps every response at ZAP_MAX_RESPONSE_MB after decoding, so neither
 //     a large download nor a compression bomb can exhaust ZAP's heap. It asks
 //     origins for gzip only and decodes it here; encodings it cannot decode
-//     are refused rather than passed to ZAP.
+//     are refused rather than passed to ZAP. WebSocket messages from origins
+//     get the same cap, applied at the frame header (wsLimiter).
 //   - It is a clean HTTP client: hop-by-hop headers are dropped, HTTP/2 is
 //     used where the origin offers it.
 //
 // ZAP accepts any certificate from its upstream proxy, so the guard presents
 // one ephemeral self-signed certificate, generated in memory at start. Its
-// key never touches disk. The guard does not restrict destinations: anything
-// ZAP may reach, it may reach (the proxy is meant for the LAN as well).
+// key never touches disk. By default the guard does not restrict
+// destinations: anything ZAP may reach, it may reach (the proxy is meant for
+// the LAN as well). ZAP_EGRESS_PUBLIC_ONLY refuses addresses that are not
+// public (publicOnly).
 
 import (
 	"bufio"
@@ -43,10 +46,12 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/http/httputil"
+	"net/netip"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -89,58 +94,159 @@ var (
 // guard gives up on it.
 var budgetWait = time.Minute
 
+// stallGrace is how long a response waits for in-flight room before the guard
+// drops the response that made the least progress in that time. Without it, a
+// page could fill the budget with responses that stop just under the cap and
+// then trickle, and every other site's responses would wait out budgetWait
+// and fail for as long as the page stayed open.
+var stallGrace = 5 * time.Second
+
+// holder is one response (or WebSocket connection) the budget accounts for.
+type holder struct {
+	held    int64
+	mark    int64  // held when the current wait began
+	host    string // for the log
+	cancel  func() // aborts it; nil: cannot be dropped
+	waiting bool   // blocked in acquire: it has bytes to pass and no room
+	evicted bool
+}
+
 // budget bounds the bytes of all responses the guard is still passing to
 // ZAP. ZAP holds each response in memory until it is complete, so this bounds
 // what a page can make ZAP buffer at once, however many requests it opens:
 // responses beyond the budget wait instead of piling up. The oldest active
-// response may always continue, so streams that each hold part of the budget
-// cannot wait on one another for ever; the overshoot is at most one response.
+// response that holds anything may always continue, so streams that each hold
+// part of the budget cannot wait on one another for ever; the overshoot is at
+// most one response. When something has waited stallGrace, one holder is
+// dropped to make room (see stalledLocked).
 type budget struct {
-	mu     sync.Mutex
-	used   int64
-	max    int64
-	wake   chan struct{}
-	next   uint64
-	active map[uint64]struct{}
+	mu      sync.Mutex
+	used    int64
+	max     int64
+	wake    chan struct{}
+	next    uint64
+	active  map[uint64]*holder
+	waiters int
+	sampled time.Time // when the holders' marks were taken; zero: no wait in progress
 }
 
 func newBudget(max int64) *budget {
-	return &budget{max: max, wake: make(chan struct{}), active: map[uint64]struct{}{}}
+	return &budget{max: max, wake: make(chan struct{}), active: map[uint64]*holder{}}
 }
 
 // register starts accounting for one response and returns its ticket.
-func (b *budget) register() uint64 {
+// cancel aborts the response; the budget calls it to drop a stalled one.
+func (b *budget) register(host string, cancel func()) uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.next++
-	b.active[b.next] = struct{}{}
+	b.active[b.next] = &holder{host: host, cancel: cancel}
 	return b.next
 }
 
+// oldestLocked returns the oldest response that holds part of the budget.
+// One that holds nothing (an idle WebSocket) blocks nobody and gets no
+// privilege.
 func (b *budget) oldestLocked() uint64 {
 	var min uint64
-	for id := range b.active {
-		if min == 0 || id < min {
+	for id, h := range b.active {
+		if h.held > 0 && (min == 0 || id < min) {
 			min = id
 		}
 	}
 	return min
 }
 
+// markLocked records what every holder holds now, to measure progress from.
+func (b *budget) markLocked() {
+	for _, h := range b.active {
+		h.mark = h.held
+	}
+	b.sampled = time.Now()
+}
+
+// stalledLocked picks the holder to drop for a waiter. Idle holders come
+// first: they passed nothing since the marks were taken and are not waiting
+// for room themselves, so the origin has stopped sending. Otherwise the one
+// holding the most, which frees the most room and is what a page that parks
+// responses just under the cap looks like. The oldest holder is only dropped
+// when idle (it never waits, so it is either moving or stalled).
+func (b *budget) stalledLocked(waiter uint64) *holder {
+	oldest := b.oldestLocked()
+	idle := func(h *holder) bool { return !h.waiting && h.held == h.mark }
+	var pick *holder
+	for id, h := range b.active {
+		if id == waiter || h.evicted || h.cancel == nil || h.held == 0 || id == oldest && !idle(h) {
+			continue
+		}
+		if pick == nil || idle(h) && !idle(pick) || idle(h) == idle(pick) && h.held > pick.held {
+			pick = h
+		}
+	}
+	return pick
+}
+
+// acquire accounts n more bytes to a response, waiting for room if the
+// budget is full. It returns false when the response should be aborted: no
+// room after budgetWait, or the response was dropped to make room.
 func (b *budget) acquire(id uint64, n int64) bool {
 	deadline := time.Now().Add(budgetWait)
+	waiting := false
+	defer func() {
+		if waiting {
+			b.mu.Lock()
+			if h := b.active[id]; h != nil {
+				h.waiting = false
+			}
+			b.waiters--
+			if b.waiters == 0 {
+				b.sampled = time.Time{}
+			}
+			b.mu.Unlock()
+		}
+	}()
 	for {
 		b.mu.Lock()
+		h := b.active[id]
+		if h == nil || h.evicted {
+			b.mu.Unlock()
+			return false
+		}
 		if b.used+n <= b.max || id == b.oldestLocked() {
 			b.used += n
+			h.held += n
 			b.mu.Unlock()
 			return true
 		}
+		if !waiting {
+			waiting = true
+			h.waiting = true
+			b.waiters++
+		}
+		if b.sampled.IsZero() {
+			b.markLocked()
+		}
+		var drop *holder
+		grace := stallGrace - time.Since(b.sampled)
+		if grace <= 0 {
+			if drop = b.stalledLocked(id); drop != nil {
+				drop.evicted = true
+			}
+			b.markLocked()
+			grace = stallGrace
+		}
 		wake := b.wake
 		b.mu.Unlock()
+		if drop != nil {
+			logf("egress guard: dropped a response from %s to make room: others had waited %s for ZAP_MAX_INFLIGHT_MB", drop.host, stallGrace)
+			drop.cancel()
+		}
 		left := time.Until(deadline)
 		if left <= 0 {
 			return false
+		}
+		if grace < left {
+			left = grace
 		}
 		t := time.NewTimer(left)
 		select {
@@ -151,13 +257,31 @@ func (b *budget) acquire(id uint64, n int64) bool {
 	}
 }
 
-// done ends accounting for a response and frees what it held.
-func (b *budget) done(id uint64, held int64) {
+// release frees n bytes a response no longer makes ZAP hold (a WebSocket
+// message that is complete) without ending its accounting.
+func (b *budget) release(id uint64, n int64) {
 	b.mu.Lock()
-	delete(b.active, id)
-	b.used -= held
-	close(b.wake)
-	b.wake = make(chan struct{})
+	if h := b.active[id]; h != nil {
+		if n > h.held {
+			n = h.held
+		}
+		h.held -= n
+		b.used -= n
+		close(b.wake)
+		b.wake = make(chan struct{})
+	}
+	b.mu.Unlock()
+}
+
+// done ends accounting for a response and frees what it held.
+func (b *budget) done(id uint64) {
+	b.mu.Lock()
+	if h := b.active[id]; h != nil {
+		delete(b.active, id)
+		b.used -= h.held
+		close(b.wake)
+		b.wake = make(chan struct{})
+	}
 	b.mu.Unlock()
 }
 
@@ -246,8 +370,65 @@ func guardCert() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
 }
 
-func newTransport(pool *x509.CertPool, skipVerify bool) *http.Transport {
+// publicOnly is a net.Dialer Control function: it refuses a connection to an
+// address that is not public. It sees the address actually dialled, after
+// name resolution, so a name that resolves to a private address (or changes
+// its answer between a check and the connection) is refused too.
+func publicOnly(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || !publicAddr(ip) {
+		return &refusal{fmt.Sprintf("the destination address %s is not a public address, and ZAP_EGRESS_PUBLIC_ONLY is set.", host)}
+	}
+	return nil
+}
+
+var nonPublic = func() []netip.Prefix {
+	var out []netip.Prefix
+	for _, p := range []string{
+		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "198.18.0.0/15",
+		"198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4",
+		"64:ff9b:1::/48", "100::/64", "2001::/23", "2001:db8::/32", "fec0::/10",
+	} {
+		out = append(out, netip.MustParsePrefix(p))
+	}
+	return out
+}()
+
+// publicAddr reports whether ip is a globally routable unicast address. An
+// IPv4 address carried inside an IPv6 one (IPv4-mapped, NAT64, 6to4) is
+// judged as that IPv4 address.
+func publicAddr(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	if ip.Is6() {
+		b := ip.As16()
+		switch {
+		case netip.MustParsePrefix("64:ff9b::/96").Contains(ip):
+			return publicAddr(netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}))
+		case netip.MustParsePrefix("2002::/16").Contains(ip):
+			return publicAddr(netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}))
+		}
+	}
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsPrivate() || ip.IsMulticast() ||
+		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	for _, p := range nonPublic {
+		if p.Contains(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func newTransport(pool *x509.CertPool, skipVerify, public bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}
+	if public {
+		dialer.Control = publicOnly
+	}
 	return &http.Transport{
 		Proxy:                  nil,
 		DialContext:            dialer.DialContext,
@@ -279,8 +460,8 @@ func NewGuard(c *Config) (*Guard, error) {
 	g := &Guard{
 		maxBody:  int64(c.MaxResponseMB) << 20,
 		inflight: newBudget(int64(c.MaxInflightMB) << 20),
-		verified: newTransport(pool, false),
-		insecure: newTransport(pool, true),
+		verified: newTransport(pool, false, c.PublicOnly),
+		insecure: newTransport(pool, true, c.PublicOnly),
 		cert:     cert,
 	}
 	for _, re := range c.SkipVerify {
@@ -307,6 +488,10 @@ func rewriteOutbound(pr *httputil.ProxyRequest) {
 	// The transport then asks for gzip itself and decodes it, so the
 	// decoded size is what the cap measures.
 	pr.Out.Header.Del("Accept-Encoding")
+	// No WebSocket extensions (ZAP offers none; this keeps it so): with
+	// permessage-deflate a frame's length says nothing about what it
+	// inflates to.
+	pr.Out.Header.Del("Sec-WebSocket-Extensions")
 	// ZAP names the port in every request it hands its upstream proxy, the
 	// default one included, and that would go out as "Host: example.com:80".
 	// A browser never sends the default port (RFC 9110, section 7.2), and
@@ -482,13 +667,16 @@ func (g *Guard) serveTunnel(w http.ResponseWriter, r *http.Request) {
 // transport left encoded, so the cap always counts decoded bytes.
 func (g *Guard) checkResponse(resp *http.Response) error {
 	if resp.StatusCode == http.StatusSwitchingProtocols {
-		return nil
+		return g.checkUpgrade(resp)
 	}
 	if resp.Request != nil && resp.Request.Method == http.MethodHead ||
 		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified {
 		return nil
 	}
-	enc := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	// Every Content-Encoding header counts, not only the first: with
+	// "identity" then "gzip" the body is gzip, and passing it on as it is
+	// would cap its encoded size, not what it decodes to.
+	enc := strings.ToLower(strings.TrimSpace(strings.Join(resp.Header.Values("Content-Encoding"), ",")))
 	switch enc {
 	case "", "identity":
 		if resp.ContentLength > g.maxBody {
@@ -523,7 +711,34 @@ func (g *Guard) checkResponse(resp *http.Response) error {
 		resp.Body.Close()
 		return &refusal{fmt.Sprintf("the server sent Content-Encoding %q, which was not requested and which the guard cannot decode to check its size.", enc)}
 	}
-	resp.Body = &capReader{rc: resp.Body, left: g.maxBody, host: hostOf(resp.Request), budget: g.inflight, ticket: g.inflight.register()}
+	body := resp.Body
+	resp.Body = &capReader{rc: body, left: g.maxBody, host: hostOf(resp.Request), budget: g.inflight,
+		ticket: g.inflight.register(hostOf(resp.Request), func() { body.Close() })}
+	return nil
+}
+
+// checkUpgrade handles a 101. Only WebSocket is passed on, through wsLimiter:
+// ZAP allocates a frame's declared length as soon as it reads the frame
+// header, and joins the fragments of a message in memory, so one frame header
+// is enough to exhaust its heap unless the guard checks frames first.
+func (g *Guard) checkUpgrade(resp *http.Response) error {
+	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") {
+		resp.Body.Close()
+		return &refusal{fmt.Sprintf("the server switched protocols to %q, which the guard cannot check; only WebSocket is passed on.", resp.Header.Get("Upgrade"))}
+	}
+	if resp.Header.Get("Sec-WebSocket-Extensions") != "" {
+		resp.Body.Close()
+		return &refusal{"the server chose a WebSocket extension that was not offered; with one, the guard cannot tell how large a message is."}
+	}
+	rwc, ok := resp.Body.(io.ReadWriteCloser)
+	if !ok {
+		resp.Body.Close()
+		return &refusal{"the WebSocket connection could not be taken over."}
+	}
+	host := hostOf(resp.Request)
+	l := &wsLimiter{ReadWriteCloser: rwc, host: host, max: g.maxBody, budget: g.inflight}
+	l.ticket = g.inflight.register(host, func() { rwc.Close() })
+	resp.Body = l
 	return nil
 }
 
@@ -591,7 +806,6 @@ type capReader struct {
 	exceeded bool
 	budget   *budget
 	ticket   uint64
-	held     int64
 	once     sync.Once
 }
 
@@ -614,7 +828,6 @@ func (c *capReader) Read(p []byte) (int, error) {
 			logf("egress guard: gave up on a response from %s: %v", c.host, errBusy)
 			return 0, errBusy
 		}
-		c.held += int64(n)
 	}
 	c.left -= int64(n)
 	return n, err
@@ -623,10 +836,161 @@ func (c *capReader) Read(p []byte) (int, error) {
 func (c *capReader) Close() error {
 	c.once.Do(func() {
 		if c.budget != nil {
-			c.budget.done(c.ticket, c.held)
+			c.budget.done(c.ticket)
 		}
 	})
 	return c.rc.Close()
+}
+
+// wsLimiter checks the WebSocket frames a server sends before ZAP reads them.
+// It refuses a frame, by closing the connection before the frame's header is
+// passed on, when the frame or the message it continues is larger than
+// ZAP_MAX_RESPONSE_MB. A data frame's declared length is counted against the
+// in-flight budget from its header (that is when ZAP allocates it) until its
+// message is complete. What ZAP sends to the server passes unchanged.
+type wsLimiter struct {
+	io.ReadWriteCloser
+	host   string
+	max    int64
+	budget *budget
+	ticket uint64
+
+	hdr     []byte // header bytes of the frame being read, not yet passed on
+	payload int64  // payload bytes of the current frame still to come
+	fin     bool   // the current frame ends its message
+	control bool   // the current frame is a control frame
+	msg     int64  // declared bytes of the data message in progress
+	out     []byte // checked bytes not yet returned
+	buf     []byte
+	err     error
+	once    sync.Once
+}
+
+// wsHeaderLen returns the full length of a frame header from its first two
+// bytes.
+func wsHeaderLen(b0, b1 byte) int {
+	n := 2
+	switch b1 & 0x7f {
+	case 126:
+		n += 2
+	case 127:
+		n += 8
+	}
+	if b1&0x80 != 0 {
+		n += 4
+	}
+	return n
+}
+
+func (l *wsLimiter) refuse(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	logf("egress guard: closed a WebSocket from %s: %s", l.host, msg)
+	l.err = errors.New("WebSocket closed by the egress guard: " + msg)
+}
+
+// endMessage frees what a finished data message held.
+func (l *wsLimiter) endMessage() {
+	if !l.control && l.fin {
+		l.budget.release(l.ticket, l.msg)
+		l.msg = 0
+	}
+}
+
+// header checks a complete frame header and queues it to be passed on.
+func (l *wsLimiter) header() {
+	b0, b1 := l.hdr[0], l.hdr[1]
+	var n uint64
+	switch b1 & 0x7f {
+	case 126:
+		n = uint64(l.hdr[2])<<8 | uint64(l.hdr[3])
+	case 127:
+		for _, c := range l.hdr[2:10] {
+			n = n<<8 | uint64(c)
+		}
+	default:
+		n = uint64(b1 & 0x7f)
+	}
+	l.fin, l.control = b0&0x80 != 0, b0&0x08 != 0
+	switch {
+	case b0&0x70 != 0:
+		l.refuse("a frame uses an extension that was not negotiated")
+		return
+	case l.control && (n > 125 || !l.fin):
+		l.refuse("malformed control frame")
+		return
+	case n > uint64(l.max) || !l.control && int64(n) > l.max-l.msg:
+		l.refuse("a message is over the %d MiB limit (ZAP_MAX_RESPONSE_MB)", l.max>>20)
+		return
+	}
+	if !l.control && n > 0 {
+		if !l.budget.acquire(l.ticket, int64(n)) {
+			l.refuse("%v", errBusy)
+			return
+		}
+		l.msg += int64(n)
+	}
+	l.payload = int64(n)
+	l.out = append(l.out, l.hdr...)
+	l.hdr = l.hdr[:0]
+	if l.payload == 0 {
+		l.endMessage()
+	}
+}
+
+// feed checks bytes from the server and queues what may be passed on.
+func (l *wsLimiter) feed(p []byte) {
+	for len(p) > 0 && l.err == nil {
+		if l.payload > 0 {
+			n := int64(len(p))
+			if n > l.payload {
+				n = l.payload
+			}
+			l.out = append(l.out, p[:n]...)
+			p = p[n:]
+			if l.payload -= n; l.payload == 0 {
+				l.endMessage()
+			}
+			continue
+		}
+		need := 2
+		if len(l.hdr) >= 2 {
+			need = wsHeaderLen(l.hdr[0], l.hdr[1])
+		}
+		take := need - len(l.hdr)
+		if take > len(p) {
+			take = len(p)
+		}
+		l.hdr = append(l.hdr, p[:take]...)
+		p = p[take:]
+		if len(l.hdr) >= 2 && len(l.hdr) == wsHeaderLen(l.hdr[0], l.hdr[1]) {
+			l.header()
+		}
+	}
+}
+
+func (l *wsLimiter) Read(p []byte) (int, error) {
+	for len(l.out) == 0 {
+		if l.err != nil {
+			return 0, l.err
+		}
+		if len(l.buf) < len(p) {
+			l.buf = make([]byte, len(p))
+		}
+		l.out = l.out[:0]
+		n, err := l.ReadWriteCloser.Read(l.buf[:len(p)])
+		l.feed(l.buf[:n])
+		if err != nil && l.err == nil {
+			l.err = err
+		}
+	}
+	n := copy(p, l.out)
+	l.out = l.out[n:]
+	return n, nil
+}
+
+func (l *wsLimiter) Close() error {
+	l.once.Do(func() { l.budget.done(l.ticket) })
+	return l.ReadWriteCloser.Close()
 }
 
 type decodedBody struct {

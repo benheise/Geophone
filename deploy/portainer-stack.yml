@@ -67,7 +67,10 @@ services:
       #   ZAP_TLS_CA_FILE      extra CA to trust (internal PKI), mounted read-only
       #   ZAP_TLS_SKIP_VERIFY  hosts not to verify (lab devices with self-signed
       #                        certificates), e.g. "portainer.lan,192.168.1.20"
-      #   ZAP_MAX_RESPONSE_MB  per-response cap after decoding (default 32)
+      #   ZAP_MAX_RESPONSE_MB  per-response cap after decoding (default 32);
+      #                        also caps each WebSocket message from a site
+      #   ZAP_EGRESS_PUBLIC_ONLY  "true" refuses private and loopback
+      #                        addresses; leave unset to browse LAN sites
       ZAP_TLS_SKIP_VERIFY: ""
       # Passive rules switched off at every start: Base64 Disclosure (noisy)
       # and Fetch Metadata Request Headers (checks the browser, not the site).
