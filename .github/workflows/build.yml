@@ -67,7 +67,7 @@ jobs:
           docker run --rm -i "$HADOLINT_IMAGE" hadolint - < sidecar/Dockerfile
 
       - name: shellcheck
-        run: shellcheck -S warning ci/*.sh scripts/*.sh
+        run: shellcheck -S warning ci/*.sh scripts/*.sh deploy/*.sh
 
       - name: Launcher, sidecar and test target vet and tests
         run: >-
@@ -79,6 +79,9 @@ jobs:
 
       - name: Vulnerability gate tests
         run: ci/test-gate.sh
+
+      - name: Updater tests
+        run: ci/test-update.sh
 
       - name: actionlint
         run: >-
