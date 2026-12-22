@@ -7,8 +7,8 @@
 # For the multi-platform index and each platform image, checks:
 #   - a keyless cosign signature made by this repository's build workflow
 #   - SPDX SBOM and vulnerability-report attestations from that workflow
-#   - GitHub build provenance on the index, from a GitHub-hosted runner (needs
-#     gh; without it the script fails, unless SKIP_PROVENANCE=1)
+#   - GitHub build provenance on the index, from a GitHub-hosted runner: with
+#     gh when it is installed and logged in, else with cosign
 # With OUTDIR, the verified SBOM and vulnerability report for each platform
 # are written there.
 #
@@ -92,6 +92,12 @@ predicate() { # type digest -> verified predicate JSON on stdout
     | jq -s -c 'map(.payload | @base64d | fromjson) | last | .predicate'
 }
 
+provenance() { # digest
+  predicate slsaprovenance1 "$1" | jq -e --arg repo "https://github.com/$gh_repo" --arg ref "$workflow_ref" '
+    .buildDefinition.externalParameters.workflow == {ref: $ref, repository: $repo, path: ".github/workflows/build.yml"}
+    and .buildDefinition.internalParameters.github.runner_environment == "github-hosted"'
+}
+
 echo "index"
 check "cosign signature" cosign verify "${trust[@]}" "$repo_path@$index"
 if [[ -n "${COSIGN_KEY:-}" ]]; then
@@ -99,16 +105,15 @@ if [[ -n "${COSIGN_KEY:-}" ]]; then
 elif [[ "${SKIP_PROVENANCE:-}" == 1 ]]; then
   echo "  skip  build provenance (SKIP_PROVENANCE=1)"
   skipped=" except build provenance, which was not checked (SKIP_PROVENANCE=1)"
-elif command -v gh >/dev/null; then
-  check "GitHub build provenance" gh attestation verify "oci://$repo_path@$index" \
+elif command -v gh >/dev/null && gh auth status >/dev/null 2>&1; then
+  check "GitHub build provenance (gh)" gh attestation verify "oci://$repo_path@$index" \
     --repo "$gh_repo" --signer-workflow "${gh_repo}/.github/workflows/build.yml" --source-ref "$workflow_ref" \
     --deny-self-hosted-runners
 else
-  # Not a warning: this is the check that ties the image to a GitHub-hosted
-  # run of this repository's workflow, and a result that says "passed" must
-  # not leave it out silently.
-  echo "  FAIL  GitHub build provenance: gh is not installed (install it, or set SKIP_PROVENANCE=1 to leave this check out)"
-  failures=$((failures + 1))
+  # The same attestation from the registry, checked by cosign. cosign checks
+  # the signature, the workflow and the ref; the rest is read from the signed
+  # statement.
+  check "GitHub build provenance (cosign)" provenance "$index"
 fi
 
 [[ -n "$outdir" ]] && mkdir -p "$outdir"

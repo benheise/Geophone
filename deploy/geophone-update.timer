@@ -1,0 +1,13 @@
+[Unit]
+Description=Nightly check for new Geophone images
+
+[Timer]
+# The proxy is down for a minute or two while the containers are replaced.
+# An hour after pihole-hardened's default (04:30), so a Pi that runs both does
+# not lose DNS in the middle of this one.
+OnCalendar=*-*-* 05:30
+RandomizedDelaySec=30m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

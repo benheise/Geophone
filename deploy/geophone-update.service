@@ -1,0 +1,38 @@
+[Unit]
+Description=Verify and install the newest Geophone images
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+# A failed run (verification, pre-check, or a rollback) is sent to NOTIFY_URL
+OnFailure=geophone-update-notify.service
+
+[Service]
+Type=oneshot
+Environment=GEOPHONE_DIR=/opt/geophone
+# cosign keeps its Sigstore trust root, and docker its buildx state, in $HOME
+Environment=HOME=/var/lib/geophone-update
+StateDirectory=geophone-update
+ExecStart=/opt/geophone/update.sh
+# Verification, two pulls, a switch and, if it fails, the switch back
+TimeoutStartSec=60min
+
+# The script needs the Docker socket, its own directory and the network
+ProtectSystem=strict
+ReadWritePaths=/opt/geophone
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=

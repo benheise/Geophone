@@ -107,7 +107,7 @@ By default the guard does not restrict where ZAP may connect: anything the Pi ca
 
 The stack publishes 8090 on every interface of the Pi. The proxy has no authentication: anyone who can reach the port can browse through it and reach whatever the Pi can reach, including other containers' published ports. Bind it to the Pi's LAN address (`"192.168.1.3:8090:8090"`) or firewall it. Keep the same port number on both sides; ZAP uses the port to tell requests for its API apart from requests to forward.
 
-To update: verify the new digest, paste it into the stack's Editor tab, and Update the stack. The volume keeps the CA, so browsers keep trusting the proxy.
+To update: verify the new digest, paste it into the stack's Editor tab, and Update the stack. The volume keeps the CA, so browsers keep trusting the proxy. Or let the machine do it: see [Automatic updates](#automatic-updates).
 
 **Upgrading from an image before the egress guard (2026-12-06):**
 
@@ -115,6 +115,50 @@ To update: verify the new digest, paste it into the stack's Editor tab, and Upda
 - **Session:** a weekly session starts (`passive-2026-W49`, and so on). The old `passive` session stays in the volume untouched, and the launcher logs that it is there. Set `ZAP_SESSION_ROTATE=off` to keep using it instead.
 - **Internal sites with self-signed certificates** now get the guard's 502 page until you list them in `ZAP_TLS_SKIP_VERIFY`.
 - **The existing root CA** keeps its validity; the 2-year default applies only to a newly generated one.
+
+## Automatic updates
+
+`deploy/install.sh` puts Geophone in `/opt/geophone` with a script that verifies and installs new images, and a systemd timer that runs it every night at about 05:30. It works like pihole-hardened's updater. It takes over a Geophone that already runs as containers named `zap` and `zap-sidecar` (the Portainer stack), and also does new installs:
+
+```sh
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/benheise/Geophone/main/deploy/install.sh)"
+# or, to read it first:
+git clone https://github.com/benheise/Geophone && sudo bash Geophone/deploy/install.sh
+```
+
+Taking over keeps the root CA, API key, sessions, findings, port and settings: the installer writes what differs from the stack's defaults to `/opt/geophone/docker-compose.override.yml`, and uses the same volumes. The old containers are only stopped and renamed until the new ones pass their checks, and come back if they don't, also after a dropped SSH session; after a power cut, run the installer again. Settings it can't carry over (extra networks, labels, CPU limits and the like) are listed before it asks to go ahead. Afterwards, **delete the old stack in Portainer (or Arcane) without its volumes**. Portainer still shows the containers, but updates and settings now belong to `/opt/geophone`.
+
+| Option | Meaning |
+|---|---|
+| `--soak-hours 48` | Install a build only this long after the machine first saw it. |
+| `--update-time 05:30` | When the nightly check runs (up to 30 minutes later). |
+| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run. Any URL that accepts a plain-text POST works. |
+| `--healthcheck https://hc-ping.com/<uuid>` | A dead-man's switch, pinged after each successful run, and at `/fail` after a failed one. |
+| `--listen 192.168.1.3` | New installs: the address to publish the proxy on (default: the LAN address; `all` for every interface). |
+| `--no-sidecar`, `--no-timer`, `--yes`, `--dir`, `--repo` | See `install.sh --help`. |
+
+**What a run does.** `update.sh` resolves `latest` of both images to digests and runs `verify-image.sh` on them. It then installs the pair if both came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
+
+- **Before switching**, the running proxy must be able to fetch a page, so an internet outage isn't blamed on a build.
+- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored, and the failed one is not tried again on this machine (unless the machine turns out to be offline).
+- **A run cut short** after the switch (power loss, reboot) is finished by the next one.
+- **Older builds** under `latest` are refused, although their signatures verify.
+- **A newest build over 21 days old** gets a warning: the weekly pipeline has stopped.
+- **The scripts in `/opt/geophone`** never replace themselves, because they run as root. When a new build's commit carries different ones, the run says so; run the installer again to get them.
+
+```sh
+sudo /opt/geophone/update.sh --check                     # verify the newest build, say what a run would do
+sudo MIN_RELEASE_AGE_HOURS=0 /opt/geophone/update.sh     # update now, without the wait
+sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk)
+systemctl list-timers geophone-update.timer              # next run
+journalctl -u geophone-update                            # what the runs did
+```
+
+Change this machine's settings in `docker-compose.override.yml`, then `cd /opt/geophone && sudo docker compose up -d`. The updater's own settings are in `.env`; the top of `update.sh` lists them. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
+
+To stop: `sudo systemctl disable --now geophone-update.timer`. The containers keep running.
+
+Two limits. Automatic updates trust this repository's workflow: whatever `main` builds and signs reaches the Pi after the soak, so a required reviewer on the `release` environment matters more. And the installer's files come from GitHub over HTTPS, at the commit the signed image names; they are not themselves signed.
 
 ## Set up Firefox
 
@@ -418,7 +462,7 @@ After `--apply`, rebuild, run the smoke test and re-scan before publishing.
 
 | Job | Pull request | `main` (push, schedule, manual) |
 |---|---|---|
-| Lint | hadolint (both Dockerfiles), shellcheck, launcher and sidecar `go vet`/tests, the field-test script's tests, actionlint, zizmor (pedantic) | same |
+| Lint | hadolint (both Dockerfiles), shellcheck, launcher and sidecar `go vet`/tests, the field-test script's tests, the updater's tests, actionlint, zizmor (pedantic) | same |
 | Build (amd64 and arm64, native runners) | build both images, smoke tests, scan, gate; nothing pushed | fresh builds pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
 | Publish (environment `release`) | — | after approval: for each image, index, sign, attest; verify both, then move tags |
 
@@ -472,7 +516,7 @@ scripts/verify-image.sh ghcr.io/benheise/geophone:latest ./attestations
 scripts/verify-image.sh ghcr.io/benheise/geophone-sidecar:latest ./attestations-sidecar
 ```
 
-This checks the keyless signature on the index and each platform, the SBOM and vulnerability attestations, and the GitHub build provenance (needs `gh`, logged in). Without `gh` the script fails instead of passing with that check left out; `SKIP_PROVENANCE=1` leaves it out on purpose, and the last line then says so. A tag is resolved once and everything is then checked by digest. It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path (for the sidecar, the repository without `-sidecar`), and rejects provenance from self-hosted runners. Signatures record the repository as GitHub spells it, so the script checks `ghcr.io/benheise/geophone` against `benheise/Geophone`, and images published before the rename against `benheise/zap-hardened`. For a fork, set `GITHUB_REPOSITORY` to its exact `owner/name`. With a directory argument, it writes each platform's verified SBOM and vulnerability report there. It needs docker (buildx), cosign 3.x and jq. On the Pi, a wrapper that runs the cosign image works.
+This checks the keyless signature on the index and each platform, the SBOM and vulnerability attestations, and the GitHub build provenance (with `gh` when it is installed and logged in, else with cosign, from the copy of the attestation in the registry). `SKIP_PROVENANCE=1` leaves the provenance out on purpose, and the last line then says so. A tag is resolved once and everything is then checked by digest. It accepts only signatures from `build.yml` on `refs/heads/main` of the repository in the image path (for the sidecar, the repository without `-sidecar`), and rejects provenance from self-hosted runners. Signatures record the repository as GitHub spells it, so the script checks `ghcr.io/benheise/geophone` against `benheise/Geophone`, and images published before the rename against `benheise/zap-hardened`. For a fork, set `GITHUB_REPOSITORY` to its exact `owner/name`. With a directory argument, it writes each platform's verified SBOM and vulnerability report there. It needs docker (buildx), cosign 3.x and jq. On the Pi, a wrapper that runs the cosign image works.
 
 ### Setting up the repository
 

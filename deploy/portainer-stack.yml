@@ -15,7 +15,9 @@
 # Update: verify the new digest (scripts/verify-image.sh), replace it here in
 # the stack's Editor tab, then Update the stack. The volume keeps the root CA,
 # the API key and the session, so browsers keep trusting the proxy. Keep the
-# previous digest for rollback.
+# previous digest for rollback. deploy/install.sh does this automatically
+# instead (README, Automatic updates); it builds its compose file from this
+# one, so keep the image, port and subnet lines in this form.
 services:
   zap:
     # The multi-platform index digest you verified. Docker picks the arm64 or
