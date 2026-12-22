@@ -400,7 +400,7 @@ if [ "$OLD" = other ]; then
     docker rename "$c" "$c-replaced"
   done
 fi
-"$DIR/update.sh" 2>&1 | sed 's/^/       /' || die "the new containers did not pass their checks (above)."
+"$DIR/update.sh" 2>&1 | sed 's/^/       /' || die "the update did not go through (above)."
 # update.sh also ends well when it had nothing to do or another run held its lock
 grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null || die "update.sh installed nothing (above). Run this again in a few minutes."
 [ "$(docker inspect -f '{{.Config.Image}}' zap 2>/dev/null)" = "$(getval GEOPHONE_IMAGE)" ] || die "the zap container does not run the image that was just installed. See: docker ps -a"
