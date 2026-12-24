@@ -243,7 +243,7 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 			}
 			add(AllowEntry{Name: re, Regex: true})
 		case net.ParseIP(item) != nil:
-			add(AllowEntry{Name: net.ParseIP(item).String()})
+			add(AllowEntry{Name: javaAddr(net.ParseIP(item))})
 		case hostnameRule.MatchString(item):
 			add(AllowEntry{Name: strings.ToLower(item)})
 		default:
@@ -251,6 +251,19 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// javaAddr writes an address the way ZAP sees a client's, whose text it
+// compares with the entries: Java never shortens an IPv6 address.
+func javaAddr(ip net.IP) string {
+	if ip.To4() != nil {
+		return ip.String()
+	}
+	parts := make([]string, 0, 8)
+	for i := 0; i < 16; i += 2 {
+		parts = append(parts, strconv.FormatUint(uint64(ip[i])<<8|uint64(ip[i+1]), 16))
+	}
+	return strings.Join(parts, ":")
 }
 
 // Addresses and names that have nothing in common but their form. A pattern
@@ -332,11 +345,25 @@ func PassThroughRegex(item string) (string, error) {
 		}
 		return re, nil
 	}
-	d := strings.ToLower(strings.TrimPrefix(item, "*."))
-	if !hostnameRule.MatchString(d) && net.ParseIP(d) == nil {
+	d := passHost(item)
+	if !hostnameRule.MatchString(d) && net.ParseIP(strings.Trim(d, "[]")) == nil {
 		return "", fmt.Errorf("ZAP_PASSTHROUGH: %q is not a domain, IP address or re:<regex>", item)
 	}
 	return `^(?:.*\.)?` + regexp.QuoteMeta(d) + `(?::[0-9]+)?$`, nil
+}
+
+// passHost returns the host of a ZAP_PASSTHROUGH entry as it stands in a URL:
+// browsers write an IPv6 address in brackets, and in its shortest form.
+func passHost(item string) string {
+	d := strings.ToLower(strings.TrimPrefix(item, "*."))
+	ip := net.ParseIP(strings.Trim(d, "[]"))
+	switch {
+	case ip == nil:
+		return d
+	case ip.To4() == nil:
+		return "[" + ip.String() + "]"
+	}
+	return ip.String()
 }
 
 // PassThroughURLRegex turns a ZAP_PASSTHROUGH entry into a URL regex for
@@ -352,8 +379,7 @@ func PassThroughURLRegex(item string) string {
 		re = strings.TrimSuffix(strings.TrimPrefix(re, "^"), "$")
 		return `(?i)^https?://(?:` + re + `)` + tail
 	}
-	d := strings.ToLower(strings.TrimPrefix(item, "*."))
-	return `(?i)^https?://(?:[^/?#@]*\.)?` + regexp.QuoteMeta(d) + `(?::[0-9]+)?` + tail
+	return `(?i)^https?://(?:[^/?#@]*\.)?` + regexp.QuoteMeta(passHost(item)) + `(?::[0-9]+)?` + tail
 }
 
 // ParseRuleIDs reads ZAP_PSCAN_DISABLE: passive rule IDs separated by commas
@@ -381,6 +407,16 @@ func ParseRuleIDs(s string) ([]int, error) {
 // the configuration.
 var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy"}
 
+// configKey returns the option of a -config argument as launcherOwned has it,
+// in lower case. ZAP takes "api(0).disablekey" and ".api.disablekey" for
+// api.disablekey, too.
+func configKey(arg string) string {
+	key := configIndexRe.ReplaceAllString(strings.ToLower(arg), "")
+	return strings.TrimLeft(key, ". \t")
+}
+
+var configIndexRe = regexp.MustCompile(`\([^()]*\)`)
+
 // checkExtraArgs refuses extra ZAP arguments that would undo what the
 // launcher or the image sets up. The add-on options make ZAP download
 // add-ons from the marketplace at start: unpinned code, and possibly the
@@ -396,7 +432,7 @@ func checkExtraArgs(args []string) error {
 			if i+1 >= len(args) {
 				return fmt.Errorf("-config needs key=value")
 			}
-			key := strings.ToLower(strings.TrimSpace(args[i+1]))
+			key := configKey(args[i+1])
 			for _, p := range launcherOwned {
 				if strings.HasPrefix(key, strings.ToLower(p)) {
 					return fmt.Errorf("-config %s: %s options are set by the launcher (see the README for the environment variables)", args[i+1], strings.TrimSuffix(p, "."))

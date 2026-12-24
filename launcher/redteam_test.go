@@ -570,6 +570,8 @@ func TestExtraArgsRefused(t *testing.T) {
 		{"-config", "api.incerrordetails=true"}, {"-config", "api.uienabled=true"}, {"-config", "API.disablekey=true"},
 		{"-config", " api.secure=false"}, {"-config", "network.connection.httpProxy.enabled=false"},
 		{"-config", "network.localServers.mainProxy.address=0.0.0.0"}, {"-config"},
+		{"-config", "api(0).disablekey=true"}, {"-config", ".api.disablekey=true"}, {"-config", " ..api(-1).disablekey(0)=true"},
+		{"-config", "network(0).localServers(0).mainProxy(0).port=1"},
 		{"-addoninstall", "ascanrules"}, {"-addoninstallall"}, {"-addonupdate"}, {"-addonuninstall", "pscanrules"}, {"-AddonInstallAll"},
 		{"-port", "1"}, {"-configfile", "/x"},
 	} {
@@ -577,7 +579,8 @@ func TestExtraArgsRefused(t *testing.T) {
 			t.Errorf("%v is accepted", a)
 		}
 	}
-	for _, a := range [][]string{{"-config", "pscans.maxAlertsPerRule=10"}, {"-config", "connection.timeoutInSecs=30"}, {}} {
+	for _, a := range [][]string{{"-config", "pscans.maxAlertsPerRule=10"}, {"-config", "connection.timeoutInSecs=30"},
+		{"-config", "globalexcludeurl.url_list.url(0).regex=^https?://api\\.example/(a|b)$"}, {}} {
 		if err := checkExtraArgs(a); err != nil {
 			t.Errorf("%v: %v", a, err)
 		}
