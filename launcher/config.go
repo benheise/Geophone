@@ -408,14 +408,17 @@ func ParseRuleIDs(s string) ([]int, error) {
 var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy"}
 
 // configKey returns the option of a -config argument as launcherOwned has it,
-// in lower case. ZAP takes "api(0).disablekey" and ".api.disablekey" for
-// api.disablekey, too.
+// in lower case. ZAP skips dots in front of a key, and in each of its parts
+// drops an index in brackets with whatever follows it: "api(0).disablekey",
+// "api(0)x.disablekey" and ".api.disablekey" are all api.disablekey.
 func configKey(arg string) string {
-	key := configIndexRe.ReplaceAllString(strings.ToLower(arg), "")
-	return strings.TrimLeft(key, ". \t")
+	key, _, _ := strings.Cut(strings.ToLower(arg), "=")
+	parts := strings.Split(strings.TrimLeft(key, ". \t"), ".")
+	for i, part := range parts {
+		parts[i], _, _ = strings.Cut(part, "(")
+	}
+	return strings.Join(parts, ".")
 }
-
-var configIndexRe = regexp.MustCompile(`\([^()]*\)`)
 
 // checkExtraArgs refuses extra ZAP arguments that would undo what the
 // launcher or the image sets up. The add-on options make ZAP download

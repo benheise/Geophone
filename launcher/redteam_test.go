@@ -572,6 +572,7 @@ func TestExtraArgsRefused(t *testing.T) {
 		{"-config", "network.localServers.mainProxy.address=0.0.0.0"}, {"-config"},
 		{"-config", "api(0).disablekey=true"}, {"-config", ".api.disablekey=true"}, {"-config", " ..api(-1).disablekey(0)=true"},
 		{"-config", "network(0).localServers(0).mainProxy(0).port=1"},
+		{"-config", "api(0)x.disablekey=true"}, {"-config", "network(0)x.connection.httpProxy.enabled=false"}, {"-config", "api(0(1)).key=x"},
 		{"-addoninstall", "ascanrules"}, {"-addoninstallall"}, {"-addonupdate"}, {"-addonuninstall", "pscanrules"}, {"-AddonInstallAll"},
 		{"-port", "1"}, {"-configfile", "/x"},
 	} {
