@@ -46,6 +46,11 @@ applying, so every waiver is revisited.
   recorded sessions (the newest `ZAP_SESSION_KEEP`), decrypted. Anyone who can
   read it, a backup or a Portainer admin included, can impersonate any site
   to a browser that trusts the CA, and replay captured sessions.
+- **The updater's folder** (`/opt/geophone`, if you use automatic updates)
+  holds copies of the root CA's private key and the API key in `backup/`,
+  readable by root only, so that a lost volume can be replaced. They stay
+  after you delete the volume: delete them, too, when you take the machine
+  out of use, or when you replace the root CA because its key may have leaked.
 - **The proxy port has no authentication.** Anyone who can reach it can use
   the proxy, and the proxy can reach whatever the host can. Keep it on your
   LAN.

@@ -118,7 +118,7 @@ To update: verify the new digest, paste it into the stack's Editor tab, and Upda
 
 ## Automatic updates
 
-`deploy/install.sh` puts Geophone in `/opt/geophone` with a script that verifies and installs new images, and a systemd timer that runs it every night at about 05:30. It works like pihole-hardened's updater. It takes over a Geophone that already runs as containers named `zap` and `zap-sidecar` (the Portainer stack), and also does new installs:
+`deploy/install.sh` puts Geophone in `/opt/geophone` with a script that checks that the proxy works and verifies and installs new images, and a systemd timer that runs it every night at about 05:30. It works like pihole-hardened's updater. It takes over a Geophone that already runs as containers named `zap` and `zap-sidecar` (the Portainer stack), and also does new installs:
 
 ```sh
 sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/benheise/Geophone/main/deploy/install.sh)"
@@ -133,16 +133,21 @@ Taking over keeps the root CA, API key, sessions, findings, port and settings: t
 | Option | Meaning |
 |---|---|
 | `--soak-hours 48` | Install a build only this long after the machine first saw it. |
-| `--update-time 05:30` | When the nightly check runs (up to 30 minutes later). |
-| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run, with the machine's name, the builds, and why a run failed; never the sites you visit. Any URL that accepts a plain-text POST works. On ntfy.sh, anyone who knows the topic can read it, so make it a long random one. |
+| `--update-time 05:30` | When the nightly run starts (up to 30 minutes later). |
+| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run, when a proxy that didn't work works again, and when it has a new root CA. It has the machine's name, the builds, and why a run failed; never the sites you visit. Any URL that accepts a plain-text POST works. On ntfy.sh, anyone who knows the topic can read it, so make it a long random one. |
 | `--healthcheck https://hc-ping.com/<uuid>` | A dead-man's switch, pinged after each successful run, and at `/fail` after a failed one. |
 | `--listen 192.168.1.3` | New installs: the address to publish the proxy on (default: the LAN address; `all` for every interface). |
 | `--no-sidecar`, `--no-timer`, `--yes`, `--dir`, `--repo` | See `install.sh --help`. |
 
-**What a run does.** `update.sh` resolves `latest` of both images to digests. A build that is new to this machine is checked with `verify-image.sh`, and once more before it is installed. That happens if both images came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
+**What every run begins with**, also when there is nothing to install:
+
+- **A check that the proxy works.** Both containers must be healthy, and a page must load through the proxy. If not, the run fails, which `--notify` and `--healthcheck` report, every night until it works again. The report says whether this machine reaches the page without the proxy, so a network problem isn't mistaken for a broken proxy. The run doesn't restart a proxy that Docker did start: what hangs is left as it is for you to look at. `update.sh --status` asks the same at any time.
+- **A copy of the root CA, with its private key, and of the API key**, if this machine has no copy of them yet, in `/opt/geophone/backup` (for root only). They are the two things in the volume that no image brings back. If the volume is lost, ZAP makes a new root CA, which no browser trusts; the run reports that, and `update.sh --restore` puts the old one back. The copies are on the same disk: to survive a dead SD card, copy the folder to another machine, and guard it there like the volume. Sessions and findings are not copied.
+
+**How it updates.** `update.sh` resolves `latest` of both images to digests. A build that is new to this machine is checked with `verify-image.sh`, and once more before it is installed. That happens if both images came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
 
 - **A newer build** takes the place of one that still waits, and starts its own 48 hours. If builds keep coming like that for a week, or a newer build has only one of its two images, the newest one that has waited long enough is installed.
-- **Before switching**, this machine must be online, so an outage isn't blamed on a build. If it is, but the running proxy loads no page, the update goes ahead: it may be the fix.
+- **Before switching**, this machine must be online, so an outage isn't blamed on a build. If it is, but the running proxy doesn't work, the update goes ahead: it may be the fix.
 - **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored. If that one works, the new build is to blame and is not tried again on this machine. If it doesn't either (the port is taken, the disk is full), or the machine turns out to be offline, the build is not to blame: every run starts by trying again, also when the registry doesn't answer, and fails until the proxy works.
 - **After a reboot**, Docker doesn't try again to start a container whose port, address or mounted folder wasn't there yet. The next run starts it. A proxy that you stopped stays off until the next update; to keep it off, stop the timer, too.
 - **A run cut short** after the switch (power loss, reboot) is finished by the next one, which comes within about half an hour of the next boot.
@@ -151,15 +156,17 @@ Taking over keeps the root CA, API key, sessions, findings, port and settings: t
 - **The scripts in `/opt/geophone`** never replace themselves, because they run as root. When a new build's commit carries different ones, the run says so; run the installer again to get them. If the proxy doesn't work with the new compose file, the installer puts the old one back.
 
 ```sh
+sudo /opt/geophone/update.sh --status                    # does the proxy work, what runs, what waits; changes nothing
 sudo /opt/geophone/update.sh --check                     # verify the newest build, say what a run would do
 sudo MIN_RELEASE_AGE_HOURS=0 /opt/geophone/update.sh     # update now, without the wait
 sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk); if it is cut short, run it again
 sudo /opt/geophone/update.sh --apply                     # use changed settings, and check that the proxy works
+sudo /opt/geophone/update.sh --restore                   # list the copies of the root CA; with a name, put that one back
 systemctl list-timers geophone-update.timer              # next run
 journalctl -u geophone-update                            # what the runs did
 ```
 
-Change this machine's settings in `docker-compose.override.yml`, then run `update.sh --apply`. The updater's own settings are in `.env`; the top of `update.sh` lists them. (After turning the sidecar on there, run `update.sh` without an option: it has to be downloaded.) The journal of a failed run includes the last lines of the containers' logs, which can name sites you visited; it stays on the machine. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
+Change this machine's settings in `docker-compose.override.yml`, then run `update.sh --apply`. The updater's own settings are in `.env`; the top of `update.sh` lists them. (After turning the sidecar on there, run `update.sh` without an option: it has to be downloaded.) The journal of a failed run includes the last lines of the containers' logs, which can name sites you visited; it stays on the machine. Each run fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
 
 To stop: `sudo systemctl disable --now geophone-update.timer`. The containers keep running.
 
@@ -426,13 +433,15 @@ curl -s -x http://<pi>:8090 --cacert zap-root-ca.crt -H "X-ZAP-API-Key: $KEY" \
 
 The launcher switches back to the current period's session at the next period change, or at restart.
 
-Back up the volume with the stack stopped. Treat backups like the live volume: they hold the CA key and captured credentials. So does anything that can read the volume, Portainer's admins included.
+Back up the volume with the stack stopped. Treat backups like the live volume: they hold the CA key and captured credentials. So does anything that can read the volume, Portainer's admins included. With [automatic updates](#automatic-updates), `/opt/geophone/backup` holds a copy of `ca/zap-root-ca.pem` and `api-key` from every volume the proxy has had, readable by root only.
 
 ### Root CA lifecycle
 
 ZAP keeps its root CA in `config.xml` and only saves that on a clean shutdown, so a container that is ever killed comes back with a new CA. The launcher avoids this: on first start it has ZAP generate a CA with `-certfulldump`, saves it in the volume, and loads it with `-certload` on every start. The smoke test checks that the CA survives both `docker stop` and `docker kill`.
 
 The healthcheck reports the days left. The launcher warns 30 days before expiry and refuses to start once the CA has expired. To replace it: stop the stack, delete `ca/zap-root-ca.pem` from the volume (or set `ZAP_CA_FILE`), start it, and import the new certificate into Firefox.
+
+If the CA changed because the volume was lost, the one that your browsers trust can come back: `sudo /opt/geophone/update.sh --restore` lists the copies that the [nightly run](#automatic-updates) made, with the beginning of each certificate's SHA-256 fingerprint (Firefox shows it in the certificate viewer), and with one of the names it puts that CA and its API key into the volume, restarts the containers and checks that the proxy works. Without the updater, copy your backup's `ca/zap-root-ca.pem` into the volume (owner 65532, mode 0600) and restart ZAP.
 
 ## Launcher commands
 

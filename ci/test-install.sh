@@ -43,7 +43,7 @@ hit() { # up, pull or stop: does a signal come now?
 broken() { [ -e "$S/broken" ] && jq -e "$(cat "$S/broken")" "$(file "$1")" >/dev/null; }
 args=("$@"); last=${args[-1]}
 case "$*" in
-  info | "compose version" | "buildx version") ;;
+  info | version | "compose version" | "buildx version") ;;
   "buildx imagetools inspect "*)
     ref=$4 k=1; read -r n age <"$S/latest"
     case "$ref" in *@*) n=$((16#${ref: -4:3})) ;; esac   # a digest: 0…0<number, 3 digits><1 zap, 2 sidecar>
@@ -65,6 +65,8 @@ case "$*" in
   "ps --filter publish=8090"*) ;;
   "port zap") has zap && jq -r '.HostConfig.PortBindings | to_entries[] | .key as $k | .value[] | "\($k) -> \(.HostIp):\(.HostPort)"' "$(file zap)" ;;
   "exec zap zap-launcher ca") has zap && jq -r '"CA of \(.Mounts[] | select(.Destination == "/home/zap") | .Name)"' "$(file zap)" ;;
+  "cp "*:/home/zap/*) name=${2%%:*}; has "$name" || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
+    jq -r --arg f "${2#*:/home/zap/}" '"\($f) of \(.Mounts[] | select(.Destination == "/home/zap") | .Name)"' "$(file "$name")" >"$3" ;;
   inspect*) has "$last" || { echo "Error: No such object: $last" >&2; exit 1; }
     f=$(file "$last")
     case "$*" in
@@ -73,6 +75,7 @@ case "$*" in
       *working_dir*) jq -r '.Config.Labels["com.docker.compose.project.working_dir"]' "$f" ;;
       *compose.project*) jq -r '.Config.Labels["com.docker.compose.project"]' "$f" ;;
       *"{{.State.Running}}"*) jq '.State.Status == "running"' "$f" ;;
+      *"{{with .State.Health}}"*) ;;
       *RestartCount*) k=$(($(cat "$S/restarts" 2>/dev/null || echo 0) + 1)); echo $k | tee "$S/restarts" ;;
       *State*) st=$(jq -r .State.Status "$f"); if [ "$st" != running ]; then echo "$st"; elif broken "$last"; then echo restarting; else echo healthy; fi ;;
       *) jq -s . "$f" ;;
@@ -212,7 +215,7 @@ echo '.HostConfig.PidsLimit == 300' >"$S/broken"; touch "$S/powercut"
 note="before it is in use" expect 137 "Starting the build" "${install[@]}" --dir "$DIR"
 is zap '.HostConfig.PidsLimit == 256' "the proxy still runs with the old file"
 what="the nightly run after that"
-expect 1 "again: the zap container is restarting" "$DIR/update.sh"
+expect 1 "does not work: the zap container is restarting" "$DIR/update.sh"
 what="the installer, cut short again while the containers start"; echo KILL up >"$S/signal"
 expect 137 "Starting the build" "${install[@]}" --dir "$DIR"
 until flock -n "$DIR/.update.lock" true; do nap; done   # update.sh outlives the installer here
@@ -279,6 +282,7 @@ for c in zap zap-sidecar; do   # the stack's defaults aside, all is as before; i
   [ "$same" = true ] || fail "$what: the $c container's settings changed"
 done
 [ ! -e "$S/c/zap-replaced.json" ] || fail "$what: the old container is still there"
+[ "$(cat "$DIR"/backup/*/ca/*)" = "ca/zap-root-ca.pem of zap_zap-data" ] || fail "$what: no copy of the root CA, or another one"
 
 world "a takeover by a build that doesn't work"; portainer; echo '.Config.Image | endswith("11")' >"$S/broken"
 expect 1 "putting the previous containers back" "${install[@]}" --dir "$DIR"; back

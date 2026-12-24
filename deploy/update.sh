@@ -16,18 +16,25 @@
 #     build takes the place of one that still waits. When that has gone on for
 #     a week, or the newest build has only one of its images, the newest one
 #     that has waited long enough is installed.
-# Before switching, it checks that this machine is online, so an outage is not
-# blamed on a new build. After switching, both containers must become healthy
-# AND a page must load through the proxy, or the previous pair is restored. If
-# that one works, the new one is to blame and is not tried again here. If it
-# doesn't either (the port is taken, the disk is full), every run tries again
-# and fails until it does. So it does when Docker could not start the proxy
-# after a reboot. One that someone stopped stays off until the next update. A
-# run cut short after the switch (power loss, reboot) is finished by the next
-# run. The volumes (root CA, API key, sessions, findings) are never touched, so
-# browsers keep trusting the proxy.
+# Every run, also one that installs nothing, begins with two things:
+#   - a copy of the root CA, with its key, and of the API key, if they are new
+#     here (backup/, for root only), and
+#   - a check that the proxy works: both containers are healthy and a page
+#     loads through it. If not, the run fails, whatever comes of the rest.
+# It doesn't switch while this machine is offline, so an outage is not blamed
+# on a new build. After switching, the proxy must pass the same check, or the
+# previous pair is restored. If that one works, the new one is to blame and is
+# not tried again here. If it doesn't either (the port is taken, the disk is
+# full), every run tries again and fails until it does. So it does when Docker
+# could not start the proxy after a reboot. One that someone stopped stays off
+# until the next update. A run cut short after the switch (power loss, reboot)
+# is finished by the next run. The volumes (root CA, API key, sessions,
+# findings) are never touched, so browsers keep trusting the proxy.
 #
 # usage: update.sh                   check, and update when a build is due
+#        update.sh --status          say whether the proxy works, what runs and
+#                                    what waits; changes nothing, and fails if
+#                                    the proxy doesn't work
 #        update.sh --check           verify the newest build and say what a run
 #                                    would do; changes nothing
 #        update.sh --pull            --check, and download the images
@@ -36,6 +43,9 @@
 #        update.sh --apply           start the containers with the settings as
 #                                    they are now in docker-compose.override.yml
 #                                    and .env, and check that they work
+#        update.sh --restore NAME    put a copy of the root CA and the API key
+#                                    back, after the volume was lost. Without
+#                                    a name, it lists them
 #        update.sh --notify-failure  tell NOTIFY_URL why the last run failed
 #                                    (OnFailure= hook)
 #
@@ -57,8 +67,8 @@
 #   GEOPHONE_DIR            default: the folder this script is in
 # .env also holds the image references compose uses; .state holds what this
 # script needs to remember (current and previous pair, a switch in progress,
-# whether the current pair has yet to work, when each build was first seen,
-# builds that failed here).
+# whether the current pair has yet to work or stopped working, when each build
+# was first seen, builds that failed here).
 set -euo pipefail
 DIR=${GEOPHONE_DIR:-$(dirname "$(readlink -f "$0")")}
 cd "$DIR"
@@ -115,15 +125,15 @@ ping_hc() { # [/fail]
 NOTIFY_URL=$(setting NOTIFY_URL "")
 HEALTHCHECK_URL=$(setting HEALTHCHECK_URL "")
 case "$mode" in
-  update | --check | --pull | --rollback | --apply) ;;
+  update | --status | --check | --pull | --rollback | --apply | --restore) ;;
   --notify-failure)
     urls NOTIFY_URL ${NOTIFY_URL:+"$NOTIFY_URL"}
     why=$(head -c 2500 .failed 2>/dev/null || true)
-    notify "The Geophone update on $(hostname) failed: ${why:-it was stopped, or ended without saying why.}
+    notify "The nightly Geophone run on $(hostname) failed: ${why:-it was stopped, or ended without saying why.}
 
 The whole log: journalctl -u geophone-update"
     exit 0 ;;
-  *) err "usage: update.sh [--check | --pull | --rollback | --apply | --notify-failure]"; exit 2 ;;
+  *) err "usage: update.sh [--status | --check | --pull | --rollback | --apply | --restore NAME | --notify-failure]"; exit 2 ;;
 esac
 
 # One run at a time: the timer and a run by hand must not both replace the
@@ -134,6 +144,7 @@ if ! flock -n 9; then
   say "another update.sh is running here; nothing done"
   if [ "$mode" = update ]; then exit 0; else exit 1; fi
 fi
+[ "$mode" != --status ] || flock -u 9   # it only looks, and must not make the timer's run pass
 TMP=$(mktemp -d)
 complete=""   # set where a run ends well
 # shellcheck disable=SC2329  # called by the EXIT trap
@@ -151,6 +162,7 @@ trap on_exit EXIT
 for t in docker cosign curl jq; do
   command -v "$t" >/dev/null 2>&1 || { err "$t is not installed (or not on root's PATH)"; exit 1; }
 done
+docker version >/dev/null 2>&1 || { err "Docker's service does not answer"; exit 1; }
 
 REPO=$(setting GEOPHONE_REPO benheise/Geophone)
 SIDECAR=$(setting GEOPHONE_SIDECAR 1)
@@ -187,6 +199,15 @@ refused() { # container: is it down because Docker could not start it? Nobody st
   local status error
   read -r _ status _ error < <(state_of "$1") || return 1
   [ -n "$error" ] || [ "$status" = created ]
+}
+stopped() { # container: did someone stop, pause or remove it? After anything else, Docker starts it again
+  local status error
+  read -r _ status _ error < <(state_of "$1") || return 0
+  [ -z "$error" ] && { [ "$status" = exited ] || [ "$status" = paused ]; }
+}
+says() { # container: what its last health check answered, if anything
+  docker inspect -f '{{with .State.Health}}{{range .Log}}{{json .Output}}{{println}}{{end}}{{end}}' "$1" 2>/dev/null |
+    sed '/^$/d' | tail -n 1 | jq -r 'split("\n")[0] // empty' 2>/dev/null || true
 }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 restarts() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0; }
@@ -259,8 +280,10 @@ why_unhealthy() { # pair
   done
   state=$(page_loads_within "${PAGE_WAIT_SECONDS:-90}") || echo "the proxy is healthy but $state"
 }
-# The end of the containers' logs, for this service's log only (see err)
-show_logs() { docker compose logs --no-color --tail 8 2>/dev/null | sed 's/^/   /' >&2 || true; }
+# What the containers say, for this service's log only (see err)
+show_logs() {
+  { says zap; says zap-sidecar; docker compose logs --no-color --tail 8 2>/dev/null; } | sed 's/^/   /' >&2 || true
+}
 
 # ---- a pair of images ----
 # Kept in .state as one line: zap-image sidecar-image built-epoch version
@@ -402,7 +425,7 @@ settle() {
     reason=$(why_unhealthy "$new") || [ "$blame" != 1 ] || blame=0
     if [ -z "$reason" ]; then
       putval .state CURRENT "$new"
-      putval .state UNPROVEN
+      putval .state UNPROVEN; putval .state BROKEN
       [ "$blame" != rollback ] || [ -z "$prev" ] || skip "$prev"
       # Where only the sidecar came back, the pair to go back to stays the same
       if [ -n "$prev" ] && ! same_build "$prev" "$new"; then
@@ -452,9 +475,97 @@ switch_to() { # new pair, blame (1, 0 or rollback)
   settle
 }
 
+# ---- copies of the keys ----
+# A lost volume takes with it what no image brings back: the root CA that the
+# browsers trust, with its private key, and the API key. Each pair of them that
+# was ever in use here has one copy, in a folder named after the time it was
+# made. None is deleted: after a loss, the newest has the wrong root CA.
+saved=""     # the copy of those in use now
+unsaved=""   # set if there is none, although there should be
+no_copy() { # why
+  unsaved=1
+  err "warning: could not copy the root CA and the API key to $DIR/backup: $1"
+  [ "$mode" != update ] || notify "Geophone on $(hostname): could not copy the root CA and the API key to $DIR/backup: $1"
+}
+own_ca() { # container: is its root CA a file of the user's, and not in the volume?
+  grep -q '^ZAP_CA_FILE=.' <<<"$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null)"
+}
+save_keys() {
+  local from=zap new=backup/.new f d out msg what="the root CA and the API key" other=""
+  saved="" unsaved=""
+  docker inspect zap >/dev/null 2>&1 || from="$from-replaced"   # by install.sh, during a takeover
+  docker inspect "$from" >/dev/null 2>&1 || return 0
+  { rm -rf "$new" && mkdir -p "$new/ca"; } || { no_copy "can't write there"; return 0; }
+  for f in ca/zap-root-ca.pem api-key; do
+    out=$(docker cp "$from:/home/zap/$f" "$new/$f" 2>&1) && continue
+    # Either can be a file of the user's in place of one in the volume
+    grep -qiE 'no such|could not find' <<<"$out" || { no_copy "$(tail -n 1 <<<"$out")"; return 0; }
+  done
+  # Without either there is nothing to copy. With an API key alone, ZAP may be
+  # starting for the first time, and about to make the root CA
+  if [ ! -e "$new/ca/zap-root-ca.pem" ] && { [ ! -e "$new/api-key" ] || ! own_ca "$from"; }; then rm -rf "$new"; return 0; fi
+  [ -e "$new/api-key" ] || what="the root CA"
+  [ -e "$new/ca/zap-root-ca.pem" ] || { what="the API key"; rmdir "$new/ca"; }
+  for d in backup/*/; do
+    [ -d "$d" ] || break
+    if diff -r "$d" "$new" >/dev/null 2>&1; then rm -rf "$new"; saved=${d%/}; return 0; fi
+    # Has any of them the same root CA?
+    if [ "$other" != no ] && [ -e "$new/ca/zap-root-ca.pem" ]; then
+      if cmp -s "$d/ca/zap-root-ca.pem" "$new/ca/zap-root-ca.pem"; then other=no; else other=yes; fi
+    fi
+  done
+  d=backup/$(date +%F-%H%M%S)
+  { chmod -R go= "$new" && sync -f "$new" && mv -T "$new" "$d"; } || { no_copy "can't write there"; return 0; }
+  saved=$d
+  say "copied $what to $DIR/$d"
+  if [ "$other" = yes ]; then
+    msg="Geophone on $(hostname) has a new root CA, which the browsers don't trust. If you didn't replace it, its volume was lost, and \"$DIR/update.sh --restore\" can put the one from before back"
+    say "$msg"
+    [ "$mode" != update ] || notify "$msg"
+  fi
+}
+fingerprint() { # reads a PEM file: its certificate's SHA-256, the beginning of what browsers show
+  { awk '/BEGIN CERT/ { p = 1; next } /END CERT/ { exit } p' | base64 -di 2>/dev/null || true; } |
+    sha256sum | cut -c1-20 | tr a-f A-F | sed 's/../&:/g; s/:$//'
+}
+ca_in_use() { docker cp zap:/home/zap/ca/zap-root-ca.crt - 2>/dev/null | tar -xO 2>/dev/null | fingerprint || true; }   # also of a stopped container
+copies() { # a line for each: its name and root CA
+  local d ca now
+  now=$(ca_in_use)
+  for d in backup/*/; do
+    [ -d "$d" ] || continue
+    ca="API key only"
+    if [ -e "${d}ca/zap-root-ca.pem" ]; then
+      ca=$(fingerprint <"${d}ca/zap-root-ca.pem")
+      if [ "$ca" = "$now" ]; then ca="root CA $ca..., in use now"; else ca="root CA $ca..."; fi
+    fi
+    d=${d%/}; echo "${d##*/}   $ca"
+  done
+}
+use_keys() { # copy: put it into the volume, and restart; sets "why" if the proxy doesn't work with it
+  local f files=()
+  why=""
+  for f in ca/zap-root-ca.pem api-key; do [ ! -e "$1/$f" ] || files+=("$f"); done
+  # 65532 is the user in the image. The container's own files are read-only;
+  # those in its volume are not
+  tar -C "$1" --owner=65532 --group=65532 -c "${files[@]}" | docker cp - zap:/home/zap >/dev/null ||
+    { why="docker cp fails"; return; }
+  f=(zap); [ "$cur" = "$(alone "$cur")" ] || f+=(zap-sidecar)
+  docker restart "${f[@]}" >/dev/null || { why="docker restart fails"; return; }
+  why=$(why_unhealthy "$cur") || true
+  [[ "$why" != *"loads no page"* ]] || online || why=""   # that isn't the keys' fault
+  if [ -z "$why" ] && [ -e "$1/ca/zap-root-ca.pem" ] && [ "$(ca_in_use)" != "$(fingerprint <"$1/ca/zap-root-ca.pem")" ]; then
+    why="it uses another root CA (is ZAP_CA_FILE set?)"
+  fi
+}
+
+changes=1   # does this run change anything here?
+case "$mode" in --status | --check | --pull) changes="" ;; esac
+[ -z "$changes" ] || save_keys
+
 # ---- a switch that was cut short: finish it first ----
 pending=$(getval .state PENDING_TO)
-if [ -n "$pending" ] && [[ "$mode" != --check && "$mode" != --pull ]]; then
+if [ -n "$pending" ] && [ -n "$changes" ]; then
   compose_ok || exit 1
   blame=$(getval .state PENDING_BLAME)
   if [[ "$blame" = back* ]]; then
@@ -513,6 +624,67 @@ if [ "$mode" = --apply ]; then
   exit 0
 fi
 
+if [ "$mode" = --restore ]; then
+  name=${2:-}; name=${name%/}; name=${name##*/}
+  if [ -z "$name" ] || [ ! -d "backup/$name" ]; then
+    [ -z "$name" ] || err "there is no copy \"$name\""
+    say "copies of the root CA and the API key in $DIR/backup:"
+    copies
+    say "to put one back: $DIR/update.sh --restore NAME"
+    [ -z "$name" ] || exit 1
+    exit 0
+  fi
+  [ -n "$cur" ] || { err "nothing is installed here yet"; exit 1; }
+  [ "$saved" != "backup/$name" ] || { say "those are the ones in use"; exit 0; }
+  [ -z "$unsaved" ] || { err "not replacing the ones in use without a copy of them"; exit 1; }
+  say "putting the root CA and the API key of $name back"
+  use_keys "backup/$name"
+  [ -n "$why" ] || { say "the proxy works with them. Browsers that trusted it at that time do again"; exit 0; }
+  show_logs
+  err "the proxy doesn't work with them: $why"
+  if [ -n "$saved" ]; then
+    use_keys "$saved"
+    err "the ones from before are back: ${why:-healthy, pages load}"
+  fi
+  exit 1
+fi
+
+if [ "$mode" = --status ]; then
+  [ -n "$cur" ] || { say "nothing is installed here yet"; exit 1; }
+  row() { printf '%-13s%s\n' "$1" "$2"; }
+  rc=0
+  prev=$(getval .state PREVIOUS)
+  row build "$(version_of "$cur")${prev:+ (before it: $(version_of "$prev"))}"
+  for c in zap zap-sidecar; do
+    [ "$c" = zap ] || [ "$cur" != "$(alone "$cur")" ] || continue
+    state=$(health "$c")
+    case "$state" in
+      healthy | unhealthy | starting) detail=$(says "$c"); detail=${detail#*healthy: } ;;
+      *) detail=""; ! stopped "$c" || detail="someone stopped or removed it"; refused "$c" && detail=$(state_of "$c" | cut -d' ' -f4-) ;;
+    esac
+    [ "$state" = healthy ] || rc=1
+    row "$c" "$state${detail:+: $detail}"
+  done
+  if why=$(page_loads); then
+    row pages "load through the proxy"
+  else
+    rc=1
+    [[ "$why" != "loads no page" ]] || online || why="$why, and this machine can't reach them without it either"
+    row pages "the proxy $why"
+  fi
+  [ -z "$pending" ] || row switch "to $(version_of "$pending") was cut short; the next run finishes it"
+  keys=$(copies | sed -n 's/ .*in use now$//p')
+  if [ -n "$keys" ]; then keys="copied to $DIR/backup/$keys"
+  elif own_ca zap; then keys="your own (ZAP_CA_FILE), not copied"
+  else keys="not copied yet; the next run does that"; fi
+  row "root CA" "$keys"
+  last=""
+  while read -r seen; do skipped "$seen" || last=${seen##* }; done < <(seen_after "$cur")
+  [ -z "$last" ] || row "next build" "first seen here $(hours_since "$last") h ago, installed $MIN_AGE h after that"
+  [ ! -s .failed ] || { row "last run" "failed:"; sed 's/^/             /' .failed; }
+  exit "$rc"
+fi
+
 # ---- a takeover that was cut short ----
 # install.sh stops and renames the old containers before their settings are in
 # place here. It says what it replaces; the timer doesn't, and must not install
@@ -523,9 +695,10 @@ if [ -z "$cur" ] && [ -z "${REPLACES_BUILT+x}" ] &&
   exit 1
 fi
 
-# ---- a proxy that is down: start it, whatever comes of the rest ----
-# The registry may not answer, and the newest build may not verify, or wait
-down=""
+# ---- does the proxy that runs here work? ----
+# That is asked before the registry, which may not answer, and before a build
+# that may not verify, or have to wait: for days, nobody else may ask it.
+down=""   # why the proxy has to be started first
 if [ -z "$cur" ]; then
   :
 elif [ -n "$(getval .state UNPROVEN)" ]; then
@@ -534,17 +707,40 @@ elif refused zap || { [ "$cur" != "$(alone "$cur")" ] && refused zap-sidecar; };
   down="is down: Docker could not start it"
 fi
 [ -z "$down" ] || say "$(version_of "$cur") $down, so a run starts it again"
-broken=""   # why it still doesn't work
-if [ -n "$down" ] && [ "$mode" = update ]; then
-  compose_ok || exit 1
-  restart "$cur" || why=${why:-docker compose fails, although the containers from before still run}
-  broken=$why
+broken=""    # why it doesn't work
+network=""   # set if that is the network's fault
+if [ "$mode" = update ] && [ -n "$cur" ]; then
+  was_broken=$(getval .state BROKEN) pair=$cur
+  if [ -n "$down" ]; then
+    compose_ok || exit 1
+    restart "$cur" || why=${why:-docker compose fails, although the containers from before still run}
+    broken=$why was_broken=1
+  elif stopped zap; then
+    pair=""
+    say "someone stopped the zap container; it stays off until the next update"
+  else
+    if [ "$cur" != "$(alone "$cur")" ] && stopped zap-sidecar; then
+      pair=$(alone "$cur")
+      say "someone stopped the zap-sidecar container; it stays off until the next update"
+    fi
+    broken=$(why_unhealthy "$pair") || true
+  fi
   if [ -n "$broken" ]; then
     show_logs
-    err "started $(version_of "$cur") again: $broken"
-  else
-    say "it works now"
-    notify "Geophone on $(hostname) works again: $(version_of "$cur")"
+    if [[ "$broken" == *"loads no page"* ]]; then
+      if online; then broken="$broken, although this machine can reach them without it"; else
+        network=1 broken="$broken, and this machine can't reach them without it either. That is a network problem"
+      fi
+    fi
+    err "$(version_of "$cur") does not work: $broken"
+    putval .state BROKEN 1
+  elif [ -n "$pair" ]; then
+    say "$(version_of "$cur") works: healthy, and pages load through it"
+    [ -n "$saved$unsaved" ] || save_keys   # it may have made them only now
+    if [ -n "$was_broken" ]; then
+      putval .state BROKEN
+      notify "Geophone on $(hostname) works again: $(version_of "$cur")"
+    fi
   fi
 fi
 
@@ -706,35 +902,21 @@ if [ "$mode" = --pull ]; then
   say "downloaded"; exit 0
 fi
 
-# A proxy that doesn't work now can fail the checks after any update
 blame=1
-if [ -n "$cur" ]; then
-  state=$(health zap)
-  [ "$state" != starting ] || state=$(wait_healthy zap 420)
-  if [ "$state" != healthy ]; then
-    err "warning: the running zap container is $state; updating in case the new build fixes it"
-    blame=0
-  elif ! why=$(page_loads); then
-    if ! online; then
-      err "the running proxy $why, and this machine can't reach them without it either. That is a network problem, not a new build's. Not updating."
-      exit 1
-    fi
-    err "warning: the running proxy $why, although this machine can reach them; updating in case the new build fixes it"
-    blame=0
-  fi
+if [ -n "$network" ]; then
+  err "not updating before that is over"
+  exit 1
+elif [ -n "$broken" ]; then
+  err "warning: updating in case the new build fixes it"
+  blame=0   # what is wrong now can fail the checks after any update
 fi
-ca_before=""
-if [ -n "$cur" ]; then ca_before=$(root_ca || true); fi
 
 say "updating: $(version_of "$cur") -> $(version_of "$new")"
 pull "$zap" "$side"   # before touching the containers, so a failed pull changes nothing
 switch_to "$new" "$blame" || exit 1
+[ -n "$unsaved" ] || save_keys   # new after a first install; after others, only if the switch lost the volume
 
 msg="Geophone on $(hostname) updated: $(version_of "$cur") -> $(version_of "$new")"
-if [ -n "$ca_before" ] && [ "$ca_before" != "$(root_ca || true)" ]; then
-  msg="$msg. Its root CA changed: browsers need the new one (docker exec zap zap-launcher ca)."
-  err "warning: the root CA changed; import the new one into your browser"
-fi
 # The scripts here run as root, so they change only when the installer is run
 # again. Say so when the new build's commit carries different ones.
 changed=""

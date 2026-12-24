@@ -1,146 +1,9 @@
 #!/usr/bin/env bash
-# Tests for deploy/update.sh, with stand-ins for docker, cosign, curl and
-# verify-image.sh: no containers, no network. Run by the Lint job.
+# Tests for deploy/update.sh: which build it installs, and when it goes back.
+# No containers, no network (ci/update-world.sh). Run by the Lint job.
 set -euo pipefail
-root=$(cd "$(dirname "$0")/.." && pwd)
-t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
-mkdir "$t/bin" "$t/dir"
-export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
-
-# The world. Builds have one-letter names; a build's digest is its letter in
-# hexadecimal. Files in $t say how things stand:
-#   builds    what the registry has: "name built commit sidecar-built sidecar-commit"
-#   latest    the name of the newest one
-#   side      exists: names the sidecar image's build, if not the newest one
-#   broken    builds that fail after a switch: "name crashing|nopage|norun"
-#             (norun: the image's program can't be run)
-#   unsigned  builds that don't verify, by name
-#   states    what the health of a container is at the next looks, before
-#             it settles, one "state restart-count" to a line
-#   offline   exists: no page loads, with or without the proxy
-#   upfails   exists: "docker compose up" fails before it creates a container,
-#             with these words
-#   porttaken exists: Docker creates the containers, but can't start them
-#   half      exists: a container that an "up" cut short left behind keeps the
-#             sidecar from starting under its name. If it holds anything, Docker
-#             refuses the sidecar with these words, and the one before still runs
-#   noregistry  exists: the registry gives no answer
-#   clock     by how many hours the registry is ahead of this machine
-#   replaced  exists: containers that the installer has stopped and renamed
-#   badconfig exists: what compose says about a mistake in its files
-#   die       exists: update.sh is killed after the next "up"; if it holds
-#             anything, after the one that follows
-#   term      exists: update.sh is told to stop during the next "up"
-#   log       what was done: up, down, pull, rm, verify, ping
-#   notified  the notifications
-#   running   the containers' images; started how Docker fared with them
-cat >"$t/bin/docker" <<'S'
-#!/usr/bin/env bash
-name() { [ -z "$1" ] || printf "\\x${1: -2}"; }   # of a digest or reference
-running() { name "$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")"; }
-is() { grep -qx "$(running) $1" "$T/broken" 2>/dev/null; }
-case "$*" in
-  "inspect -f {{.Config.Image}} "*)
-    c=z; [ "${*: -1}" = zap ] || c=s
-    i=$(sed -n "s/^$c //p" "$T/running" 2>/dev/null); [ -n "$i" ] || exit 1
-    echo "$i $(cat "$T/started")" ;;
-  "inspect -f {{.State.Running}} "*)
-    c=z; [ "${*: -1}" = zap ] || c=s
-    if grep -q "^$c " "$T/running" 2>/dev/null && grep -q running "$T/started"; then echo true; else echo false; fi ;;
-  "inspect -f {{.RestartCount}}"*) cat "$T/restarts" ;;
-  "inspect zap-replaced" | "inspect zap-sidecar-replaced") [ -e "$T/replaced" ] || exit 1 ;;
-  inspect*) # health
-    [ -s "$T/running" ] || exit 1
-    st=healthy k=$(cat "$T/restarts"); ! is crashing || { st=restarting; k=$((k + 1)); }
-    ! grep -qE 'created|exited' "$T/started" || st=$(cut -d' ' -f1 "$T/started")
-    if [ -s "$T/states" ]; then read -r st k <"$T/states"; sed -i 1d "$T/states"; fi
-    echo "$k" >"$T/restarts"; echo "$st" ;;
-  "port zap") echo "8090/tcp -> 0.0.0.0:8090" ;;
-  "exec zap zap-launcher ca") echo CA ;;
-  compose*config*) [ ! -e "$T/badconfig" ] || { cat "$T/badconfig" >&2; exit 1; } ;;
-  compose*logs*) echo "zap  | egress guard: visited.example: certificate verification failed" ;;
-  compose*up*)
-    [ ! -e "$T/upfails" ] || { echo "Error response from daemon: $(cat "$T/upfails")" >&2; exit 1; }
-    before=$(grep '^s ' "$T/running" 2>/dev/null)
-    { sed -n 's/^GEOPHONE_IMAGE=/z /p; s/^GEOPHONE_SIDECAR_IMAGE=/s /p' "$T/dir/.env"; } >"$T/running"
-    if [ -e "$T/half" ]; then sed -i '/^s /d' "$T/running"; [ ! -s "$T/half" ] || echo "$before" >>"$T/running"; fi
-    echo "up $(running)" >>"$T/log"
-    [ ! -e "$T/term" ] || { rm "$T/term"; kill -TERM "$(cat "$T/pid")"; }
-    echo "running 0 " >"$T/started"
-    ! is norun || echo 'created 127 exec: "/usr/bin/zap-launcher": no such file or directory' >"$T/started"
-    [ ! -e "$T/porttaken" ] || echo "created 128 failed to bind host port 0.0.0.0:8090/tcp: address already in use" >"$T/started"
-    if grep -q created "$T/started"; then cut -d' ' -f3- "$T/started" >&2; exit 1; fi
-    [ ! -s "$T/half" ] || { cat "$T/half" >&2; exit 1; }
-    if [ -s "$T/die" ]; then rm "$T/die"; touch "$T/die"; elif [ -e "$T/die" ]; then rm "$T/die"; kill -KILL "$(cat "$T/pid")"; fi ;;
-  compose*down*) echo down >>"$T/log"; : >"$T/running"; rm -f "$T/half" ;;
-  compose*" rm --stop --force sidecar") echo "clear sidecar" >>"$T/log"; rm "$T/half" ;;
-  "buildx imagetools inspect"*Manifest*)
-    [ ! -e "$T/noregistry" ] || { echo "ERROR: 503" >&2; exit 1; }
-    read -r n _ <"$T/latest"
-    case "$4" in *-sidecar:latest) [ ! -e "$T/side" ] || n=$(cat "$T/side") ;; esac
-    printf '{"digest":"sha256:%064x"}' "'$n" ;;
-  "buildx imagetools inspect"*)
-    read -r _ at rev sat srev < <(grep "^$(name "$4") " "$T/builds" | tail -1)
-    case "$4" in *-sidecar@*) at=$sat rev=$srev ;; esac
-    printf '{"created":"%s","config":{"Labels":{"org.opencontainers.image.revision":"%040d"}}}' "$(date -u -d "@$at" +%FT%TZ)" "$rev" |
-      jq '{"linux/amd64": ., "linux/arm64": .}' ;;
-  pull*) echo "pull $(name "${*: -1}")" >>"$T/log" ;;
-  "image rm "*) echo "rm $(name "$3")" >>"$T/log" ;;
-  "rm -f zap-sidecar") echo "rm sidecar" >>"$T/log"; sed -i '/^s /d' "$T/running" ;;
-esac
-S
-cat >"$t/bin/curl" <<'S'
-#!/usr/bin/env bash
-case "$*" in
-  *notify.test*) while [ "$1" != --data-binary ]; do shift; done; printf '%s\n' "$2" >>"$T/notified" ;;
-  *ghcr.io/v2/*) [ ! -e "$T/clock" ] || printf 'HTTP/2 401\r\ndate: %s\r\n\r\n' "$(LC_ALL=C date -u -d "+$(cat "$T/clock") hours" '+%a, %d %b %Y %T GMT')" ;;
-  *hc.test*) case "$*" in */fail) echo "ping fail" ;; *) echo "ping" ;; esac >>"$T/log" ;;
-  *page.test*)
-    now=$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")
-    case "$*" in *" -x "*) ;; *) [ ! -e "$T/offline" ] || exit 7; exit 0 ;; esac
-    if [ -e "$T/offline" ] || grep -qx "$(printf "\\x${now: -2}") nopage" "$T/broken" 2>/dev/null; then echo 502; else echo 200; fi ;;
-  *) exit 22 ;;
-esac
-S
-printf '#!/bin/sh\n' >"$t/bin/cosign"
-printf '#!/bin/sh\n' >"$t/bin/sleep"
-cat >"$t/dir/verify-image.sh" <<'S'
-#!/usr/bin/env bash
-n=$(printf "\\x${1: -2}"); echo "verify $n" >>"$T/log"
-[ -z "${SKIP_PROVENANCE:-}${COSIGN_KEY:-}${WORKFLOW_REF:-}" ] || { echo "the caller's settings came through"; exit 1; }
-! grep -qx "$n" "$T/unsigned" 2>/dev/null || { echo "FAIL cosign signature"; exit 1; }
-S
-chmod +x "$t"/bin/* "$t/dir/verify-image.sh"
-echo 0 >"$t/restarts"
-touch "$t/dir/docker-compose.yml"
-cat >"$t/dir/.env" <<'E'
-CHECK_URLS="https://page.test/ https://page.test/two"   # quoted, as compose allows
-NOTIFY_URL='https://notify.test/a&b'
-HEALTHCHECK_URL=https://hc.test/id # and with a comment
-E
-
-n=0
-fail() { echo "FAIL  $1"; sed 's/^/      /' "$t/out"; exit 1; }
-expect() { # what, wanted exit code, wanted output (regex), wanted running build, args...
-  local what=$1 rc=$2 re=$3 run=$4 got=0 now; shift 4
-  : >"$t/log"
-  # The pid file is for the stand-in that kills update.sh; exec keeps the pid
-  # shellcheck disable=SC2016
-  { timeout 60 bash -c 'echo $$ >"$T/pid"; exec "$0" "$@"' "$root/deploy/update.sh" "$@" >"$t/out" 2>&1 || got=$?; } 2>/dev/null
-  now=$(sed -n 's/^GEOPHONE_IMAGE=//p' "$t/dir/.env")
-  [ -z "$now" ] || now=$(printf "\\x${now: -2}")
-  if [ "$got" != "$rc" ] || { [ -n "$re" ] && ! grep -Eq "$re" "$t/out"; } || [ "$now" != "$run" ]; then fail "$what (exit $got, running '$now')"; fi
-  n=$((n + 1)); echo "PASS  $what"
-}
-did() { grep -qx "$1" "$t/log" || fail "$2: no \"$1\" in: $(paste -sd, "$t/log")"; }
-didnt() { ! grep -qx "$1" "$t/log" || fail "$2: \"$1\" in: $(paste -sd, "$t/log")"; }
-ago() { echo $(($(date +%s) - $1 * 3600)); }   # hours
-built() { # name age-hours commit [sidecar-commit [sidecar-age]]; CI builds the sidecar after ZAP
-  echo "$1 $(ago "$2") $3 $(ago "${5:-$(($2 - 1))}") ${4:-$3}" >>"$t/builds"
-}
-latest() { built "$@"; echo "$1" >"$t/latest"; }
-pair() { printf 'ghcr.io/benheise/geophone@sha256:%064x ghcr.io/benheise/geophone-sidecar@sha256:%064x\n' "'$1" "'$1"; }   # build
-hours_pass() { awk -v s="$(awk "BEGIN {print int($1 * 3600)}")" '/^SEEN=/ { $3 -= s } 1' "$t/dir/.state" >"$t/s" && cp "$t/s" "$t/dir/.state"; }
+# shellcheck source=ci/update-world.sh
+. "$(dirname "$0")/update-world.sh"
 
 # ---- waiting ----
 latest a 100 1;   expect "a new build waits, also on a first install" 0 "installed 48 h after" ""
@@ -279,10 +142,6 @@ rm "$t/dir/.state"
 REPLACES_BUILT=$(date +%s) expect "a takeover does not go back to an older image" 1 "refusing to go back" q
 
 # ---- failures that are not the build's ----
-fresh() { # build age-hours commit: a machine where it was just installed
-  rm -f "$t/dir/.state" "$t/broken" "$t/side"; latest "$@"
-  MIN_RELEASE_AGE_HOURS=0 expect "a new machine with $1" 0 "healthy on" "$1"
-}
 is_skipped() { grep -qxF "SKIP=$(pair "$1")" "$t/dir/.state"; }
 sidecar_is() { [ "$(sed -n 's/^s //p' "$t/running")" = "$(pair "$1" | cut -d' ' -f2)" ] || fail "$2: another sidecar runs"; }
 export MIN_RELEASE_AGE_HOURS=0
@@ -297,11 +156,11 @@ rm "$t/porttaken"; expect "once it is free, the build is installed" 0 "healthy o
                   expect "and that's that" 0 "up to date" B; didnt "up B" "a proxy that works is not started again"
 touch "$t/porttaken"
                   expect "--apply while the port is taken" 1 "not applied" B --apply
-                  expect "a night without a new build tells that the proxy is down" 1 "again: docker compose did not start the zap" B
+                  expect "a night without a new build tells that the proxy is down" 1 "does not work: docker compose did not start the zap" B
                   did "ping fail" "that is no success, either"
                   expect "--check says so" 0 "did not work when it was last started" B --check; didnt "up B" "but changes nothing"
 rm "$t/porttaken"; : >"$t/notified"
-                  expect "and the next night brings it back" 0 "it works now" B; did "ping" "that is a success"
+                  expect "and the next night brings it back" 0 "works: healthy" B; did "ping" "that is a success"
 grep -q "works again" "$t/notified" || fail "nobody is told"
                   expect "once" 0 "up to date" B; didnt "up B" "a proxy that works again is left alone"
 latest C 80 32;   echo "C norun" >"$t/broken"
@@ -317,24 +176,24 @@ rm "$t/broken";   expect "succeeds later" 0 "healthy on" D
 fresh V 60 51;    touch "$t/porttaken"; expect "--apply while the port is taken, once more" 1 "not applied" V --apply
 rm "$t/porttaken"; touch "$t/noregistry"
                   expect "a night without the registry" 1 "could not look up" V; did "up V" "the proxy is started all the same"
-grep -q "it works now" "$t/out" || fail "and works"
+grep -q "works: healthy" "$t/out" || fail "and works"
 rm "$t/noregistry"; expect "with it" 0 "up to date" V; didnt "up V" "there is nothing to start any more"
 touch "$t/porttaken"; expect "--apply while the port is taken, and again" 1 "not applied" V --apply; rm "$t/porttaken"
 latest W 50 52;   echo W >"$t/unsigned"; expect "a night with a newest build that doesn't verify" 1 "did not verify" V; did "up V" "the proxy is started all the same"
 rm "$t/unsigned"; latest V 60 51
 echo "exited 128 failed to bind host port 192.168.1.3:8090/tcp: cannot assign requested address" >"$t/started"
                   expect "after a boot, with the network up too late: --check says so" 0 "Docker could not start it" V --check; didnt "up V" "but changes nothing"
-: >"$t/notified"; expect "a run brings it back" 0 "it works now" V; did "up V" "it is started"; did "ping" "that is a success"
+: >"$t/notified"; expect "a run brings it back" 0 "works: healthy" V; did "up V" "it is started"; did "ping" "that is a success"
 grep -q "works again" "$t/notified" || fail "nobody is told"
 echo "exited 128 failed to bind host port 192.168.1.3:8090/tcp: cannot assign requested address" >"$t/started"; touch "$t/porttaken"
-                  expect "or tries to" 1 "again: docker compose did not start the zap" V; did "ping fail" "that is no success"
-rm "$t/porttaken"; expect "until it does" 0 "it works now" V
+                  expect "or tries to" 1 "does not work: docker compose did not start the zap" V; did "ping fail" "that is no success"
+rm "$t/porttaken"; expect "until it does" 0 "works: healthy" V
 echo "exited 127 failed to fulfil mount request: /mnt/usb/ca.pem: no such file or directory" >"$t/started"
-                  expect "after a boot, with a disk that was mounted too late" 0 "it works now" V; did "up V" "it is started"
+                  expect "after a boot, with a disk that was mounted too late" 0 "works: healthy" V; did "up V" "it is started"
 echo "exited 0 " >"$t/started"
                   expect "a proxy that someone stopped" 0 "up to date" V; didnt "up V" "stays off"
 echo "running 0 " >"$t/started"; touch "$t/half"; echo UNPROVEN=1 >>"$t/dir/.state"
-                  expect "a sidecar that a run cut short left half replaced" 0 "it works now" V
+                  expect "a sidecar that a run cut short left half replaced" 0 "works: healthy" V
                   did "clear sidecar" "what is left of it goes"; didnt "down" "the proxy stays up"; sidecar_is V "after that"
 echo "invalid mount" >"$t/half"
                   expect "a sidecar whose new settings Docker refuses" 1 "not applied" V --apply
@@ -342,7 +201,7 @@ echo "invalid mount" >"$t/half"
 latest W 50 52;   expect "the next night, with a new build" 1 "did not start the zap-sidecar" V
                   didnt "clear sidecar" "the one that runs still stays"; sidecar_is V "after that"
 rm "$t/half"; latest V 60 51
-                  expect "until they are right" 0 "it works now" V
+                  expect "until they are right" 0 "works: healthy" V
 
 # ---- runs that end early, and rollbacks ----
 latest W 50 52;   touch "$t/term"; expect "a run that systemd stops" 143 "updating" W; did "ping fail" "is no success"
