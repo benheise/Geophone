@@ -65,14 +65,21 @@ func originFinding(det string, o *Origin, id int, url, key string) Finding {
 
 // TLSDetector reports weaknesses in the certificates and TLS parameters
 // sites actually use.
-type TLSDetector struct{ Now func() time.Time }
+type TLSDetector struct {
+	Now func() time.Time // for records without a time; nil: time.Now
+}
 
 func (TLSDetector) Name() string { return "tls" }
 
 func (d TLSDetector) InspectOrigin(_ context.Context, o *Origin, id int, url string, emit Emit) {
-	now := time.Now
-	if d.Now != nil {
-		now = d.Now
+	// A record can be old (the sidecar was down, or is new next to a ZAP that
+	// has been running for weeks), and so is the certificate in it: what
+	// counts is how long it had left then.
+	at := o.Time
+	if at.IsZero() {
+		if at = time.Now(); d.Now != nil {
+			at = d.Now()
+		}
 	}
 	add := func(key, name string, risk Risk, ev, desc, sol string, cwe int) {
 		f := originFinding(d.Name(), o, id, url, key)
@@ -94,16 +101,18 @@ func (d TLSDetector) InspectOrigin(_ context.Context, o *Origin, id int, url str
 			"Prefer adding the host's CA with ZAP_TLS_CA_FILE over skipping verification.", 295)
 	}
 	leaf := o.Chain[0]
-	left := leaf.NotAfter.Sub(now())
+	left := leaf.NotAfter.Sub(at)
+	days := fmt.Sprintf("When it was seen on %s, the site's certificate had %.1f days left.", at.Format(time.DateOnly), left.Hours()/24)
 	switch {
 	case left < 0:
-		add("expired", "Site Certificate Expired", Medium, "notAfter "+leaf.NotAfter.Format(time.DateOnly), "The site's certificate has expired.", "Renew the certificate.", 298)
+		add("expired", "Site Certificate Expired", Medium, "notAfter "+leaf.NotAfter.Format(time.DateOnly),
+			"The site's certificate had expired when it was seen on "+at.Format(time.DateOnly)+".", "Renew the certificate.", 298)
 	case left < 7*24*time.Hour:
 		add("expiring", "Site Certificate Expires Within 7 Days", Medium, "notAfter "+leaf.NotAfter.Format(time.DateOnly),
-			fmt.Sprintf("The site's certificate expires in %.1f days.", left.Hours()/24), "Renew the certificate, and automate renewal.", 298)
+			days, "Renew the certificate, and automate renewal.", 298)
 	case left < 30*24*time.Hour:
 		add("expiring", "Site Certificate Expires Within 30 Days", Low, "notAfter "+leaf.NotAfter.Format(time.DateOnly),
-			fmt.Sprintf("The site's certificate expires in %.0f days.", left.Hours()/24), "Renew the certificate, and automate renewal.", 298)
+			days, "Renew the certificate, and automate renewal.", 298)
 	}
 	if life := leaf.NotAfter.Sub(leaf.NotBefore); life > 398*24*time.Hour && o.Verified && !leaf.SelfSig {
 		add("lifetime", "Site Certificate Valid Longer Than 398 Days", Info, fmt.Sprintf("%.0f days", life.Hours()/24),

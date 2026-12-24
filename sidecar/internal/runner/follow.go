@@ -1,0 +1,427 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/benheise/geophone/sidecar/internal/detect"
+	"github.com/benheise/geophone/sidecar/internal/enrich"
+	"github.com/benheise/geophone/sidecar/internal/zapapi"
+)
+
+// How the sidecar follows ZAP. ZAP's API has no way to ask for what is new:
+// its lists read and compare every record of the session on each call, which
+// takes seconds of ZAP's time after some days of browsing. So messages are
+// asked for one at a time by ID, which is a single indexed lookup, and the
+// lists only now and then (pacer).
+
+// ---------------------------------------------------------------- state --
+
+// position is how far one ZAP session has been read.
+type position struct {
+	Session string `json:"session"`
+	LastID  int    `json:"last_message_id"`
+	// NextAlert is the lowest alert ID not read yet, and AlertOffset how many
+	// alerts ZAP's list has before it.
+	NextAlert   int `json:"next_alert_id"`
+	AlertOffset int `json:"alert_offset"`
+	// Feeds says which KEV and EPSS data the alerts were compared with.
+	Feeds string `json:"feeds,omitempty"`
+	// Marks are the first message and the last few, to recognise the history
+	// by (checkHistory).
+	Marks []mark `json:"marks,omitempty"`
+}
+
+// mark is a message's ID and time (Unix milliseconds).
+type mark struct {
+	ID int   `json:"id"`
+	At int64 `json:"at"`
+}
+
+const marksKept = 9
+
+func (p *position) mark(id int, at time.Time) {
+	if len(p.Marks) >= marksKept {
+		p.Marks = slices.Delete(p.Marks, 1, 2)
+	}
+	p.Marks = append(p.Marks, mark{id, at.UnixMilli()})
+}
+
+// state is what state.json holds.
+type state struct {
+	position
+	OriginsInode uint64 `json:"origins_inode,omitempty"`
+	OriginsOff   int64  `json:"origins_offset"`
+	// Earlier are the positions in other sessions, the last one used first.
+	Earlier []position `json:"earlier,omitempty"`
+}
+
+func (r *Runner) loadState() {
+	b, err := os.ReadFile(filepath.Join(r.c.DataDir, "state.json"))
+	if err == nil {
+		err = json.Unmarshal(b, &r.st)
+	}
+	if err != nil && !os.IsNotExist(err) {
+		log.Printf("state.json: %v; starting over", err)
+		r.st = state{}
+	}
+}
+
+// saveState writes state.json if the state has changed since this process
+// last wrote it: a poll that found nothing new writes nothing.
+func (r *Runner) saveState() {
+	b, _ := json.Marshal(r.st)
+	if string(b) == r.saved {
+		return
+	}
+	p := filepath.Join(r.c.DataDir, "state.json")
+	err := os.WriteFile(p+".tmp", b, 0o600)
+	if err == nil {
+		err = os.Rename(p+".tmp", p)
+	}
+	if err != nil {
+		r.stateTrouble.log("WARNING: the position in ZAP's history can't be saved, and would be lost in a restart: %v", err)
+		return
+	}
+	r.saved = string(b)
+}
+
+// ------------------------------------------------------------- sessions --
+
+// openSession goes to ZAP's current session: to where it was left, when it
+// was read before.
+func (r *Runner) openSession(loc string) {
+	if loc != r.st.Session {
+		if r.st.LastID > 0 {
+			r.st.Earlier = slices.Insert(r.st.Earlier, 0, r.st.position)
+		}
+		was := r.st.Session
+		r.st.position = position{Session: loc}
+		for i, p := range r.st.Earlier {
+			if p.Session == loc {
+				r.st.position = p
+				r.st.Earlier = slices.Delete(r.st.Earlier, i, i+1)
+				break
+			}
+		}
+		r.st.Earlier = r.st.Earlier[:min(len(r.st.Earlier), sessionsKept-1)]
+		switch {
+		case r.st.LastID > 0:
+			log.Printf("ZAP session changed to %s; going on after message %d", loc, r.st.LastID)
+		case was != "":
+			log.Printf("ZAP session changed to %s; starting over in it", loc)
+		}
+	}
+	r.opened, r.checked = true, false
+	r.hosts = map[string]hostMsg{}
+	r.unreadable = 0
+	r.gate.reset()
+	if err := r.sink.SetSession(loc); err != nil {
+		log.Printf("WARNING: what was found in this session can't be kept in %s: %s", r.c.DataDir, oneLine(err))
+	}
+}
+
+// checkHistory makes sure that the position is one in the history ZAP has.
+// It need not be, although the session's location is the same: that of a
+// temporary session (ZAP_SESSION=none) is always empty, and a session can be
+// made anew under its old name. Message IDs then start at 1 again, and the
+// one after the last would not come for a long time. ZAP can also lose its
+// last writes when it is killed.
+func (r *Runner) checkHistory(ctx context.Context) error {
+	p := &r.st.position
+	if p.LastID == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	if len(p.Marks) == 0 {
+		// Written by an earlier version, or nothing but placeholders so far.
+		ok, err := r.api.Exists(ctx, p.LastID)
+		if err != nil && !zapapi.Answered(err) {
+			return err
+		}
+		if !ok && err == nil {
+			// Perhaps the same history without that message: what was found
+			// in it stays known.
+			log.Printf("message %d is not in ZAP's history; reading it from the start", p.LastID)
+			*p = position{Session: p.Session}
+		}
+		return nil
+	}
+	for i := len(p.Marks) - 1; i >= 0; i-- {
+		e, err := r.api.MessageHAR(ctx, p.Marks[i].ID)
+		switch {
+		case errors.Is(err, zapapi.ErrNotExist):
+			continue
+		case err != nil && !zapapi.Answered(err):
+			return err
+		case err != nil:
+			return nil // ZAP has the message, and can't show it now
+		case e.Time().UnixMilli() != p.Marks[i].At:
+			continue
+		}
+		if i < len(p.Marks)-1 {
+			log.Printf("message %d is not in ZAP's history; reading it from message %d", p.LastID, p.Marks[i].ID)
+			p.LastID, p.Marks = p.Marks[i].ID, p.Marks[:i+1]
+		}
+		return nil
+	}
+	log.Printf("ZAP has a new history in the same session; starting over in it")
+	*p = position{Session: p.Session}
+	if err := r.sink.Forget(); err != nil {
+		log.Printf("WARNING: what was found in this session can't be kept in %s: %s", r.c.DataDir, oneLine(err))
+	}
+	return nil
+}
+
+// ------------------------------------------------------------- messages --
+
+// listTimeout is how long ZAP may take to go through its messages or alerts.
+const listTimeout = 5 * time.Minute
+
+// ahead are the distances at which laterMessage looks for a message.
+var ahead = []int{1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536}
+
+// laterMessage returns the ID of a message after id, which is the first one
+// missing, or 0 when there seems to be none.
+//
+// Live, ZAP uses every ID. But when it closes a session it deletes the
+// placeholders its site tree has among the messages, and when it opens the
+// session again it adds as many new ones at the end: a gap can be as long as
+// the site tree, and what follows it is as long again. So it is enough to
+// look at the next few IDs and then at ever greater distances. Should that
+// miss something, the list of messages has it.
+func (r *Runner) laterMessage(ctx context.Context, id int) (int, error) {
+	if r.look.due() {
+		start := time.Now()
+		for _, d := range ahead {
+			ok, err := r.api.Exists(ctx, id+d)
+			if err != nil && !zapapi.Answered(err) {
+				return 0, err
+			}
+			if ok {
+				r.look.asked(time.Since(start), true)
+				return id + d, nil
+			}
+		}
+		r.look.asked(time.Since(start), false)
+	}
+	if r.list.due() {
+		ctx, cancel := context.WithTimeout(ctx, listTimeout)
+		defer cancel()
+		start := time.Now()
+		last, err := r.api.LastVisibleID(ctx)
+		r.list.asked(time.Since(start), last > id)
+		if err != nil {
+			return 0, fmt.Errorf("list of messages: %w", err)
+		}
+		if last > id {
+			return last, nil
+		}
+	}
+	return 0, nil
+}
+
+// readableAfter reports whether ZAP can give one of the next messages.
+func (r *Runner) readableAfter(ctx context.Context, id int) bool {
+	for _, d := range ahead[:10] {
+		if ok, err := r.api.Exists(ctx, id+d); ok || err != nil && !zapapi.Answered(err) {
+			return ok
+		}
+	}
+	return false
+}
+
+// pollMessages walks message IDs upward and inspects each one. ZAP's list of
+// messages leaves out some types, and IDs can have gaps, so a missing ID is
+// skipped only when a later one is known to exist.
+func (r *Runner) pollMessages(ctx context.Context) error {
+	later := 0 // a message known to exist
+	for n := 0; n < 1000 && ctx.Err() == nil; n++ {
+		id := r.st.LastID + 1
+		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		e, err := r.api.MessageHAR(cctx, id)
+		cancel()
+		if err == nil || errors.Is(err, zapapi.ErrNotExist) || errors.Is(err, zapapi.ErrTooLarge) {
+			r.unreadable = 0
+		}
+		switch {
+		case errors.Is(err, zapapi.ErrNotExist):
+			if id >= later {
+				if later, err = r.laterMessage(ctx, id); err != nil || later == 0 {
+					return err
+				}
+			}
+			r.st.LastID = id // a gap
+			continue
+		case errors.Is(err, zapapi.ErrTooLarge):
+			log.Printf("message %d is larger than SIDECAR_MAX_HAR_MB; skipped", id)
+			r.st.LastID = id
+			continue
+		case err != nil:
+			// If it is only this message that ZAP fails at, those after it
+			// must not wait for ever.
+			if r.unreadable++; r.unreadable < 5 || !r.readableAfter(ctx, id) {
+				return fmt.Errorf("message %d: %w", id, err)
+			}
+			log.Printf("message %d can't be read and is skipped: %v", id, err)
+			r.unreadable = 0
+			r.st.LastID = id
+			continue
+		}
+		r.st.LastID = id
+		r.alive()
+		zid, typ := e.ZAP()
+		if typ == 0 || e.Response.Status == 0 {
+			continue // a placeholder in ZAP's site tree
+		}
+		m, err := e.Message(r.c.MaxBody)
+		if err != nil {
+			log.Printf("message %d: %v", zid, err)
+			continue
+		}
+		m.ID = zid
+		r.st.mark(id, e.Time())
+		r.messages++
+		r.look.soon()
+		r.list.soon()
+		r.alerts.soon()
+		// Before a large message, record that it was reached: if a detector
+		// exhausts memory on it, the restarted sidecar goes on with the next
+		// message instead of dying on this one again.
+		if len(m.RespBody) >= 128<<10 {
+			r.saveState()
+		}
+		r.set.Inspect(ctx, m, r.emit)
+		// After the detectors: the URL is kept without what they redact.
+		if len(r.hosts) >= 20000 {
+			clear(r.hosts)
+		}
+		r.hosts[m.Host()] = hostMsg{id: zid, url: detect.Truncate(m.SafeURL(), 1000)}
+	}
+	return nil
+}
+
+// --------------------------------------------------------------- alerts --
+
+// pollAlerts adds KEV and EPSS context to ZAP's own alerts that name CVEs.
+func (r *Runner) pollAlerts(ctx context.Context) error {
+	if r.set.Enrich == nil || !r.set.Enrich.Ready() || !r.feedsSettled() {
+		return nil // ZAP's alerts wait for the feeds
+	}
+	p := &r.st.position
+	if feeds := r.set.Enrich.Status(); feeds != p.Feeds {
+		// Alerts from before can be about a CVE that is listed only now.
+		p.Feeds, p.NextAlert, p.AlertOffset = feeds, 0, 0
+		r.alerts.now()
+	}
+	if !r.alerts.due() {
+		return nil
+	}
+	start := time.Now()
+	found := false
+	for size, shifts := 1000, 0; ctx.Err() == nil; {
+		cctx, cancel := context.WithTimeout(ctx, listTimeout)
+		// ZAP counts from 1: the page starts with the last alert read.
+		alerts, err := r.api.Alerts(cctx, p.AlertOffset, size)
+		cancel()
+		if errors.Is(err, zapapi.ErrTooLarge) && size > 2 {
+			size = max(2, size/5)
+			continue
+		}
+		if err != nil {
+			r.alerts.asked(time.Since(start), false)
+			return fmt.Errorf("alerts: %w", err)
+		}
+		more := len(alerts) == size
+		if p.AlertOffset > 0 {
+			// If it doesn't, alerts before it were deleted: go through the
+			// list, which is ordered by ID, again.
+			if len(alerts) == 0 || alertID(alerts[0]) >= p.NextAlert {
+				if shifts++; shifts > 3 {
+					break
+				}
+				p.AlertOffset = 0
+				continue
+			}
+			alerts = alerts[1:]
+		}
+		for _, a := range alerts {
+			p.AlertOffset++
+			id := alertID(a)
+			if id < p.NextAlert {
+				continue // read before
+			}
+			p.NextAlert = id + 1
+			found = true
+			r.inspectAlert(ctx, a)
+		}
+		if !more {
+			break
+		}
+	}
+	r.alerts.asked(time.Since(start), found)
+	return nil
+}
+
+func alertID(a zapapi.Alert) int {
+	id, err := strconv.Atoi(a.ID)
+	if err != nil {
+		return -1
+	}
+	return id
+}
+
+func (r *Runner) inspectAlert(ctx context.Context, a zapapi.Alert) {
+	if a.PluginID == "-1" {
+		return // added through the API, ours included
+	}
+	text := a.Description + "\n" + a.OtherInfo + "\n" + a.Reference
+	for k := range a.Tags {
+		text += "\n" + k
+	}
+	if len(enrich.CVEsIn(text)) == 0 {
+		return
+	}
+	mid, _ := strconv.Atoi(a.MessageID)
+	za := enrich.ZAPAlert{ID: a.ID, PluginID: a.PluginID, Name: a.Name, URL: a.URL, Param: a.Param, Evidence: a.Evidence, MessageID: mid, Text: text}
+	r.set.Enrich.Alert(za, func(f detect.Finding) {
+		if u, err := url.Parse(a.URL); err == nil {
+			f.Host = (&detect.Message{URL: u}).Host()
+		}
+		if r.sink.Seen(f) {
+			return
+		}
+		r.redact(ctx, &f)
+		r.sink.Emit(f)
+	})
+}
+
+// redact takes the secrets of the message a finding is about out of it. The
+// finding was made from ZAP's alert, which quotes the message's URL as it is.
+func (r *Runner) redact(ctx context.Context, f *detect.Finding) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	e, err := r.api.MessageHAR(ctx, f.MessageID)
+	if err == nil {
+		var m *detect.Message
+		if m, err = e.Message(r.c.MaxBody); err == nil {
+			f.Scrub(r.set.Secrets(ctx, m))
+			return
+		}
+	}
+	// Without the message, no part of the URL is known to be harmless.
+	if u, perr := url.Parse(f.URL); perr == nil {
+		f.URL = (&url.URL{Scheme: u.Scheme, Host: u.Host}).String() + "/"
+	}
+	f.Evidence, f.Param = "", ""
+}

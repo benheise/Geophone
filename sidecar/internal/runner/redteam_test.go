@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/benheise/geophone/sidecar/internal/detect"
 )
@@ -162,7 +163,11 @@ func TestEnrichGate(t *testing.T) {
 	if ok, _ := g.admit("https://other.example:443", "lodash:4.17.21"); ok {
 		t.Error("the same version was admitted twice")
 	}
-	g.retry("https://other.example:443", "lodash:4.17.21")
+	g.retry("https://other.example:443", "lodash:4.17.21", time.Hour)
+	if ok, _ := g.admit("https://other.example:443", "lodash:4.17.21"); ok {
+		t.Error("a failed lookup was admitted again at once")
+	}
+	g.retry("https://other.example:443", "lodash:4.17.21", 0)
 	if ok, _ := g.admit("https://other.example:443", "lodash:4.17.21"); !ok {
 		t.Error("a failed lookup was not admitted again")
 	}

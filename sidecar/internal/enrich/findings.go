@@ -2,6 +2,7 @@ package enrich
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -164,22 +165,17 @@ func (e *Enricher) Component(ctx context.Context, tech detect.Finding, emit dete
 	}
 	if len(vulns) > 0 {
 		var cves []string
-		worstCVSS, worstSev := 0.0, ""
+		worstCVSS, worst := 0.0, 0
 		for _, v := range vulns {
 			cves = append(cves, v.CVEs...)
-			if v.CVSS > worstCVSS {
-				worstCVSS = v.CVSS
-			}
-			if sevRank(v.Severity) > sevRank(worstSev) {
-				worstSev = v.Severity
-			}
+			worstCVSS = max(worstCVSS, v.CVSS)
+			worst = max(worst, v.rank())
 		}
 		ctxs := e.contextFor(cves)
 		if f, ok := kevFinding(base, name, ctxs); ok {
 			emit(f)
 		}
 		f := base
-		f.Key = "vuln:" + tech.Key
 		f.Name = "Vulnerable Component: " + str(d["name"])
 		f.Risk = detect.Medium
 		maxEPSS := 0.0
@@ -189,11 +185,14 @@ func (e *Enricher) Component(ctx context.Context, tech detect.Finding, emit dete
 			}
 		}
 		switch {
-		case maxEPSS >= epssHigh || worstCVSS >= 9 || worstSev == "CRITICAL":
+		case maxEPSS >= epssHigh || worstCVSS >= 9 || worst == 4:
 			f.Risk = detect.High
-		case sevRank(worstSev) <= 1 && worstSev != "":
-			f.Risk = detect.Low
+		case worst == 1:
+			f.Risk = detect.Low // every one of them is rated low
 		}
+		// The rating is part of the key: when a feed raises it, the component
+		// is reported again at the new one.
+		f.Key = "vuln:" + tech.Key + ":" + f.Risk.String()
 		f.Confidence = detect.ConfMedium
 		f.Evidence = name
 		f.Description = fmt.Sprintf("%s has %d known vulnerabilit%s (%s). The version was read from the response, so a backported fix would not show.", name, len(vulns), plural(len(vulns), "y", "ies"), source)
@@ -225,7 +224,7 @@ func (e *Enricher) Component(ctx context.Context, tech detect.Finding, emit dete
 
 	if slug := str(d["eol"]); slug != "" {
 		st, err := e.EOL(ctx, slug, version)
-		if err != nil && err != errNotFound {
+		if err != nil && !errors.Is(err, errNotFound) {
 			errs = append(errs, err)
 		}
 		if st != nil && st.EOL {
@@ -250,13 +249,16 @@ func (e *Enricher) Component(ctx context.Context, tech detect.Finding, emit dete
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("%s: %v", name, errs[0])
+		return fmt.Errorf("%s: %w", name, errors.Join(errs...))
 	}
 	return nil
 }
 
-func sevRank(s string) int {
-	switch strings.ToUpper(s) {
+// rank orders severities from 1 (low) to 4 (critical). One that is missing
+// (a CVE waiting for analysis, a malicious package) is taken from the score,
+// or counts as medium: not knowing is no reason to call something low.
+func (v Vuln) rank() int {
+	switch strings.ToUpper(v.Severity) {
 	case "CRITICAL":
 		return 4
 	case "HIGH":
@@ -266,7 +268,15 @@ func sevRank(s string) int {
 	case "LOW":
 		return 1
 	}
-	return 0
+	switch {
+	case v.CVSS >= 9:
+		return 4
+	case v.CVSS >= 7:
+		return 3
+	case v.CVSS > 0 && v.CVSS < 4:
+		return 1
+	}
+	return 2
 }
 
 var cveRe = regexp.MustCompile(`CVE-\d{4}-\d{4,7}`)

@@ -450,6 +450,18 @@ func TestTLS(t *testing.T) {
 	if got := collectOrigin(d, good); len(got) != 0 {
 		t.Errorf("good site flagged: %v", names(got))
 	}
+	// A record from weeks ago is about the certificate of that time, which
+	// has been renewed since.
+	old := *good
+	old.Time = now.AddDate(0, -3, 0)
+	old.Chain = []OriginCert{{NotBefore: now.AddDate(0, -4, 0), NotAfter: now.AddDate(0, -1, 0), KeyType: "ECDSA", KeyBits: 256, SigAlg: "ECDSA-SHA256"}}
+	if got := collectOrigin(d, &old); len(got) != 0 {
+		t.Errorf("a certificate that was good when it was seen: %v", names(got))
+	}
+	old.Time = now.AddDate(0, -1, -3)
+	if f := collectOrigin(d, &old)["Site Certificate Expires Within 7 Days"]; !strings.Contains(f.Description, "on 2026-11-08, the site's certificate had 3.0 days left") {
+		t.Errorf("a certificate that was about to expire: %+v", f)
+	}
 	bad := &Origin{Scheme: "https", Host: "mitm.test", Port: "443", Error: "certificate verification failed: x509: certificate signed by unknown authority"}
 	if f := collectOrigin(d, bad)["Site Certificate Failed Verification"]; f.Risk != Medium {
 		t.Errorf("verify failure: %+v", f)

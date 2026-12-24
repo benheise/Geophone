@@ -60,12 +60,22 @@ func rawInt(r json.RawMessage) int {
 	return n
 }
 
-// ZAPID returns ZAP's history ID and type for the entry (0, -1 if absent).
+// ZAP returns ZAP's history ID and type for the entry (0, -1 if absent).
 func (e *Entry) ZAP() (id, typ int) {
 	if len(e.ZAPType) == 0 {
 		return rawInt(e.ZAPID), -1
 	}
 	return rawInt(e.ZAPID), rawInt(e.ZAPType)
+}
+
+// Time is when the request was sent (zero when the entry doesn't say).
+func (e *Entry) Time() time.Time {
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.000-07:00"} {
+		if t, err := time.Parse(layout, e.Started); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 func headers(list []nv) http.Header {
@@ -76,14 +86,19 @@ func headers(list []nv) http.Header {
 	return h
 }
 
-// Message converts an entry. Response bodies longer than maxBody are cut
-// (the detectors look at the start of a body only).
+// MaxString is how many characters of a body Message needs to make maxBody
+// bytes: base64 takes four for three.
+func MaxString(maxBody int) int { return (maxBody/3 + 1) * 4 }
+
+// Message converts an entry. Request and response bodies longer than maxBody
+// are cut (the detectors look at the start of a body only).
 func (e *Entry) Message(maxBody int) (*detect.Message, error) {
 	u, err := url.Parse(e.Request.URL)
 	if err != nil {
 		return nil, fmt.Errorf("url: %w", err)
 	}
 	m := &detect.Message{
+		Time:       e.Time(),
 		Method:     e.Request.Method,
 		URL:        u,
 		ReqHeader:  headers(e.Request.Headers),
@@ -91,19 +106,14 @@ func (e *Entry) Message(maxBody int) (*detect.Message, error) {
 		RespHeader: headers(e.Response.Headers),
 	}
 	m.ID, _ = e.ZAP()
-	if t, err := time.Parse(time.RFC3339Nano, e.Started); err == nil {
-		m.Time = t
-	} else if t, err := time.Parse("2006-01-02T15:04:05.000-07:00", e.Started); err == nil {
-		m.Time = t
-	}
 	if pd := e.Request.PostData; pd != nil {
-		m.ReqBody = []byte(pd.Text)
+		m.ReqBody = []byte(pd.Text[:min(len(pd.Text), maxBody)])
 	}
 	c := e.Response.Content
 	text := c.Text
 	if strings.EqualFold(c.Encoding, "base64") {
-		// Decode no more than needed: 4 base64 characters make 3 bytes.
-		if limit := (maxBody/3 + 1) * 4; len(text) > limit {
+		// Decode no more than needed.
+		if limit := MaxString(maxBody); len(text) > limit {
 			text = text[:limit]
 		}
 		b, err := base64.StdEncoding.DecodeString(text)
@@ -117,7 +127,7 @@ func (e *Entry) Message(maxBody int) (*detect.Message, error) {
 		}
 		m.RespBody = b
 	} else {
-		m.RespBody = []byte(text)
+		m.RespBody = []byte(text[:min(len(text), maxBody)])
 	}
 	if len(m.RespBody) > maxBody {
 		m.RespBody = m.RespBody[:maxBody]

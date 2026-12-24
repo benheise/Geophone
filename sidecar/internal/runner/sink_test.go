@@ -2,6 +2,7 @@ package runner
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -54,16 +55,26 @@ func TestSinkDedupe(t *testing.T) {
 		t.Fatalf("after restart: %d lines", n)
 	}
 
-	// A new session raises it again and drops the old session's set.
+	// A new session raises it again, and going back to the old one does not.
 	s = NewSink(dir, "Sidecar: ", 60, nil)
 	s.SetSession("/home/zap/session/passive-2026-W51.session")
 	s.Emit(f)
-	s.Close()
+	s.SetSession("/home/zap/session/passive-2026-W50.session")
+	s.Emit(f)
 	if n := lines(t, filepath.Join(dir, "findings.jsonl")); n != 4 {
 		t.Fatalf("new session: %d lines", n)
 	}
-	if seen, _ := filepath.Glob(filepath.Join(dir, "seen-*.txt")); len(seen) != 1 {
+	// Only the sets of the sessions used last are kept.
+	for i := range 20 {
+		s.SetSession(fmt.Sprintf("/home/zap/session/other-%d.session", i))
+		s.Emit(f)
+	}
+	s.Close()
+	if seen, _ := filepath.Glob(filepath.Join(dir, "seen-*.txt")); len(seen) != sessionsKept {
 		t.Errorf("seen files: %v", seen)
+	}
+	if queues, _ := filepath.Glob(filepath.Join(dir, "alerts-*.jsonl")); len(queues) != sessionsKept {
+		t.Errorf("alert queues: %v", queues)
 	}
 	if st, _ := os.Stat(filepath.Join(dir, "findings.jsonl")); st.Mode().Perm() != 0o600 {
 		t.Errorf("findings.jsonl mode %v", st.Mode())

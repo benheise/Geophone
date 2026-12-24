@@ -66,6 +66,14 @@ func (m *Message) Host() string {
 	return m.URL.Scheme + "://" + strings.ToLower(m.URL.Hostname()) + ":" + port
 }
 
+// SafeURL is the message's URL without credentials and without the secret
+// values found so far.
+func (m *Message) SafeURL() string {
+	f := Finding{URL: m.URL.String()}
+	f.Scrub(m.Sensitive)
+	return f.URL
+}
+
 // IsHTML reports whether the response is an HTML document.
 func (m *Message) IsHTML() bool {
 	return m.MIME == "text/html" || m.MIME == "application/xhtml+xml"

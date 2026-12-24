@@ -213,7 +213,9 @@ type CORSDetector struct{}
 
 func (CORSDetector) Name() string { return "cors" }
 
-func siteOf(host string) string {
+// SiteOf returns the registrable domain a host name belongs to (example.co.uk
+// for a.b.example.co.uk), or the host itself when it has none.
+func SiteOf(host string) string {
 	h := strings.TrimSuffix(strings.ToLower(host), ".")
 	if net.ParseIP(h) != nil {
 		return h
@@ -251,7 +253,7 @@ func (d CORSDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	if err != nil || o.Host == "" || strings.EqualFold(o.Host, m.URL.Host) {
 		return
 	}
-	cross := siteOf(o.Hostname()) != siteOf(m.URL.Hostname())
+	cross := SiteOf(o.Hostname()) != SiteOf(m.URL.Hostname())
 	f.Key = "reflect:" + origin
 	f.Evidence = "Origin: " + origin + " -> Access-Control-Allow-Origin: " + acao
 	switch {
