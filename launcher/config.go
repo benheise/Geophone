@@ -403,21 +403,25 @@ func ParseRuleIDs(s string) ([]int, error) {
 // launcherOwned are the ZAP option prefixes the launcher sets itself: every
 // api.* key (the key, who may call the API, HTTPS, and switches such as
 // api.disablekey or api.autofillkey that would undo them) and the proxy
-// settings. Passing them as extra arguments would silently weaken or break
-// the configuration.
-var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy"}
+// settings, one of them also by the old name that ZAP still takes over from.
+// Passing them as extra arguments would silently weaken or break the
+// configuration.
+var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy", "connection.proxyChain"}
 
 // configKey returns the option of a -config argument as launcherOwned has it,
-// in lower case. ZAP skips dots in front of a key, and in each of its parts
-// drops an index in brackets with whatever follows it: "api(0).disablekey",
-// "api(0)x.disablekey" and ".api.disablekey" are all api.disablekey.
+// in lower case. It reads the key as ZAP's configuration does: two dots stand
+// for a dot within a name, dots in front are skipped, and an index in brackets
+// is dropped with whatever follows it in the name. So "api(0).disablekey",
+// "api(0)x...disablekey" and ".api.disablekey" are all api.disablekey.
 func configKey(arg string) string {
 	key, _, _ := strings.Cut(strings.ToLower(arg), "=")
-	parts := strings.Split(strings.TrimLeft(key, ". \t"), ".")
-	for i, part := range parts {
-		parts[i], _, _ = strings.Cut(part, "(")
+	var names []string
+	for _, part := range strings.Split(strings.ReplaceAll(strings.TrimSpace(key), "..", ""), ".") {
+		if name, _, _ := strings.Cut(part, "("); name != "" {
+			names = append(names, name)
+		}
 	}
-	return strings.Join(parts, ".")
+	return strings.Join(names, ".")
 }
 
 // checkExtraArgs refuses extra ZAP arguments that would undo what the
