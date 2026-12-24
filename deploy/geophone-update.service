@@ -1,9 +1,10 @@
 [Unit]
-Description=Verify and install the newest Geophone images
+Description=Check that Geophone works, and install its newest images
 Wants=network-online.target
 After=network-online.target docker.service time-sync.target
 Requires=docker.service
-# A failed run (verification, pre-check, or a rollback) is sent to NOTIFY_URL
+# A failed run (the proxy doesn't work, a build doesn't verify, or was rolled
+# back) is sent to NOTIFY_URL
 OnFailure=geophone-update-notify.service
 
 [Service]
@@ -13,7 +14,7 @@ Environment=GEOPHONE_DIR=/opt/geophone
 Environment=HOME=/var/lib/geophone-update
 StateDirectory=geophone-update
 ExecStart=/opt/geophone/update.sh
-# Verification, two pulls, a switch and, if it fails, the switch back
+# The check, verification, two pulls, a switch and, if it fails, the switch back
 TimeoutStartSec=60min
 
 # The script needs the Docker socket, its own directory and the network

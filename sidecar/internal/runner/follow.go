@@ -372,7 +372,7 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 			if len(r.hosts) >= 20000 {
 				clear(r.hosts)
 			}
-			r.hosts[m.Host()] = hostMsg{id: zid, at: m.Time, url: detect.Truncate(m.SafeURL(), 1000)}
+			r.hosts[m.Host()] = hostMsg{id: zid, at: m.Time, url: detect.Truncate(m.SafeURL(), 1000), mask: m.HostMask()}
 		}
 		r.st.past(id)
 		r.st.mark(id, e.Time())

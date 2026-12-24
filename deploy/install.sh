@@ -18,7 +18,9 @@
 #   4. verifies the newest images and starts them (update.sh does this). An
 #      existing container is only stopped and renamed until the new one works,
 #      and is put back if it doesn't
-#   5. installs the nightly update timer
+#   5. installs the nightly timer: it checks that the proxy works, copies the
+#      root CA and the API key to /opt/geophone/backup when they are new, and
+#      updates
 #
 # Safe to run again: it refreshes the scripts, the compose file and the units,
 # and keeps .env, the override file and the volumes. A compose file that the
@@ -30,9 +32,10 @@
 #                       default: this machine's LAN address), or "all"
 #   --no-sidecar        run ZAP alone
 #   --soak-hours N      install a build only N hours after first seeing it (default 48)
-#   --update-time HH:MM when the nightly check runs (default 05:30)
-#   --notify URL        ntfy-style URL that hears about updates and failures
-#                       (this machine's name and the builds, not the sites)
+#   --update-time HH:MM when the nightly run starts (default 05:30)
+#   --notify URL        ntfy-style URL that hears about updates, failures and
+#                       a proxy that stopped working (this machine's name and
+#                       the builds, not the sites)
 #   --healthcheck URL   dead-man's switch pinged after each run
 #   --no-timer          do not install the timer
 #   --repo OWNER/REPO   a fork, spelled as GitHub spells it
@@ -258,6 +261,7 @@ installed() { grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null; }
 # the files as they are now. The nightly runs then try again, and fail.
 unproven() { grep -q '^UNPROVEN=.' "$DIR/.state" 2>/dev/null; }
 KEPT=$DIR/docker-compose.yml.previous   # the last one that worked, until the new one does
+marked=""   # did this run set that mark?
 if [ "$OLD" = ours ] && [ -e "$DIR/docker-compose.yml" ]; then
   new=(-f "$TMPD/docker-compose.yml")
   [ ! -e "$OVERRIDE" ] || new+=(-f "$OVERRIDE")
@@ -269,7 +273,7 @@ if [ "$OLD" = ours ] && [ -e "$DIR/docker-compose.yml" ]; then
     cp -p "$DIR/docker-compose.yml" "$KEPT.new"
     mv -f "$KEPT.new" "$KEPT"
   fi
-  if installed && ! unproven; then echo "UNPROVEN=1" >>"$DIR/.state"; fi
+  if installed && ! unproven; then echo "UNPROVEN=1" >>"$DIR/.state"; marked=1; fi
 fi
 install -m 0755 "$TMPD/deploy/update.sh" "$TMPD/scripts/verify-image.sh" "$DIR/"
 install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
@@ -436,8 +440,14 @@ updater() { # fails when update.sh does (pipefail)
 if [ "$OLD" = ours ] && installed; then
   step "Starting the build that runs here with the new files"
   was=$(docker inspect -f '{{.State.Health.Status}}' zap 2>/dev/null) || was=missing
-  if updater --apply; then
+  rc=0; updater --apply || rc=$?
+  if [ "$rc" = 0 ]; then
     :
+  elif [ "$rc" = 3 ]; then
+    # ZAP would not come back from a restart, so the files from before stay, too
+    [ ! -e "$KEPT" ] || mv -f "$KEPT" "$DIR/docker-compose.yml"
+    [ -z "$marked" ] || sed -i '/^UNPROVEN=/d' "$DIR/.state"
+    die "the running containers were not touched. Put a copy of the keys back first (above), then run this again."
   elif [ -e "$KEPT" ] && ! cmp -s "$KEPT" "$DIR/docker-compose.yml"; then
     note "trying it with the docker-compose.yml from before"
     cp -p "$KEPT" "$DIR/docker-compose.yml"
@@ -484,7 +494,7 @@ ok "Geophone $(getval GEOPHONE_VERSION) is running"
 
 # ---- timer ----
 if [ "$TIMER" = 1 ] && [ -d /run/systemd/system ]; then
-  step "Installing the nightly update timer"
+  step "Installing the nightly timer"
   for f in geophone-update.service geophone-update-notify.service geophone-update.timer; do
     sed "s#/opt/geophone#$DIR#g" "$TMPD/deploy/$f" >"/etc/systemd/system/$f"
   done
@@ -499,7 +509,7 @@ if [ "$TIMER" = 1 ] && [ -d /run/systemd/system ]; then
   fi
   systemctl daemon-reload
   systemctl enable --now geophone-update.timer >/dev/null 2>&1 || die "could not enable geophone-update.timer."
-  ok "$(systemctl show -p NextElapseUSecRealtime --value geophone-update.timer | sed 's/^/next check: /')"
+  ok "$(systemctl show -p NextElapseUSecRealtime --value geophone-update.timer | sed 's/^/next run: /')"
 elif [ "$TIMER" = 1 ]; then
   warn "no systemd here, so no timer. Run $DIR/update.sh on a schedule yourself."
 fi
@@ -511,11 +521,13 @@ fi
 cat <<END
 
 Done. A new build is installed $(getval MIN_RELEASE_AGE_HOURS | grep . || echo 48) hours after this machine first sees it.
-  Check without changing anything:  sudo $DIR/update.sh --check
+  Does the proxy work?              sudo $DIR/update.sh --status
+  What would a run install?         sudo $DIR/update.sh --check
   Update now, without the wait:     sudo MIN_RELEASE_AGE_HOURS=0 $DIR/update.sh
   Go back to the previous build:    sudo $DIR/update.sh --rollback
   Log of the nightly runs:          journalctl -u geophone-update
   This machine's settings:          $OVERRIDE
+  Copies of the root CA and key:    $DIR/backup (keep them on another machine, too)
 END
 if [ "$OLD" = other ]; then
   echo "

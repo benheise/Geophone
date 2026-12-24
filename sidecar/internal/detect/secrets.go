@@ -143,6 +143,18 @@ func ParseSecretRules(data string) (*SecretRules, error) {
 	return sr, nil
 }
 
+// only returns those of the rules that keep says yes to.
+func (sr *SecretRules) only(keep func(id, regex string) bool) *SecretRules {
+	some := &SecretRules{global: sr.global}
+	for _, r := range sr.rules {
+		if keep(r.ID, r.Regex) {
+			some.rules = append(some.rules, r)
+		}
+	}
+	some.words = newWordIndex(secretWords(some.rules))
+	return some
+}
+
 // Rules returns the number of rules.
 func (sr *SecretRules) Rules() int { return len(sr.rules) }
 
@@ -478,14 +490,19 @@ func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		}
 	}
 	if skipped > 0 {
-		f := Base(d.Name(), m, "incomplete")
-		f.Name = "Secrets Scan Incomplete"
-		f.Risk, f.Confidence = Info, ConfHigh
-		f.Description = fmt.Sprintf("The secrets scan of this response stopped after %s with %d of %d rules not run. The page is unusually costly to scan (many rule keywords and dense key=value text), which can also be deliberate.", ScanBudget, skipped, len(d.Rules.rules))
-		f.Solution = "Scan the response offline if it matters: export it as a HAR file and run zap-sidecar scan-har."
-		f.Data = map[string]any{"rules_skipped": skipped}
-		emit(f)
+		incomplete(d.Name(), m, "response", skipped, len(d.Rules.rules), emit)
 	}
+}
+
+// incomplete says that not all rules have looked at a request or a response.
+func incomplete(detector string, m *Message, what string, skipped, rules int, emit Emit) {
+	f := Base(detector, m, "incomplete")
+	f.Name = "Secrets Scan Incomplete"
+	f.Risk, f.Confidence = Info, ConfHigh
+	f.Description = fmt.Sprintf("The secrets scan of this %s stopped after %s with %d of %d rules not run. The page is unusually costly to scan (many rule keywords and dense key=value text), which can also be deliberate.", what, ScanBudget, skipped, rules)
+	f.Solution = fmt.Sprintf("Scan the %s offline if it matters: export it as a HAR file and run zap-sidecar scan-har.", what)
+	f.Data = map[string]any{"rules_skipped": skipped}
+	emit(f)
 }
 
 const inBody = "response body"

@@ -3,6 +3,7 @@ package detect
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -31,7 +32,7 @@ func leaks(s, secret string) bool {
 // everyDetector returns the message detectors in the order of runner.Build.
 func everyDetector(t *testing.T) []Detector {
 	secrets := &SecretsDetector{Rules: fixtureRules(t), HMACKey: []byte("k")}
-	return []Detector{&TechDetector{DB: loadDB(t)}, secrets,
+	return []Detector{&TechDetector{DB: loadDB(t)}, secrets, NewLeaksDetector(secrets.Rules, secrets.HMACKey),
 		JWTDetector{}, OAuthDetector{}, CORSDetector{}, BigIPDetector{}, ParamsDetector{},
 		ExposureDetector{}, ReferencesDetector{}, JSEndpointsDetector{Secrets: secrets}, FaviconDetector{}}
 }
@@ -151,6 +152,23 @@ func TestSafeURL(t *testing.T) {
 		f := Finding{URL: in}
 		if f.Scrub(nil); f.URL != want {
 			t.Errorf("%s\n got %s\nwant %s", in, f.URL, want)
+		}
+	}
+}
+
+// Findings are scrubbed twice, and a value can be longer than what is read of a
+// password.
+func TestScrubOfLongValues(t *testing.T) {
+	long := randAlnum(t, 2600)
+	for _, u := range []string{
+		"https://shop.test/login?return_url=" + url.QueryEscape("https://shop.test/cb?SAMLResponse="+long+"%26x=1"),
+		"https://shop.test/log?d=" + url.QueryEscape(`{"url":"https://shop.test/cb?token=`+long+`\u0026a=b"}`),
+	} {
+		f := Finding{URL: u}
+		for range 2 {
+			if f.Scrub(nil); strings.Contains(f.URL, long[2500:]) {
+				t.Errorf("the end of a long value is readable: %.200s...", f.URL)
+			}
 		}
 	}
 }

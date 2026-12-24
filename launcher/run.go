@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -15,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -254,15 +257,36 @@ func Run(args []string) int {
 	zapArgs = append(zapArgs, c.ExtraArgs...)
 
 	cmd := exec.Command(javaCmd, append(javaArgs, zapArgs...)...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
+	zapLog, zapOut, err := os.Pipe()
+	if err != nil {
+		logf("a pipe for ZAP's log: %v", err)
+		return 1
+	}
+	cmd.Stdout, cmd.Stderr = zapOut, os.Stderr
+	err = cmd.Start()
+	zapOut.Close()
+	if err != nil {
+		zapLog.Close()
 		logf("starting java: %v", err)
 		return 1
 	}
 	logf("started ZAP (pid %d), proxy and API on port %d", cmd.Process.Pid, ProxyPort)
 
+	logged := make(chan struct{})
+	go func() {
+		defer close(logged)
+		copyLog(os.Stdout, zapLog, c.APIKey)
+		zapLog.Close()
+	}()
 	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	go func() {
+		err := cmd.Wait()
+		select { // for its last lines, unless something it started holds the log open
+		case <-logged:
+		case <-time.After(time.Second):
+		}
+		exited <- err
+	}()
 
 	// What talks to ZAP runs in the background, so that a call ZAP doesn't
 	// answer can't hold up a stop. It ends with Run.
@@ -296,6 +320,25 @@ func Run(args []string) int {
 		logf("the egress guard ended (%v), and ZAP can't fetch anything without it", err)
 		stop(cmd, exited, api, c, "restart needed")
 		return 1
+	}
+}
+
+// copyLog copies ZAP's log without the API key. ZAP logs every option that it
+// is given, and the value that it had before, and more people and programs can
+// read a container's log than its volume.
+func copyLog(w io.Writer, log io.Reader, key string) {
+	option, hidden := []byte(" api.key = "), []byte("(hidden)")
+	r := bufio.NewReaderSize(log, 64<<10)
+	for {
+		line, err := r.ReadSlice('\n') // or as much of one as fits
+		line = bytes.ReplaceAll(line, []byte(key), hidden)
+		if before, _, is := bytes.Cut(line, option); is {
+			line = slices.Concat(before, option, hidden, []byte("\n"))
+		}
+		_, _ = w.Write(line)
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			return
+		}
 	}
 }
 

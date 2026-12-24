@@ -48,7 +48,7 @@ type Config struct {
 }
 
 // AllDetectors lists every detector name, for SIDECAR_DETECTORS.
-var AllDetectors = []string{"tech", "secrets", "jwt", "oauth", "cors", "bigip", "params", "exposure", "refs", "js-endpoints", "favicon", "takeover", "tls", "cdn", "enrich"}
+var AllDetectors = []string{"tech", "secrets", "leaks", "jwt", "oauth", "cors", "bigip", "params", "exposure", "refs", "js-endpoints", "favicon", "takeover", "tls", "cdn", "enrich"}
 
 func (c *Config) on(name string) bool { return c.Detectors == nil || c.Detectors[name] }
 
@@ -100,7 +100,7 @@ func Build(c *Config) (*Set, error) {
 		s.Message = append(s.Message, &detect.TechDetector{DB: db})
 	}
 	var secrets *detect.SecretsDetector
-	if c.on("secrets") {
+	if c.on("secrets") || c.on("leaks") {
 		rules, err := detect.LoadSecretRules(file("gitleaks.toml"))
 		if err != nil {
 			return nil, err
@@ -109,8 +109,13 @@ func Build(c *Config) (*Set, error) {
 		if err != nil {
 			return nil, err
 		}
-		secrets = &detect.SecretsDetector{Rules: rules, HMACKey: key}
-		s.Message = append(s.Message, secrets)
+		if c.on("secrets") {
+			secrets = &detect.SecretsDetector{Rules: rules, HMACKey: key}
+			s.Message = append(s.Message, secrets)
+		}
+		if c.on("leaks") {
+			s.Message = append(s.Message, detect.NewLeaksDetector(rules, key))
+		}
 	}
 	simple := map[string]detect.Detector{
 		"jwt": detect.JWTDetector{}, "oauth": detect.OAuthDetector{}, "cors": detect.CORSDetector{}, "bigip": detect.BigIPDetector{},
@@ -191,9 +196,10 @@ func inspect(ctx context.Context, d detect.Detector, m *detect.Message, emit det
 // --------------------------------------------------------------- runner --
 
 type hostMsg struct {
-	id  int
-	at  time.Time
-	url string
+	id   int
+	at   time.Time
+	url  string
+	mask *detect.Mask // for a token in the host's name
 }
 
 type pendingOrigin struct {
@@ -452,6 +458,7 @@ func (r *Runner) flushOrigins(ctx context.Context) {
 			for _, d := range r.set.Origin {
 				d.InspectOrigin(ctx, &p.o, h.id, h.url, func(f detect.Finding) {
 					f.MessageTime = h.at
+					f.Scrub(h.mask)
 					r.sink.Emit(f)
 				})
 			}

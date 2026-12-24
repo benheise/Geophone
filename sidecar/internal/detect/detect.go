@@ -145,6 +145,24 @@ func (m *Message) Mask() *Mask {
 	return m.mask
 }
 
+// HostMask takes those that are in the name of the message's host out of
+// findings about the host that are made without the message. It is nil if
+// there are none. What doesn't look like one doesn't count: a page can send the
+// name itself as a password.
+func (m *Message) HostMask() *Mask {
+	host := normal(m.URL.Hostname())
+	var in []string
+	for s := range m.hidden {
+		if isToken(s) && strings.Contains(host, normal(s)) {
+			in = append(in, strings.Clone(s)) // it can be a part of the page, and keep all of that in memory
+		}
+	}
+	if len(in) == 0 {
+		return nil
+	}
+	return newMask(in)
+}
+
 // maxParams is how many parameters of an address or a form are looked at. Go
 // returns none if there are more than 10,000.
 const maxParams = 5000
@@ -221,6 +239,7 @@ func (m *Message) IsText() bool {
 // ZAP session.
 type Finding struct {
 	Detector    string         `json:"detector"`
+	Source      string         `json:"-"` // the site whose limits it counts towards; "": that of Host
 	Name        string         `json:"name"`
 	Risk        Risk           `json:"risk"`
 	Confidence  Confidence     `json:"confidence"`
@@ -238,6 +257,19 @@ type Finding struct {
 	CWE         int            `json:"cwe,omitempty"`
 	WASC        int            `json:"wasc,omitempty"`
 	Data        map[string]any `json:"data,omitempty"`
+
+	host, source string // Host and Source before Scrub (Unscrubbed)
+}
+
+// Unscrubbed returns Host and Source as they were before Scrub. Findings are
+// told apart and counted by them: by what Scrub leaves, two hosts can be the
+// same, and a site decides about that, because it can have the names of others
+// taken for secrets. They are not for anyone to read.
+func (f Finding) Unscrubbed() (host, source string) {
+	if f.host == "" {
+		return f.Host, f.Source
+	}
+	return f.host, f.source
 }
 
 // Emit receives findings.
@@ -297,6 +329,8 @@ func (f *Finding) Shorten() {
 // choose much of this text, and it ends up in logs, terminals and reports).
 func (f *Finding) Scrub(k *Mask) {
 	f.URL = k.cleanURL(f.URL)
+	f.host, f.source = f.Unscrubbed()
+	f.Host, f.Source = k.clean(f.Host, maxURL, true), k.clean(f.Source, maxURL, false) // https://<token>.evil.example
 	f.Name = CleanText(f.Name)
 	f.texts(func(s string, limit int) string { return k.clean(s, limit, false) })
 }

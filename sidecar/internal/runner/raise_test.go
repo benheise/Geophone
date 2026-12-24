@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -129,15 +130,174 @@ func TestLimitsSurviveARestart(t *testing.T) {
 	}
 }
 
+// What a page sends to another site counts for the page's site: it can't use
+// up what is recorded for the other one, nor hide what other pages send there.
+// To which host of that site it goes makes no difference.
+func TestLimitsOfAPage(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSink(dir, "", 60, nil)
+	s.setLimits(10)
+	if err := s.SetSession("x"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	emit := func(detector, source, host, key string) (recorded bool) {
+		before, _, _, _ := s.Stats()
+		f := detect.Finding{Detector: detector, Source: source, Host: "https://" + host + ":443", Name: "N", Key: key}
+		seen := s.Seen(f)
+		s.Emit(f)
+		after, _, _, _ := s.Stats()
+		if seen && after > before {
+			t.Errorf("%+v is recorded, but was seen", f)
+		}
+		return after > before
+	}
+	for i := range 300 {
+		emit("leaks", "hostile.example", fmt.Sprintf("t%d.tracker.example", i), fmt.Sprint(i))
+	}
+	if n, _, _, _ := s.Stats(); n != 11 {
+		t.Errorf("%d findings of the hostile page are recorded", n)
+	}
+	if !emit("leaks", "shop.test", "t1.tracker.example", "a") || !emit("leaks", "tracker.example", "t1.tracker.example", "b") || !emit("refs", "", "t1.tracker.example", "c") {
+		t.Error("a finding of another page, or about the tracker itself, is left out")
+	}
+	if emit("leaks", "shop.test", "t2.tracker.example", "a") {
+		t.Error("the same for another host of the tracker is recorded again")
+	}
+	if !emit("leaks", "shop.test", "other.example", "a") {
+		t.Error("the same for another tracker is left out")
+	}
+	// It counts towards the limit for the page's site and its subdomains, with
+	// what is found about that itself.
+	s.perDomainMax = 15 // 11 are recorded
+	n := 0
+	for i := range 10 {
+		if emit("refs", "", "www.hostile.example", fmt.Sprint(i)) {
+			n++
+		}
+	}
+	if b := findings(dir); n != 5 || strings.Count(b, `"Finding Limit Reached"`) != 2 {
+		t.Errorf("%d more of the hostile site are recorded", n)
+	}
+}
+
+// A site can have a part of the names of its hosts taken for a secret. What is
+// recorded about them is still counted by whose they are.
+func TestLimitsOfHiddenHosts(t *testing.T) {
+	logged := captureLog(t)
+	dir := t.TempDir()
+	s := NewSink(dir, "", 60, nil)
+	s.setLimits(10)
+	s.perDomainMax = 25
+	if err := s.SetSession("x"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const secret = "cdn7.evil-site.example"
+	emit := func(host, page string, n int) (recorded int) {
+		before, _, _, _ := s.Stats()
+		for i := range n {
+			m := testMsg(1, fmt.Sprintf(host, i), "text/html", "")
+			m.Hide(secret)
+			f := detect.Base("refs", m, "k")
+			f.Name = "N"
+			if page != "" {
+				f.Source, f.Key = page, fmt.Sprint(i)
+			}
+			for range 2 {
+				f.Scrub(m.Mask())
+				s.Emit(f)
+				if !s.Seen(f) && i < 5 {
+					t.Errorf("%+v isn't known", f)
+				}
+			}
+		}
+		after, _, _, _ := s.Stats()
+		return after - before
+	}
+	if n := emit("https://h%d."+secret+"/", "", 100); n != 26 {
+		t.Errorf("%d findings of one domain are recorded", n)
+	}
+	if n := emit("https://h%d.shop.test/", "", 5); n != 5 {
+		t.Errorf("%d findings of another domain are recorded", n)
+	}
+	if n := emit("https://t.shop.test/%d", "unknown pages that send to "+secret, 100); n != 11 {
+		t.Errorf("%d findings of a page are recorded", n)
+	}
+	b := findings(dir)
+	if strings.Count(b, `"Finding Limit Reached"`) != 2 || strings.Contains(b+logged.String(), secret) || !strings.Contains(logged.String(), "https://h25.[redacted]:443 reached 25 findings") {
+		t.Errorf("findings.jsonl:\n%s\nlog:\n%s", b, logged)
+	}
+	for {
+		_, _, a, ok := s.next()
+		if !ok {
+			break
+		}
+		if strings.Contains(fmt.Sprintf("%+v", a.Alert), secret) {
+			t.Errorf("alert %+v", a.Alert)
+		}
+		s.queue.done(a.Key)
+	}
+}
+
+// Any page can make requests to a site without saying who it is, and with
+// addresses of its choice. That leaves room for what the site's own pages do.
+func TestLeaksAreCountedByPage(t *testing.T) {
+	rules, err := detect.ParseSecretRules("[[rules]]\nid = \"a\"\nregex = '''\\ba{40}\\b'''\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := &Set{Message: []detect.Detector{detect.NewLeaksDetector(rules, []byte("k"))}}
+	dir := t.TempDir()
+	s := NewSink(dir, "", 60, nil)
+	s.setLimits(20)
+	if err := s.SetSession("x"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	recorded := func(address, body string, headers map[string]string) int {
+		before, _, _, _ := s.Stats()
+		m := testMsg(1, address, "", "")
+		m.ReqBody = []byte(body)
+		for name, value := range headers {
+			m.ReqHeader.Set(name, value)
+		}
+		set.Inspect(context.Background(), m, s.Emit)
+		after, _, _, _ := s.Stats()
+		return after - before
+	}
+	n := 0
+	for i := range 10 {
+		q := url.Values{}
+		for j := range 5 {
+			q.Add("u", fmt.Sprintf("https://x.example/?a%d_token=1a2b3c4d5e6f7a8b9c%02d", 10*i+j, j))
+		}
+		n += recorded("https://shop.test/?"+q.Encode(), "", map[string]string{"Sec-Fetch-Site": "cross-site"})
+	}
+	if n != 21 {
+		t.Errorf("%d findings of unknown pages are recorded", n)
+	}
+	const password = `{"password":"hunter22"}`
+	for _, page := range []string{"shop.test", "news.example"} {
+		if n := recorded("https://t.tracker.example/c", password, map[string]string{"Origin": "https://" + page}); n != 1 {
+			t.Errorf("%d findings about %s are recorded", n, page)
+		}
+	}
+	if n := recorded("https://t.tracker.example/c", password, map[string]string{"Sec-Fetch-Site": "cross-site"}); n != 1 {
+		t.Errorf("%d findings of an unknown page are recorded about another site", n)
+	}
+}
+
 // An address has no domain; each is a site of its own.
 func TestDomainOf(t *testing.T) {
 	for host, want := range map[string]string{
-		"https://a.b.shop.example:443": "shop.example",
-		"https://a.shop.co.uk:443":     "shop.co.uk",
-		"http://192.168.1.3:8080":      "192.168.1.3",
-		"http://[2001:db8::1]:80":      "2001:db8::1",
-		"http://nas:80":                "nas",
-		"":                             "",
+		"https://a.b.shop.example:443":          "shop.example",
+		"https://a.shop.co.uk:443":              "shop.co.uk",
+		"http://192.168.1.3:8080":               "192.168.1.3",
+		"http://[2001:db8::1]:80":               "2001:db8::1",
+		"http://nas:80":                         "nas",
+		"https://a.[redacted].shop.example:443": "shop.example",
+		"":                                      "",
 	} {
 		if got := domainOf(host); got != want {
 			t.Errorf("%s: %q, want %q", host, got, want)

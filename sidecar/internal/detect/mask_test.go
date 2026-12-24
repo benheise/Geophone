@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp/syntax"
 	"runtime"
 	"strings"
 	"testing"
@@ -171,24 +172,33 @@ func TestMaskFindsAll(t *testing.T) {
 }
 
 func TestMaskByName(t *testing.T) {
+	// Go has a faster way for expressions of up to 500 instructions
+	re, err := syntax.Parse(credentialRe.String(), syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prog, err := syntax.Compile(re.Simplify()); err != nil || len(prog.Inst) > 500 {
+		t.Errorf("the expression has %d instructions, %v", len(prog.Inst), err)
+	}
 	var none *Mask
 	for in, want := range map[string]string{
-		"script https://a.test/x.js?v=3&sid=Zq8Rk2 and more":           "script https://a.test/x.js?v=3&sid=[redacted] and more",
-		`<a href="/x?token=abc&amp;page=2">`:                           `<a href="/x?token=[redacted]&amp;page=2">`,
-		`<a href="/x?page=2&amp;api_key=a%26b">`:                       `<a href="/x?page=2&amp;api_key=[redacted]">`,
-		"https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3DZq8%26x%3D1":       "https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3D[redacted]%26x%3D1",
-		"next=https://b.test/cb?password=Winter2026-now":               "next=https://b.test/cb?password=[redacted]",
-		"/a?next=/b?c=1&d=/e?PASSWORD=x?y#z":                           "/a?next=/b?c=1&d=/e?PASSWORD=[redacted]",
-		"https://a.test/cb#access_token=abc&token_type=bearer":         "https://a.test/cb#access_token=[redacted]&token_type=bearer",
-		"/shop;jsessionid=0F1A/cart;PHPSESSID=7?item=5":                "/shop;jsessionid=[redacted]/cart;PHPSESSID=[redacted]?item=5",
-		"https:\\/\\/a.test\\/x?sig=a\\/b&n=1":                         "https:\\/\\/a.test\\/x?sig=[redacted]&n=1",
-		"/cb?code=4/0AX&state=1 /list?code=DE /cb?code=&iss=x":         "/cb?code=[redacted]&state=1 /list?code=DE /cb?code=&iss=x",
-		"/go?u=%2Fcb%3Fcode%3D4%252F0AX%26state%3D1":                   "/go?u=%2Fcb%3Fcode%3D[redacted]%26state%3D1",
-		"/api?token={var}&id={var} /api?token={var}x":                  "/api?token={var}&id={var} /api?token=[redacted]",
-		"clone https://ci:t0k@git.test/x ssh://git@git.test/x a:b@c.d": "clone https://[redacted]@git.test/x ssh://git@git.test/x a:b@c.d",
-		"access_token=eyJh******Xy (120 chars)":                        "access_token=eyJh******Xy (120 chars)",
-		"/x?token=abcd… /y?page_token=1&mytoken=2&token=":              "/x?token=[redacted]… /y?page_token=1&mytoken=2&token=",
-		"a = b == c & d; token = 5":                                    "a = b == c & d; token = 5",
+		"script https://a.test/x.js?v=3&sid=Zq8Rk2 and more":                   "script https://a.test/x.js?v=3&sid=[redacted] and more",
+		`<a href="/x?token=abc&amp;page=2">`:                                   `<a href="/x?token=[redacted]&amp;page=2">`,
+		`<a href="/x?page=2&amp;api_key=a%26b">`:                               `<a href="/x?page=2&amp;api_key=[redacted]">`,
+		"https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3DZq8%26x%3D1":               "https%3A%2F%2Fb.test%2Fcb%3Faccess_token%3D[redacted]%26x%3D1",
+		"next=https://b.test/cb?password=Winter2026-now":                       "next=https://b.test/cb?password=[redacted]",
+		"/a?next=/b?c=1&d=/e?PASSWORD=x?y#z":                                   "/a?next=/b?c=1&d=/e?PASSWORD=[redacted]",
+		"https://a.test/cb#access_token=abc&token_type=bearer":                 "https://a.test/cb#access_token=[redacted]&token_type=bearer",
+		"/shop;jsessionid=0F1A/cart;PHPSESSID=7?item=5":                        "/shop;jsessionid=[redacted]/cart;PHPSESSID=[redacted]?item=5",
+		"https:\\/\\/a.test\\/x?sig=a\\/b&n=1":                                 "https:\\/\\/a.test\\/x?sig=[redacted]&n=1",
+		"/cb?code=4/0AX&state=1 /list?code=DE /cb?code=&iss=x":                 "/cb?code=[redacted]&state=1 /list?code=DE /cb?code=&iss=x",
+		"/go?u=%2Fcb%3Fcode%3D4%252F0AX%26state%3D1":                           "/go?u=%2Fcb%3Fcode%3D[redacted]%26state%3D1",
+		"/api?token={var}&id={var} /api?token={var}x":                          "/api?token={var}&id={var} /api?token=[redacted]",
+		"clone https://ci:t0k@git.test/x ssh://git@git.test/x a:b@c.d":         "clone https://[redacted]@git.test/x ssh://git@git.test/x a:b@c.d",
+		"access_token=eyJh******Xy (120 chars)":                                "access_token=eyJh******Xy (120 chars)",
+		"/x?token=abcd… /y?page_token=1&mytoken=2&token=":                      "/x?token=[redacted]… /y?page_token=1&mytoken=2&token=",
+		"a = b == c & d; token = 5":                                            "a = b == c & d; token = 5",
+		"/x?order_token=a&checkoutToken=b&cart[basket-token]=c&border_token=d": "/x?order_token=[redacted]&checkoutToken=[redacted]&cart[basket-token]=[redacted]&border_token=d",
 		// URLs in URLs, and what has no value of its own to be known by.
 		"https://a.test/?next=https://ci:t0k@b.test/x":             "https://a.test/?next=https://[redacted]@b.test/x",
 		"https://a.test/?next=https%3A%2F%2Fci%3At0k%40b.test%2Fx": "https://a.test/?next=https%3A%2F%2F[redacted]%40b.test%2Fx",
@@ -221,6 +231,24 @@ func TestMaskByName(t *testing.T) {
 		"https://a.b." + strings.Repeat("c", 64) + "…":                       "https://[redacted]…",
 		"/x?token[]=abc&user[password]=x&user%5Bpassword%5D=y":               "/x?token[]=[redacted]&user[password]=[redacted]&user%5Bpassword%5D=[redacted]",
 		"/x?Authorization=Basic%20abc&user[name]=z&new_password=1":           "/x?Authorization=[redacted]&user[name]=z&new_password=[redacted]",
+		// Fields in JSON, also in an address, and in JSON that is a string.
+		`{"a":"b","access_token":"c:\"d\\","sid" : "","n":1}`:                 `{"a":"b","access_token":"[redacted]","sid" : "","n":1}`,
+		`{'token': ['a', 1], "page_token": "2", "sid":3, "otp": ""}`:          `{'token': ['[redacted]', 1], "page_token": "2", "sid":3, "otp": ""}`,
+		`/x?d={"password":+"a"}&e=%7B%22user%5Bpwd%5D%22%3A%22b%5C%22c%22%7D`: `/x?d={"password":+"[redacted]"}&e=%7B%22user%5Bpwd%5D%22%3A%22[redacted]%22%7D`,
+		`{"a":"{\"api_key\":\"b\\\"c\",\"d\":\"{\\\"jwt\\\":\\\"e\\\"}\"}"}`:  `{"a":"{\"api_key\":\"[redacted]\",\"d\":\"{\\\"jwt\\\":\\\"[redacted]\\\"}\"}"}`,
+		`{"token":"a%22b\u0022c%0Ad","e":1}`:                                  `{"token":"[redacted]","e":1}`,
+		"/x?d=%7B%22jwt%22%3A%22a%2522b%255C%2522c%22%2C%22e%22%3A1%7D&f=%22": "/x?d=%7B%22jwt%22%3A%22[redacted]%22%2C%22e%22%3A1%7D&f=%22",
+		`"{\"token\":\"a" "b" <a href="/x?d=%22token%22:%22c">"d"`:            `"{\"token\":\"[redacted]" "b" <a href="/x?d=%22token%22:%22[redacted]">"d"`,
+		"{&quot;secret&quot;:&quot;a&amp;b&quot;,&quot;c&quot;:1}":            "{&quot;secret&quot;:&quot;[redacted]&quot;,&quot;c&quot;:1}",
+		// All of a list, and nothing after it
+		`{"token":["a","b" , "c\"]"],"d":["e","f"]}`:                    `{"token":["[redacted]","[redacted]" , "[redacted]"],"d":["e","f"]}`,
+		`{"a":"{\"jwt\":[\"b\",\"c\"],\"d\":\"e\"}","jwt":"f","g":"h"}`: `{"a":"{\"jwt\":[\"[redacted]\",\"[redacted]\"],\"d\":\"e\"}","jwt":"[redacted]","g":"h"}`,
+		// An "&" that is escaped once more than those between the parameters
+		// is part of the value.
+		"/?u=%2Fr%3Fpassword%3Da%253Bb%26d%3De%3Bjsessionid%3D1%3Bg&f=g":      "/?u=%2Fr%3Fpassword%3D[redacted]%26d%3De%3Bjsessionid%3D[redacted]%3Bg&f=g",
+		"/?u=%2Fr%3Fpassword%3Da%2526b%2526c%26d%3De&f=g":                     "/?u=%2Fr%3Fpassword%3D[redacted]%26d%3De&f=g",
+		"/r?password=a%26b&c=d /r;jsessionid=a/c?token=%26":                   "/r?password=[redacted]&c=d /r;jsessionid=[redacted]/c?token=[redacted]",
+		"\"token\":\"a… \"b\":\"c\" \"token\":\"d\n\"e\":\"f\" \"token\":\"g": "\"token\":\"[redacted]… \"b\":\"c\" \"token\":\"[redacted]\n\"e\":\"f\" \"token\":\"[redacted]",
 	} {
 		if got := none.clean(in, 1000, false); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
@@ -325,6 +353,8 @@ func TestMaskHostileTexts(t *testing.T) {
 		"percent":          strings.Repeat("%25", 300<<10),
 		"half an escape":   strings.Repeat("%2", 300<<10),
 		"semicolons":       strings.Repeat("&;", 300<<10),
+		"fields in JSON":   strings.Repeat(`"token":"`, 100<<10),
+		"with more quotes": strings.Repeat(`\"token\":\\\"`, 100<<10),
 		"the key, cut":     strings.Repeat(long[:90]+cutMark, 3000),
 		"the key, encoded": url.QueryEscape(long),
 	}
@@ -341,6 +371,18 @@ func TestMaskHostileTexts(t *testing.T) {
 		}
 	}
 	t.Logf("%d findings in %s", 3*len(texts), time.Since(start).Round(time.Millisecond))
+}
+
+// Texts in which names of parameters are looked for can be much longer than
+// what is shown of them.
+func TestByNameInLongTexts(t *testing.T) {
+	start := time.Now()
+	for _, part := range []string{"?", "?a", "#a=", ";/"} {
+		byName(strings.Repeat(part, fewer(4<<20)/len(part)), func(span) {})
+	}
+	if took := time.Since(start); took > 30*time.Second { // minutes, if each "?" is followed to the end
+		t.Errorf("four texts took %s", took)
+	}
 }
 
 // One message can have many findings, each with the message's URL. To take
@@ -393,19 +435,21 @@ func TestShortenedFindings(t *testing.T) {
 }
 
 // A finding that waits, for its lookup or to be raised, must not keep the
-// page it is from in memory.
+// page it is from in memory. Nor must what is remembered of a host.
 func TestFindingsDoNotKeepThePage(t *testing.T) {
-	page := func() (weak.Pointer[byte], Finding) {
-		m := &Message{URL: &url.URL{Scheme: "https", Host: "a.example", Path: "/"}, Status: 200, MIME: "text/html",
-			RespHeader: http.Header{"Content-Type": {"text/html"}}, RespBody: []byte("version 1.2.3" + strings.Repeat("x", 1<<20))}
+	const key = "k3j5h2g8f7d6s9a1"
+	page := func() (weak.Pointer[byte], Finding, *Mask) {
+		m := &Message{URL: &url.URL{Scheme: "https", Host: key + ".a.example", Path: "/"}, Status: 200, MIME: "text/html",
+			RespHeader: http.Header{"Content-Type": {"text/html"}}, RespBody: []byte("version 1.2.3 " + key + strings.Repeat("x", 1<<20))}
 		f := Base("d", m, "k")
 		text := m.Text()
 		f.Evidence = text[8:13]
 		f.Data = map[string]any{"version": text[8:13], "list": []string{text[:3]}}
+		m.Hide(text[14 : 14+len(key)])
 		f.Scrub(m.Mask())
-		return weak.Make(unsafe.StringData(text)), f
+		return weak.Make(unsafe.StringData(text)), f, m.HostMask()
 	}
-	p, f := page()
+	p, f, k := page()
 	for range 10 {
 		runtime.GC()
 	}
@@ -414,5 +458,9 @@ func TestFindingsDoNotKeepThePage(t *testing.T) {
 	}
 	if f.Evidence != "1.2.3" || f.Data["version"] != "1.2.3" {
 		t.Errorf("%+v", f)
+	}
+	f = Finding{Host: "https://" + key + ".a.example:443"}
+	if f.Scrub(k); f.Host != "https://[redacted].a.example:443" {
+		t.Errorf("host %q", f.Host)
 	}
 }

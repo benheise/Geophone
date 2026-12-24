@@ -1,5 +1,5 @@
 [Unit]
-Description=Report a failed Geophone update to NOTIFY_URL
+Description=Report a failed nightly Geophone run to NOTIFY_URL
 # Started by OnFailure= in geophone-update.service. Does nothing unless
 # NOTIFY_URL is set in /opt/geophone/.env.
 

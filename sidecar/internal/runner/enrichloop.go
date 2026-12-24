@@ -108,7 +108,8 @@ func (r *Runner) emit(f detect.Finding) {
 
 // lookUp queues a technology finding for enrichment.
 func (r *Runner) lookUp(f detect.Finding) {
-	ok, over := r.gate.admit(f.Host, f.Key)
+	host, _ := f.Unscrubbed()
+	ok, over := r.gate.admit(host, f.Key)
 	if over {
 		log.Printf("enrichment: %s showed more than %d component versions; no more are looked up for it for now", detect.CleanText(f.Host), enrichPerHost)
 	}
@@ -118,7 +119,7 @@ func (r *Runner) lookUp(f detect.Finding) {
 	select {
 	case r.enrichQ <- lookup{r.sink.Era(), f}:
 	default:
-		r.gate.retry(f.Host, f.Key, 0)
+		r.gate.retry(host, f.Key, 0)
 	}
 }
 
@@ -166,16 +167,17 @@ func (r *Runner) enrichLoop(ctx context.Context) {
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 			err := r.set.Enrich.Component(cctx, l.f, func(f detect.Finding) { r.sink.EmitIn(l.era, f) })
 			cancel()
+			host, _ := l.f.Unscrubbed()
 			switch {
 			case ctx.Err() != nil:
 				r.unfinished = append(r.unfinished, l)
 			case err == nil, enrich.IsOffline(err):
 			case enrich.IsLimited(err):
 				limited.log("enrichment: lookup limit reached: the versions come from pages, so at most %d answers an hour are fetched; the rest are looked up when they are seen again", enrich.LookupsPerHour)
-				r.gate.retry(l.f.Host, l.f.Key, lookupRetry)
+				r.gate.retry(host, l.f.Key, lookupRetry)
 			default:
 				trouble.log("enrichment: %s", oneLine(err))
-				r.gate.retry(l.f.Host, l.f.Key, lookupRetry)
+				r.gate.retry(host, l.f.Key, lookupRetry)
 			}
 		}
 	}

@@ -133,8 +133,8 @@ services:
       # aliases). false: only cached feeds, no DNS, no lookups.
       SIDECAR_ONLINE: "true"
       # all, a list ("tech,secrets,exposure"), or exclusions
-      # ("-params,-js-endpoints"). Names: tech secrets jwt oauth cors bigip
-      # params exposure refs js-endpoints favicon takeover tls cdn enrich
+      # ("-params,-js-endpoints"). Names: tech secrets leaks jwt oauth cors
+      # bigip params exposure refs js-endpoints favicon takeover tls cdn enrich
       SIDECAR_DETECTORS: "all"
       # Put in front of every alert name, so the sidecar's alerts group
       # together in ZAP. Empty for none.
