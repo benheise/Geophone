@@ -23,8 +23,9 @@ const (
 	colon = `[\s+]{0,9}[:=][\s+]{0,9}`
 
 	// inBrackets is what can follow the name in that of a field, such as in
-	// user[password][first].
-	inBrackets = `\]{0,3}(?:\[\w{0,20}\]){0,2}`
+	// user[password][first]. More can be about a password:
+	// fields[password][time].
+	inBrackets = `\]{0,3}(?:\[(?:first|second)?\])?`
 )
 
 // fieldWords are what one of has to be in the name of a field.
@@ -125,7 +126,8 @@ func (d *LeaksDetector) fields(r *sent, p *place, opens bool) {
 		}
 		// A list can have what is wrong with the field, and a pass can be a
 		// ticket.
-		list := strings.HasSuffix(strings.TrimRight(text[name.to:max(name.to, value.from)], "\\\"' +\t\r\n"), "[")
+		between := text[name.to:max(name.to, value.from)]
+		list := strings.HasSuffix(strings.TrimRight(between, "\\\"' +\t\r\n"), "[") || strings.Contains(between, "[]")
 		if (list || strings.EqualFold(what, "pass") && !aPhrase.MatchString(s)) && inWords(s) {
 			return
 		}

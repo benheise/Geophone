@@ -38,13 +38,13 @@ var credentialRe = regexp.MustCompile(`^(?i:` +
 // isCredential reports whether a parameter carries a credential by its name:
 // token, but also token[] and user[password].
 func isCredential(name string) bool {
-	return len(name) <= maxParamName && matchesPart(credentialRe, name)
+	return len(name) <= maxParamName && anyPart(name, credentialRe.MatchString)
 }
 
-// matchesPart reports whether an expression matches a name, or one of those in
-// a name like user[password].
-func matchesPart(re *regexp.Regexp, name string) bool {
-	return slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), re.MatchString)
+// anyPart reports whether a name is of a kind, or one of those in a name like
+// user[password].
+func anyPart(name string, is func(string) bool) bool {
+	return slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), is)
 }
 
 // Mask replaces credentials in texts: the secrets it was made from, and what

@@ -435,19 +435,21 @@ func TestShortenedFindings(t *testing.T) {
 }
 
 // A finding that waits, for its lookup or to be raised, must not keep the
-// page it is from in memory.
+// page it is from in memory. Nor must what is remembered of a host.
 func TestFindingsDoNotKeepThePage(t *testing.T) {
-	page := func() (weak.Pointer[byte], Finding) {
-		m := &Message{URL: &url.URL{Scheme: "https", Host: "a.example", Path: "/"}, Status: 200, MIME: "text/html",
-			RespHeader: http.Header{"Content-Type": {"text/html"}}, RespBody: []byte("version 1.2.3" + strings.Repeat("x", 1<<20))}
+	const key = "k3j5h2g8f7d6s9a1"
+	page := func() (weak.Pointer[byte], Finding, *Mask) {
+		m := &Message{URL: &url.URL{Scheme: "https", Host: key + ".a.example", Path: "/"}, Status: 200, MIME: "text/html",
+			RespHeader: http.Header{"Content-Type": {"text/html"}}, RespBody: []byte("version 1.2.3 " + key + strings.Repeat("x", 1<<20))}
 		f := Base("d", m, "k")
 		text := m.Text()
 		f.Evidence = text[8:13]
 		f.Data = map[string]any{"version": text[8:13], "list": []string{text[:3]}}
+		m.Hide(text[14 : 14+len(key)])
 		f.Scrub(m.Mask())
-		return weak.Make(unsafe.StringData(text)), f
+		return weak.Make(unsafe.StringData(text)), f, m.HostMask()
 	}
-	p, f := page()
+	p, f, k := page()
 	for range 10 {
 		runtime.GC()
 	}
@@ -456,5 +458,9 @@ func TestFindingsDoNotKeepThePage(t *testing.T) {
 	}
 	if f.Evidence != "1.2.3" || f.Data["version"] != "1.2.3" {
 		t.Errorf("%+v", f)
+	}
+	f = Finding{Host: "https://" + key + ".a.example:443"}
+	if f.Scrub(k); f.Host != "https://[redacted].a.example:443" {
+		t.Errorf("host %q", f.Host)
 	}
 }

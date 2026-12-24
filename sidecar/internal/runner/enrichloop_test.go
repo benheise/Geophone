@@ -156,6 +156,42 @@ func TestLookupLimitIsLoggedOnce(t *testing.T) {
 	}
 }
 
+// The versions of each host are counted, also if a site has had the names of
+// two hosts hidden, one of its own and one that isn't.
+func TestLookupsForHiddenHosts(t *testing.T) {
+	logged := captureLog(t)
+	data := t.TempDir()
+	r := New(testConfig(newFakeZAP(t), data), &Set{Enrich: offlineFeeds(t, data)})
+	defer r.sink.Close()
+	const own, others = "h1x2.evil-site.example", "cdn7.static-shop.example"
+	show := func(host string, versions int) (queued int) {
+		before := len(r.enrichQ)
+		for i := range versions {
+			m := testMsg(1, "https://"+host+"/", "text/html", "")
+			m.Hide(host)
+			f := detect.Base("tech", m, fmt.Sprintf("jquery:3.%d.0", i))
+			if f.Scrub(m.Mask()); strings.Contains(f.Host, host) {
+				t.Fatalf("host %q", f.Host)
+			}
+			r.lookUp(f)
+		}
+		return len(r.enrichQ) - before
+	}
+	if n := show(own, enrichPerHost+5); n != enrichPerHost {
+		t.Errorf("%d versions of one host are looked up", n)
+	}
+	q := r.enrichQ
+	r.enrichQ = make(chan lookup) // full
+	show(others, 1)
+	r.enrichQ = q
+	if n := show(others, 1); n != 1 {
+		t.Errorf("%d versions of the other one are looked up", n)
+	}
+	if s := logged.String(); strings.Contains(s, own) || !strings.Contains(s, "https://[redacted]:443 showed more than 40") {
+		t.Errorf("log:\n%s", s)
+	}
+}
+
 // ZAP's own alerts are compared with the feeds once each, whatever happens
 // to ZAP's list of them.
 func TestZAPAlerts(t *testing.T) {

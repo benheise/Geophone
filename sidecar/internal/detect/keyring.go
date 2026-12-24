@@ -212,19 +212,25 @@ func (k *keyring) drop(c *credential) {
 const maxCompare = 64 << 10
 
 // finder returns a function for the texts of a request, which calls found with
-// the credentials that a text has, for each place, and where that begins.
-func (k *keyring) finder() func(text string, found func(c *credential, at int)) {
+// the credentials that a text has, for each place, and where that begins. It
+// returns whether it has compared all of the text.
+func (k *keyring) finder() func(text string, found func(c *credential, at int)) bool {
 	// Counted for those with the same end together. A site can have many, all
 	// with an end that is in every page, and that uses up only what is for them.
 	compared := map[string]int{}
-	return func(text string, found func(c *credential, at int)) {
+	return func(text string, found func(c *credential, at int)) bool {
 		if len(k.all) == 0 {
-			return
+			return true
 		}
+		all := true
 		for end := tailLen; end <= len(text); end++ {
 			tail := text[end-tailLen : end]
 			alike := k.byTail[tail]
-			if len(alike) == 0 || compared[tail] > maxCompare*len(alike) {
+			if len(alike) == 0 {
+				continue
+			}
+			if compared[tail] > maxCompare*len(alike) {
+				all = false
 				continue
 			}
 			for _, c := range alike {
@@ -238,6 +244,7 @@ func (k *keyring) finder() func(text string, found func(c *credential, at int)) 
 				}
 			}
 		}
+		return all
 	}
 }
 

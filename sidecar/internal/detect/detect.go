@@ -147,13 +147,14 @@ func (m *Message) Mask() *Mask {
 
 // HostMask takes those that are in the name of the message's host out of
 // findings about the host that are made without the message. It is nil if
-// there are none.
+// there are none. What doesn't look like one doesn't count: a page can send the
+// name itself as a password.
 func (m *Message) HostMask() *Mask {
 	host := normal(m.URL.Hostname())
 	var in []string
 	for s := range m.hidden {
-		if strings.Contains(host, normal(s)) {
-			in = append(in, s)
+		if isToken(s) && strings.Contains(host, normal(s)) {
+			in = append(in, strings.Clone(s)) // it can be a part of the page, and keep all of that in memory
 		}
 	}
 	if len(in) == 0 {

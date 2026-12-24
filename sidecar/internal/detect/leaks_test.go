@@ -327,6 +327,18 @@ func TestLeaksOfWhatAPageUses(test *testing.T) {
 			t.Errorf("%s: %+v", text, f)
 		}
 	}
+	// Also if it says that the token is its own.
+	for i := range 2 {
+		m := request(test, "GET https://x."+small+".evil.example/f\nSec-Fetch-Site: same-origin\n< Set-Cookie: a_session="+small)
+		if t.d.Inspect(context.Background(), m, func(Finding) {}); m.HostMask() == nil {
+			t.Errorf("request %d: the name of the host is not hidden", i+1)
+		}
+	}
+	// But no page hides the name of a host by having it for a password.
+	m := request(test, "POST https://www.bank.example/x\nOrigin: https://evil.example\n\npassword=www.bank.example")
+	if t.d.Inspect(context.Background(), m, func(Finding) {}); !m.hidden["www.bank.example"] || m.HostMask() != nil {
+		t.Errorf("hidden: %v", m.hidden)
+	}
 
 	// At Amazon, each API of an application has a site's name of its own.
 	api := "GET https://a1b2.execute-api.eu-west-1.amazonaws.com/prod" + fromShop + "\nAuthorization: Bearer " + token
@@ -620,6 +632,8 @@ func TestLeaksLeavesOrdinaryTrafficAlone(test *testing.T) {
 			getC + "img=https%3A%2F%2Fshop.test%2Fi.png%3Fsig%3D" + a + "%26api_key%3D" + b + "%26csrf_token%3D" + a + "%26_token%3D" + b + "%26form%5B_token%5D%3D" + a + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/presets/"+uuid) + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/userPresets/"+a) + page,
+			getC + "dl=" + url.QueryEscape("https://shop.test/x?user[password][first]=&csrf[token]="+a+"&key[_token]="+b) + page,
+			toC + "at main (https://shop.test/static/password-reset/main." + a + ".js:1:2)\nhttps://shop.test/static/reset/" + uuid + ".css",
 			getC + "dl=" + url.QueryEscape("https://evilshop.test/reset?token="+a+"&x=https://shop.test.example/reset/"+b) + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/verify-email/thank-you-for-registering-2026/part-2-of-the-guide") + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/products/"+a+"?code="+b) + page,
@@ -720,6 +734,7 @@ func TestLeaksOfAPagesAddress(test *testing.T) {
 		"user/resetPassword/" + token: "Medium", "passwordReset/" + token: "Medium", "account/emailVerification/" + token: "Medium", "password/" + token: "Medium", "invitations/" + token: "Medium",
 		"forgotpassword/" + token: "Medium", "emailverification/" + token: "Medium", "acceptinvite/" + token: "Medium",
 		"passwords/" + rails + "/edit": "Medium", "updatepassword/" + token: "Medium", "reactivate/" + token: "Medium", "pwdreset/" + token: "Medium", "signupconfirm/" + token: "Medium", "groupinvite/" + token: "Medium",
+		"signupReset/" + token: "Medium", "?reset_password[token]=" + token: "Medium", "?data[key][access_token]=" + token: "Medium",
 		// These can be the numbers of things
 		"invitations/" + uuid: "Low", "checkout/confirmation/" + uuid: "Low", "verification-requests/" + uuid + "/files": "Low",
 		"accounts/password/reset/key/MjQ-c5j-" + token + "/": "Medium", "app#/reset/" + token + "?x=1": "Medium", "reset/" + token + "#top": "Medium",
@@ -884,6 +899,7 @@ func TestLeaksOfWordsAboutPasswords(test *testing.T) {
 		`{"password":"Your password","pwd":"Passwort","a":{"password":"required","newPassword":"********","password":"[Filtered]","password":"true"},"password_hint":"the usual one","type":"password"}`,
 		`{"password":"•••••••"}`, `{"password":"########"}`, `{"password":"[hidden by us]"}`, `{"password":"{{password1}}"}`, `{"password":"<removed 1>"}`, `{"password":"%PASSWORD1%"}`, `{"password":"***REDACTED1***"}`,
 		`{"errors":{"password":["La contraseña debe tener 8 caracteres"]}}`, `{"errors":{"password":["Das ist zu kurz", "Es fehlt 1 Ziffer"]}}`, `{"labels":{"password":"Hasło","pwd":"Contraseña nueva"}}`,
+		"errors[password][]=La+contraseña+debe+tener+8+caracteres", "errors[password][0]=Das+ist+zu+kurz", "fields[password][time]=1523415234&fields[password][type]=password&fields[password][id]=input_12",
 		`{"event":"select","pass":"Annual Gold 2026"}`, "event=select&pass=Day+3", "pass=weekend+with+camping", `{"pass":"Two days with a tent"}`, `{"password":"Пароль","pwd":"パスワード"}`, `{"password":"CONTRASEÑA"}`, "password=Nouveau+mot+de+passe+sécurisé",
 		`{"errors":{"password":"Must be at least 8 characters"}}`, `{"password":"must contain 1 digit"}`, `{"password":"Please enter 8 or more"}`, `{"password":"The 2 entries don't match"}`, `{"password":"This field is required 1"}`,
 		`{"password":"valid","passwd":"weak","pwd":"Changed"}`, `{"password":"/account/reset-1"}`, `{"password":"https://shop.test/p1"}`, `{"password":"abc"}`, `{"password":""}`, `{"password":null}`, `{"password":true}`,
@@ -1053,6 +1069,9 @@ func TestLeaksAmongLookalikes(test *testing.T) {
 	// Nor does a token that a request has many times: findings have its address.
 	if got := t.sees("POST https://t.tracker.example/c?d=" + url.QueryEscape(in64(`{"t":"`+token+`"}`)) + fromShop + "\n\n" + strings.Repeat(token+" ", 20000)); got != inToken+" (address, Medium)" {
 		t.Errorf("a token that is there many times: %q", got)
+	}
+	if got := t.sees(getC + "d=" + url.QueryEscape(in64(`{"t":"`+token+`"}`)) + "&x=" + strings.Repeat(token+".", 1700) + fromShop); got != inToken+" (address, Medium)" {
+		t.Errorf("many times, and in base64: %q", got)
 	}
 }
 

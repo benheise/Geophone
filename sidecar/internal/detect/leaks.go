@@ -50,10 +50,11 @@ func (d *LeaksDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		d.look(&sent{Message: m, page: page, site: site, seen: map[string]bool{}, emit: emit})
 	} else {
 		// A page can have sent a token as part of a host's name, and that
-		// host's own pages ask it for more. Nobody has a domain for each token.
+		// host's own pages ask it for more, and can give the token out, too.
+		// Nobody has a domain for each token.
 		host := strings.ToLower(m.URL.Hostname())
 		d.keys.finder()(normal(strings.TrimSuffix(host, SiteOf(host))), func(c *credential, _ int) {
-			if !c.at(site, host) {
+			if c.owner != site && (c.owner != "" || !c.at(site, host)) {
 				m.Hide(c.value)
 			}
 		})
@@ -286,7 +287,7 @@ func (d *LeaksDetector) look(r *sent) {
 	find := d.keys.finder()
 	for _, p := range r.places() {
 		plain := p.text.plain(false).text
-		find(plain, func(c *credential, at int) {
+		all := find(plain, func(c *credential, at int) {
 			r.hide(p, c.value)
 			is, ok := leaked[c]
 			if !ok {
@@ -297,6 +298,9 @@ func (d *LeaksDetector) look(r *sent) {
 				d.known(r, p, c)
 			}
 		})
+		if !all {
+			r.hide(p, "") // the base64, because nobody knows what else is in it
+		}
 		// Whoever opens a link in a mail is told of no page, but that isn't
 		// where the page is that the link is for.
 		if r.page != "" || !opens {
@@ -480,11 +484,13 @@ var (
 	// account with, and linkWord what the path of such a link has in it. But
 	// "presets" has another meaning.
 	linkToken = regexp.MustCompile(`(?i)(?:token|(?:reset|verification|confirmation|activation|invite|invitation)[_-]?code|clerk_ticket)$`)
-	linkWord  = regexp.MustCompile(`(?i)(?:^|[^p])reset|password|recover|confirm|verif|activat|invit|unlock|magic[_-]?(?:link|login)`)
+	linkWord  = regexp.MustCompile(`(?i)(?:^|[^p])reset|(?-i:pReset)|password|recover|confirm|verif|activat|invit|unlock|magic[_-]?(?:link|login)`)
 	// longPart matches a credential in the path. Words with "-" between them
 	// have no parts as long.
 	longPart = regexp.MustCompile(`(?i)^[\w.=~+:-]*(?:[0-9a-z]{20}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[\w.=~+:-]*$`)
 	uuid     = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+	// pageFile matches the files of a page, which often have a hash as a name.
+	pageFile = regexp.MustCompile(`(?i)\.(?:m?js|css|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?)$`)
 
 	// wayBack matches the names of parameters for an address that the browser
 	// is to be sent back to after a payment or a sign-in, or that the other
@@ -548,7 +554,7 @@ func (d decoded) addresses(of func(host string) bool, params int, found func(nam
 			// in the #/reset/<token> of a page that is an application.
 			after := maxAfterWord
 			for _, part := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' || c == '#' }) {
-				if after < maxAfterWord && longPart.MatchString(part) && !meant() {
+				if after < maxAfterWord && longPart.MatchString(part) && !pageFile.MatchString(part) && !meant() {
 					found("", part, true)
 				} else if linkWord.MatchString(part) {
 					link, after = true, -1
@@ -561,11 +567,18 @@ func (d decoded) addresses(of func(host string) bool, params int, found func(nam
 		}, func(p span) {
 			name := address[:p.from-1]
 			name = name[strings.LastIndexAny(name, "?&;#/")+1:]
-			if !matchesPart(notSecret, name) && !meant() {
+			if !harmless(name) && !meant() {
 				found(name, address[p.from:p.to], link)
 			}
 		})
 	}
+}
+
+// harmless reports whether notSecret matches a name. In reset_password[token]
+// and form[_token], the part counts that makes it the name of a credential.
+func harmless(name string) bool {
+	return notSecret.MatchString(name) || strings.Contains(name, "[") &&
+		!anyPart(name, func(part string) bool { return credentialRe.MatchString(part) && !notSecret.MatchString(part) })
 }
 
 // isLinkToken reports whether a parameter carries what a link opens an account
