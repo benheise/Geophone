@@ -4,11 +4,14 @@
 // products with a CPE, and endoflife.date for support status.
 //
 // Everything it fetches is cached under its directory, so a restart doesn't
-// refetch and the sidecar keeps working from the last copy when offline.
+// refetch and the sidecar keeps working from the last copy when offline, or
+// when a source is down.
 package enrich
 
 import (
 	"bufio"
+	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -18,11 +21,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,7 +49,7 @@ var DefaultEndpoints = Endpoints{
 }
 
 type Config struct {
-	Dir       string // cache directory
+	Dir       string // cache directory; "": keep everything in memory
 	Online    bool   // false: use cached data only
 	Client    *http.Client
 	NVDKey    string
@@ -98,21 +103,35 @@ type EOLStatus struct {
 	Latest  string `json:"latest,omitempty"`
 }
 
+// feed is one of the two daily downloads.
+type feed struct {
+	name string
+	file string // in the cache directory
+	url  string
+	// use parses a download and, if it is good, replaces the loaded data.
+	use func([]byte) error
+	at  time.Time // the loaded data's age: its file's time, or when it was downloaded; zero: not loaded
+}
+
 type Enricher struct {
 	c Config
 
+	feedMu   sync.Mutex // one refresh at a time
+	kevFeed  feed
+	epssFeed feed
 	mu       sync.RWMutex
 	kev      map[string]KEV
-	epss     map[string]EPSS
+	epss     *epssTable
 	epssDate string
-	kevAt    time.Time
-	epssAt   time.Time
 
 	cacheMu     sync.Mutex
-	fetches     int // lookups fetched in the hour from fetchWindow
+	memory      map[string]cached // answers that could not be written to Dir
+	unwritten   bool              // the last cache write failed (logged once)
+	fetches     int               // lookups fetched in the hour from fetchWindow
 	fetchWindow time.Time
 	nvdMu       sync.Mutex
 	nvdNext     time.Time
+	nvdGap      time.Duration // between two requests to the NVD
 }
 
 func New(c Config) *Enricher {
@@ -137,21 +156,39 @@ func New(c Config) *Enricher {
 	if c.UserAgent == "" {
 		c.UserAgent = "geophone-sidecar"
 	}
-	return &Enricher{c: c, kev: map[string]KEV{}, epss: map[string]EPSS{}}
+	e := &Enricher{c: c, kev: map[string]KEV{}, epss: &epssTable{}, memory: map[string]cached{}}
+	// NVD's public rate limits: 5 requests in 30 seconds without an API key,
+	// 50 with one.
+	if e.nvdGap = 6 * time.Second; c.NVDKey != "" {
+		e.nvdGap = 700 * time.Millisecond
+	}
+	e.kevFeed = feed{name: "KEV", file: "kev.json", url: c.Endpoints.KEV, use: e.useKEV}
+	e.epssFeed = feed{name: "EPSS", file: "epss.csv.gz", url: c.Endpoints.EPSS, use: e.useEPSS}
+	return e
 }
 
 // Ready reports whether KEV or EPSS data is loaded.
 func (e *Enricher) Ready() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return len(e.kev) > 0 || len(e.epss) > 0
+	return len(e.kev) > 0 || e.epss.len() > 0
 }
+
+// Complete reports whether KEV and EPSS data are both loaded.
+func (e *Enricher) Complete() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.kev) > 0 && e.epss.len() > 0
+}
+
+// Online reports whether the enricher may use the network.
+func (e *Enricher) Online() bool { return e.c.Online }
 
 // Status summarises what is loaded.
 func (e *Enricher) Status() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return fmt.Sprintf("KEV %d entries, EPSS %d scores (%s)", len(e.kev), len(e.epss), e.epssDate)
+	return fmt.Sprintf("KEV %d entries, EPSS %d scores (%s)", len(e.kev), e.epss.len(), e.epssDate)
 }
 
 func (e *Enricher) get(ctx context.Context, u string, hdr map[string]string, limit int64) ([]byte, error) {
@@ -187,6 +224,7 @@ func (e *Enricher) do(req *http.Request, limit int64) ([]byte, error) {
 
 var errNotFound = errors.New("not found")
 
+// path is a file in the cache directory.
 func (e *Enricher) path(name string) string { return filepath.Join(e.c.Dir, name) }
 
 func writeAtomic(path string, data []byte) error {
@@ -202,59 +240,109 @@ func writeAtomic(path string, data []byte) error {
 
 // ---------------------------------------------------------------- feeds --
 
-// Refresh loads KEV and EPSS from the cache, then downloads them again if
-// they are older than FeedTTL and the enricher is online.
+// Refresh loads KEV and EPSS from the cache, or downloads them if what is
+// there is older than FeedTTL and the enricher is online. A download is used
+// also when it can't be kept in the cache.
 func (e *Enricher) Refresh(ctx context.Context) error {
+	e.feedMu.Lock()
+	defer e.feedMu.Unlock()
 	var errs []error
-	if err := e.refreshKEV(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("KEV: %w", err))
-	}
-	if err := e.refreshEPSS(ctx); err != nil {
-		errs = append(errs, fmt.Errorf("EPSS: %w", err))
+	for _, f := range []*feed{&e.kevFeed, &e.epssFeed} {
+		if err := e.refresh(ctx, f); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", f.name, err))
+		}
 	}
 	return errors.Join(errs...)
 }
 
-func (e *Enricher) stale(path string) bool {
-	st, err := os.Stat(path)
-	return err != nil || e.c.Now().Sub(st.ModTime()) > e.c.FeedTTL
-}
-
-func (e *Enricher) refreshKEV(ctx context.Context) error {
-	p := e.path("kev.json")
-	var fetchErr error
-	if e.c.Online && e.stale(p) {
-		b, err := e.get(ctx, e.c.Endpoints.KEV, nil, 64<<20)
-		if err == nil {
-			_, err = parseKEV(b)
+func (e *Enricher) refresh(ctx context.Context, f *feed) error {
+	p := e.path(f.file)
+	var file time.Time // when the cached copy was written; zero: there is none
+	if e.c.Dir != "" {
+		if st, err := os.Stat(p); err == nil {
+			file = st.ModTime()
 		}
-		if err == nil {
-			err = writeAtomic(p, b)
+	}
+	newest := file
+	if f.at.After(newest) {
+		newest = f.at // in use, but it could not be cached
+	}
+	stale := e.c.Now().Sub(newest) > e.c.FeedTTL
+	var errs []error
+	if e.c.Online && stale {
+		err := e.download(ctx, f, p)
+		if err == nil || errors.Is(err, errNotCached) {
+			return err
 		}
-		fetchErr = err
+		errs = append(errs, err)
 	}
-	st, err := os.Stat(p)
-	if err != nil {
-		return errors.Join(fetchErr, err)
+	if !f.at.IsZero() && !file.After(f.at) {
+		return errors.Join(errs...) // the cached copy is the one in use
 	}
-	e.mu.RLock()
-	loaded := e.kevAt.Equal(st.ModTime())
-	e.mu.RUnlock()
-	if loaded {
-		return fetchErr
+	if file.IsZero() {
+		return errors.Join(append(errs, errNoFeed)...)
 	}
 	b, err := os.ReadFile(p)
+	if err == nil {
+		err = f.use(b)
+	}
+	if err == nil {
+		f.at = file
+		return errors.Join(errs...)
+	}
+	errs = append(errs, fmt.Errorf("cached copy: %w", err))
+	if e.c.Online && !stale {
+		return e.download(ctx, f, p) // it is damaged
+	}
+	return errors.Join(errs...)
+}
+
+// download fetches a feed and loads it, then keeps it in the cache.
+func (e *Enricher) download(ctx context.Context, f *feed, p string) error {
+	b, err := e.get(ctx, f.url, nil, 64<<20)
+	if err == nil {
+		err = f.use(b)
+	}
 	if err != nil {
 		return err
 	}
+	f.at = e.c.Now()
+	if e.c.Dir == "" {
+		return nil
+	}
+	if err := writeAtomic(p, b); err != nil {
+		return fmt.Errorf("%w: %w", errNotCached, err)
+	}
+	if st, err := os.Stat(p); err == nil {
+		f.at = st.ModTime()
+	}
+	return nil
+}
+
+var errNotCached = errors.New("downloaded and in use, but not cached")
+
+var errNoFeed = errors.New("no copy in the cache")
+
+func (e *Enricher) useKEV(b []byte) error {
 	m, err := parseKEV(b)
 	if err != nil {
 		return err
 	}
 	e.mu.Lock()
-	e.kev, e.kevAt = m, st.ModTime()
+	e.kev = m
 	e.mu.Unlock()
-	return fetchErr
+	return nil
+}
+
+func (e *Enricher) useEPSS(b []byte) error {
+	m, date, err := parseEPSS(b)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.epss, e.epssDate = m, date
+	e.mu.Unlock()
+	return nil
 }
 
 func parseKEV(b []byte) (map[string]KEV, error) {
@@ -274,51 +362,100 @@ func parseKEV(b []byte) (map[string]KEV, error) {
 	return m, nil
 }
 
-func (e *Enricher) refreshEPSS(ctx context.Context) error {
-	p := e.path("epss.csv.gz")
-	var fetchErr error
-	if e.c.Online && e.stale(p) {
-		b, err := e.get(ctx, e.c.Endpoints.EPSS, nil, 64<<20)
-		if err == nil {
-			_, _, err = parseEPSS(b)
-		}
-		if err == nil {
-			err = writeAtomic(p, b)
-		}
-		fetchErr = err
-	}
-	st, err := os.Stat(p)
-	if err != nil {
-		return errors.Join(fetchErr, err)
-	}
-	e.mu.RLock()
-	loaded := e.epssAt.Equal(st.ModTime())
-	e.mu.RUnlock()
-	if loaded {
-		return fetchErr
-	}
-	b, err := os.ReadFile(p)
-	if err != nil {
-		return err
-	}
-	m, date, err := parseEPSS(b)
-	if err != nil {
-		return err
-	}
-	e.mu.Lock()
-	e.epss, e.epssDate, e.epssAt = m, date, st.ModTime()
-	e.mu.Unlock()
-	return fetchErr
+// epssTable holds the EPSS scores by CVE ID. A map keyed by the ID strings
+// took 33 MiB for 425,000 scores and gave the garbage collector as many
+// strings to visit in every cycle. Here an ID of the usual form is packed
+// into a number, and the scores are one sorted array without pointers
+// (10 MiB, which the collector does not look into). IDs of any other form
+// keep their string, in other; lookups give what the map gave.
+type epssTable struct {
+	rows  []epssRow // sorted by key, each key once
+	other map[string]EPSS
 }
+
+type epssRow struct {
+	key uint64
+	EPSS
+}
+
+// epssKey packs "CVE-" + four digits + "-" + one to ten digits. The count
+// of digits is part of the key, so two IDs have the same key only if they
+// are the same string.
+func epssKey(id string) (uint64, bool) {
+	if len(id) < 10 || len(id) > 19 || id[:4] != "CVE-" || id[8] != '-' {
+		return 0, false
+	}
+	var year, num uint64
+	for _, c := range []byte(id[4:8]) {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		year = year*10 + uint64(c-'0')
+	}
+	for _, c := range []byte(id[9:]) {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		num = num*10 + uint64(c-'0')
+	}
+	return year<<40 | uint64(len(id)-9)<<36 | num, true
+}
+
+func (t *epssTable) len() int { return len(t.rows) + len(t.other) }
+
+func (t *epssTable) get(id string) (EPSS, bool) {
+	key, ok := epssKey(id)
+	if !ok {
+		s, ok := t.other[id]
+		return s, ok
+	}
+	i, found := slices.BinarySearchFunc(t.rows, key, func(r epssRow, k uint64) int { return cmp.Compare(r.key, k) })
+	if !found {
+		return EPSS{}, false
+	}
+	return t.rows[i].EPSS, true
+}
+
+// add records a score; finish must follow the last one.
+func (t *epssTable) add(id string, s EPSS) {
+	if key, ok := epssKey(id); ok {
+		t.rows = append(t.rows, epssRow{key, s})
+		return
+	}
+	if t.other == nil {
+		t.other = map[string]EPSS{}
+	}
+	t.other[strings.Clone(id)] = s
+}
+
+// finish sorts the rows. Of an ID listed twice the later score is kept, as
+// a map would.
+func (t *epssTable) finish() {
+	slices.SortStableFunc(t.rows, func(a, b epssRow) int { return cmp.Compare(a.key, b.key) })
+	n := 0
+	for i, r := range t.rows {
+		if i+1 < len(t.rows) && t.rows[i+1].key == r.key {
+			continue
+		}
+		t.rows[n] = r
+		n++
+	}
+	t.rows = slices.Clip(t.rows[:n])
+}
+
+// epssMax bounds the scores in the EPSS feed, so that a broken or hostile
+// feed can't fill the container's memory. There were about 425,000 at the end
+// of 2026.
+const epssMax = 2_000_000
 
 // parseEPSS reads the gzipped CSV: a "#model_version:...,score_date:..."
 // comment line, a header, then cve,epss,percentile rows.
-func parseEPSS(gz []byte) (map[string]EPSS, string, error) {
-	zr, err := gzip.NewReader(strings.NewReader(string(gz)))
+func parseEPSS(gz []byte) (*epssTable, string, error) {
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
 	if err != nil {
 		return nil, "", err
 	}
-	br := bufio.NewReader(io.LimitReader(zr, 256<<20))
+	br := bufio.NewReader(zr)
 	date := ""
 	if first, _ := br.Peek(1); len(first) == 1 && first[0] == '#' {
 		line, _ := br.ReadString('\n')
@@ -330,7 +467,7 @@ func parseEPSS(gz []byte) (map[string]EPSS, string, error) {
 	}
 	r := csv.NewReader(br)
 	r.ReuseRecord = true
-	m := make(map[string]EPSS, 320000)
+	m := &epssTable{rows: make([]epssRow, 0, 450000)}
 	for {
 		rec, err := r.Read()
 		if err == io.EOF {
@@ -345,10 +482,14 @@ func parseEPSS(gz []byte) (map[string]EPSS, string, error) {
 		s, err1 := strconv.ParseFloat(rec[1], 64)
 		p, err2 := strconv.ParseFloat(rec[2], 64)
 		if err1 == nil && err2 == nil {
-			m[rec[0]] = EPSS{s, p}
+			m.add(rec[0], EPSS{s, p})
+		}
+		if len(m.rows)+len(m.other) > epssMax {
+			return nil, "", fmt.Errorf("more than %d scores", epssMax)
 		}
 	}
-	if len(m) == 0 {
+	m.finish()
+	if m.len() == 0 {
 		return nil, "", errors.New("no scores")
 	}
 	return m, date, nil
@@ -366,8 +507,7 @@ func (e *Enricher) KEVEntry(cve string) (KEV, bool) {
 func (e *Enricher) EPSSScore(cve string) (EPSS, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	s, ok := e.epss[strings.ToUpper(cve)]
-	return s, ok
+	return e.epss.get(strings.ToUpper(cve))
 }
 
 // --------------------------------------------------------- lookup cache --
@@ -410,6 +550,9 @@ func (e *Enricher) allowFetch() bool {
 // Prune deletes cached lookups that are older than thirty days, and the
 // oldest beyond 5,000 of a kind. It returns how many files it deleted.
 func (e *Enricher) Prune() int {
+	if e.c.Dir == "" {
+		return 0
+	}
 	deleted := 0
 	for _, kind := range []string{"osv", "nvd", "eol"} {
 		entries, err := os.ReadDir(e.path(kind))
@@ -455,38 +598,74 @@ func cacheKey(key string) string {
 }
 
 // lookup returns a cached answer, or calls fetch (when online) and caches it.
+// When a new answer can't be had, an old one is used.
 func (e *Enricher) lookup(ctx context.Context, kind, key string, out any, fetch func(context.Context) (any, error)) error {
-	p := e.cachePath(kind, key)
-	e.cacheMu.Lock()
-	b, err := os.ReadFile(p)
-	e.cacheMu.Unlock()
-	var c cached
-	if err == nil && json.Unmarshal(b, &c) == nil && (e.c.Now().Sub(c.At) < e.c.LookupTTL || !e.c.Online) {
-		return json.Unmarshal(c.Data, out)
+	old, have := e.readCache(kind, key)
+	if have && (e.c.Now().Sub(old.At) < e.c.LookupTTL || !e.c.Online) {
+		return json.Unmarshal(old.Data, out)
 	}
-	if !e.c.Online {
-		return errOffline
+	var v any
+	err := errOffline
+	switch {
+	case !e.c.Online:
+	case !e.allowFetch():
+		err = errLimited
+	default:
+		v, err = fetch(ctx)
 	}
-	if !e.allowFetch() {
-		return errLimited
-	}
-	v, err := fetch(ctx)
 	if err != nil {
+		if have && !errors.Is(err, errNotFound) {
+			return json.Unmarshal(old.Data, out)
+		}
 		return err
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
 	}
-	c = cached{At: e.c.Now(), Data: data}
-	b, _ = json.Marshal(c)
-	e.cacheMu.Lock()
-	err = writeAtomic(p, b)
-	e.cacheMu.Unlock()
-	if err != nil {
-		return err
-	}
+	e.writeCache(kind, key, cached{At: e.c.Now(), Data: data})
 	return json.Unmarshal(data, out)
+}
+
+func (e *Enricher) readCache(kind, key string) (cached, bool) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	if c, ok := e.memory[kind+"/"+key]; ok {
+		return c, true
+	}
+	if e.c.Dir == "" {
+		return cached{}, false
+	}
+	var c cached
+	b, err := os.ReadFile(e.cachePath(kind, key))
+	if err != nil || json.Unmarshal(b, &c) != nil {
+		return cached{}, false
+	}
+	return c, true
+}
+
+// writeCache keeps an answer on disk, or in memory when there is no cache
+// directory or it can't be written.
+func (e *Enricher) writeCache(kind, key string, c cached) {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	if e.c.Dir != "" {
+		b, _ := json.Marshal(c)
+		err := writeAtomic(e.cachePath(kind, key), b)
+		if err == nil {
+			delete(e.memory, kind+"/"+key)
+			e.unwritten = false
+			return
+		}
+		if !e.unwritten {
+			e.unwritten = true
+			log.Printf("enrichment: lookup answers can't be cached, and are kept in memory until a restart: %v", err)
+		}
+	}
+	if len(e.memory) >= 5000 {
+		clear(e.memory)
+	}
+	e.memory[kind+"/"+key] = c
 }
 
 var errOffline = errors.New("offline and not cached")
@@ -549,43 +728,61 @@ func parseOSV(b []byte) ([]Vuln, error) {
 
 // ------------------------------------------------------------------ NVD ---
 
+// nvdPage is how many CVEs are asked for at a time (each can be tens of
+// kilobytes), and nvdPages how many pages at most.
+const (
+	nvdPage  = 500
+	nvdPages = 20
+)
+
 // CPEVulns asks the NVD for CVEs whose vulnerable configurations include
 // this CPE name (cpeName with isVulnerable, which matches version ranges).
-// Requests are spaced to NVD's public rate limits: 6 s apart without an
-// API key, 0.7 s with one.
 func (e *Enricher) CPEVulns(ctx context.Context, cpe string) ([]Vuln, error) {
 	var out []Vuln
 	err := e.lookup(ctx, "nvd", cpe, &out, func(ctx context.Context) (any, error) {
-		if err := e.nvdWait(ctx); err != nil {
-			return nil, err
+		all := []Vuln{}
+		for start := 0; start < nvdPage*nvdPages; start += nvdPage {
+			if err := e.nvdWait(ctx); err != nil {
+				return nil, err
+			}
+			q := url.Values{"cpeName": {cpe}, "resultsPerPage": {strconv.Itoa(nvdPage)}, "startIndex": {strconv.Itoa(start)}}
+			u := e.c.Endpoints.NVD + "?" + q.Encode() + "&isVulnerable&noRejected"
+			hdr := map[string]string{}
+			if e.c.NVDKey != "" {
+				hdr["apiKey"] = e.c.NVDKey
+			}
+			b, err := e.get(ctx, u, hdr, 64<<20)
+			if errors.Is(err, errNotFound) {
+				// The NVD's answer to a CPE name it can't read: the version in
+				// it comes from a page. It would be the same next time.
+				return all, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			vs, total, err := parseNVD(b)
+			if err != nil {
+				return nil, err
+			}
+			all = append(all, vs...)
+			if start+nvdPage >= total {
+				break
+			}
 		}
-		q := url.Values{"cpeName": {cpe}, "resultsPerPage": {"500"}}
-		u := e.c.Endpoints.NVD + "?" + q.Encode() + "&isVulnerable&noRejected"
-		hdr := map[string]string{}
-		if e.c.NVDKey != "" {
-			hdr["apiKey"] = e.c.NVDKey
-		}
-		b, err := e.get(ctx, u, hdr, 64<<20)
-		if err != nil {
-			return nil, err
-		}
-		return parseNVD(b)
+		return all, nil
 	})
 	return out, err
 }
 
+// nvdWait spaces requests to the NVD.
 func (e *Enricher) nvdWait(ctx context.Context) error {
-	gap := 6 * time.Second
-	if e.c.NVDKey != "" {
-		gap = 700 * time.Millisecond
-	}
 	e.nvdMu.Lock()
 	now := time.Now()
 	at := e.nvdNext
 	if at.Before(now) {
 		at = now
 	}
-	e.nvdNext = at.Add(gap)
+	e.nvdNext = at.Add(e.nvdGap)
 	e.nvdMu.Unlock()
 	select {
 	case <-time.After(time.Until(at)):
@@ -595,15 +792,19 @@ func (e *Enricher) nvdWait(ctx context.Context) error {
 	}
 }
 
-func parseNVD(b []byte) ([]Vuln, error) {
+// parseNVD returns the CVEs on a page of results, and how many results there
+// are in all.
+func parseNVD(b []byte) ([]Vuln, int, error) {
 	type metric struct {
 		CVSSData struct {
 			BaseScore    float64 `json:"baseScore"`
 			BaseSeverity string  `json:"baseSeverity"`
 		} `json:"cvssData"`
-		Type string `json:"type"`
+		BaseSeverity string `json:"baseSeverity"` // where CVSS 2 has it
+		Type         string `json:"type"`
 	}
 	var doc struct {
+		Total           int `json:"totalResults"`
 		Vulnerabilities []struct {
 			CVE struct {
 				ID           string `json:"id"`
@@ -617,7 +818,7 @@ func parseNVD(b []byte) ([]Vuln, error) {
 		} `json:"vulnerabilities"`
 	}
 	if err := json.Unmarshal(b, &doc); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	out := []Vuln{}
 	for _, v := range doc.Vulnerabilities {
@@ -638,13 +839,13 @@ func parseNVD(b []byte) ([]Vuln, error) {
 			sort.SliceStable(ms, func(i, j int) bool { return ms[i].Type == "Primary" && ms[j].Type != "Primary" })
 			if len(ms) > 0 {
 				vu.CVSS = ms[0].CVSSData.BaseScore
-				vu.Severity = strings.ToUpper(ms[0].CVSSData.BaseSeverity)
+				vu.Severity = strings.ToUpper(cmp.Or(ms[0].CVSSData.BaseSeverity, ms[0].BaseSeverity))
 				break
 			}
 		}
 		out = append(out, vu)
 	}
-	return out, nil
+	return out, doc.Total, nil
 }
 
 // --------------------------------------------------------- endoflife.date

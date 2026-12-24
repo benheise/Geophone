@@ -9,13 +9,14 @@
 #   ci/smoke-test.sh IMAGE
 #
 #   READY_TIMEOUT=240   seconds to wait for ZAP to become healthy
-#   HELPER_IMAGE        image with a shell for inspecting the volume
-#                       (default cgr.dev/chainguard/busybox:latest)
+#   GO_IMAGE, WOLFI_BASE  images to build the target with, and with a shell for
+#                       inspecting the volume (default: Chainguard's latest; CI
+#                       passes the digests that ci/resolve-bases.sh verified)
 set -euo pipefail
 
 image=${1:?usage: smoke-test.sh IMAGE}
 ready_timeout=${READY_TIMEOUT:-240}
-helper=${HELPER_IMAGE:-cgr.dev/chainguard/busybox:latest}
+helper=${WOLFI_BASE:-cgr.dev/chainguard/wolfi-base:latest}
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 suffix="$$-$RANDOM"
@@ -57,7 +58,7 @@ wait_healthy() { # container -> 0 when healthy
       "healthy running") return 0 ;;
       *exited*|*dead*|gone) return 1 ;;
     esac
-    sleep 3
+    sleep 1
   done
   return 1
 }
@@ -83,7 +84,7 @@ pass "runtime: $runtime"
 
 # --- test network and target --------------------------------------------------
 docker network create "$net" >/dev/null
-docker build -q -t zap-smoke-target "$root/ci/target" >/dev/null
+docker build -q ${GO_IMAGE:+--build-arg GO_IMAGE="$GO_IMAGE"} -t zap-smoke-target "$root/ci/target" >/dev/null
 docker run -d --name "$target_ctr" --network "$net" --network-alias "$target" \
   --network-alias lab --network-alias passthru zap-smoke-target >/dev/null
 # The target's test CA, handed to the egress guard through ZAP_TLS_CA_FILE.

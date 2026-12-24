@@ -7,14 +7,17 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"compress/zlib"
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -86,12 +89,73 @@ func TestLogHasNoControlCharacters(t *testing.T) {
 	}
 }
 
+// budgetReaches waits until the in-flight budget is as ok wants it.
+// budgetTimes changes how long the budget waits. To be called before a guard
+// is started: the old values come back once that has ended, because its
+// goroutines read them.
+func budgetTimes(t *testing.T, wait, grace time.Duration) {
+	t.Helper()
+	oldWait, oldGrace := budgetWait, stallGrace
+	budgetWait, stallGrace = wait, grace
+	t.Cleanup(func() { budgetWait, stallGrace = oldWait, oldGrace })
+}
+
+func budgetReaches(t *testing.T, b *budget, what string, ok func(used int64, active int) bool) {
+	t.Helper()
+	var used int64
+	var active int
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(2 * time.Millisecond) {
+		b.mu.Lock()
+		used, active = b.used, len(b.active)
+		b.mu.Unlock()
+		if ok(used, active) {
+			return
+		}
+	}
+	t.Errorf("in-flight budget: %d bytes used by %d responses, want %s", used, active, what)
+}
+
+func budgetEmpties(t *testing.T, b *budget) {
+	t.Helper()
+	budgetReaches(t, b, "nothing left", func(used int64, active int) bool { return used == 0 && active == 0 })
+}
+
+// A response that waits for room gets it as soon as there is some, and not
+// only when the budget next looks for stalled ones.
+func TestBudgetWakesWhoeverWaits(t *testing.T) {
+	budgetTimes(t, time.Minute, time.Minute)
+	b := newBudget(10)
+	for _, freed := range []string{"done", "release"} {
+		first, holding, waiting := b.register("a", func() {}), b.register("b", func() {}), b.register("c", func() {})
+		if !b.acquire(first, 1) || !b.acquire(holding, 9) {
+			t.Fatal("no room in an empty budget")
+		}
+		got := make(chan bool, 1)
+		go func() { got <- b.acquire(waiting, 5) }()
+		eventually(t, "a response to wait", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 })
+		if freed == "done" {
+			b.done(holding)
+		} else {
+			b.release(holding, 9)
+		}
+		select {
+		case ok := <-got:
+			if !ok {
+				t.Errorf("%s: refused", freed)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: still waiting, although there is room", freed)
+		}
+		for _, id := range []uint64{first, holding, waiting} {
+			b.done(id)
+		}
+	}
+}
+
 // One page parks responses just under the cap and stops sending. Others
 // must get room within stallGrace, not fail after budgetWait.
 func TestBudgetDropsStalledHolders(t *testing.T) {
-	oldWait, oldGrace := budgetWait, stallGrace
-	budgetWait, stallGrace = 20*time.Second, 300*time.Millisecond
-	defer func() { budgetWait, stallGrace = oldWait, oldGrace }()
+	budgetTimes(t, 20*time.Second, 300*time.Millisecond)
 	release := make(chan struct{})
 	var held sync.WaitGroup
 	held.Add(3)
@@ -118,7 +182,7 @@ func TestBudgetDropsStalledHolders(t *testing.T) {
 		}()
 	}
 	held.Wait()
-	time.Sleep(200 * time.Millisecond) // let the guard pass what was sent
+	budgetReaches(t, g.inflight, "less than 200 KiB free", func(used int64, _ int) bool { return used > 2<<20-200<<10 })
 	t0 := time.Now()
 	var code int
 	var body string
@@ -135,9 +199,7 @@ func TestBudgetDropsStalledHolders(t *testing.T) {
 }
 
 func TestBudgetDropPolicy(t *testing.T) {
-	oldWait, oldGrace := budgetWait, stallGrace
-	budgetWait, stallGrace = 10*time.Second, 100*time.Millisecond
-	defer func() { budgetWait, stallGrace = oldWait, oldGrace }()
+	budgetTimes(t, 10*time.Second, 100*time.Millisecond)
 	b := newBudget(100)
 	dropped := make(chan string, 4)
 	add := func(name string, n int64) uint64 {
@@ -257,6 +319,44 @@ func TestWebSocketLimiter(t *testing.T) {
 		}
 	}
 
+	t.Run("a message of empty fragments ends, and costs something", func(t *testing.T) {
+		b := newBudget(64 << 20)
+		// FIN=0, opcode 2, length 0; then continuation frames without end.
+		src := io.MultiReader(bytes.NewReader([]byte{0x02, 0x00}), bytes.NewReader(make([]byte, 2*(maxFragments+10))))
+		l := &wsLimiter{ReadWriteCloser: &rwc{Reader: src}, host: "ws.example", max: max, budget: b}
+		l.ticket = b.register("ws.example", nil)
+		var n int64
+		var err error
+		captureStderr(t, func() { n, err = io.Copy(io.Discard, l) })
+		if err == nil || !strings.Contains(err.Error(), "split into more than") || n != 2*maxFragments {
+			t.Errorf("%d frames passed, error %v; want %d frames", n/2, err, maxFragments)
+		}
+		if want := int64(maxFragments-1) * fragmentCost; b.used != want {
+			t.Errorf("the message counts %d bytes, want %d", b.used, want)
+		}
+		l.Close()
+		if b.used != 0 || len(b.active) != 0 {
+			t.Errorf("budget not released: used %d, active %d", b.used, len(b.active))
+		}
+	})
+	t.Run("fragments are free again once their message ends", func(t *testing.T) {
+		b := newBudget(64 << 20)
+		var in []byte
+		for range 3 { // each of them within the limit, together over it
+			in = append(in, 0x02, 0x00)
+			in = append(in, make([]byte, 2*(maxFragments-2))...)
+			in = append(in, 0x80, 0x00)
+		}
+		l := &wsLimiter{ReadWriteCloser: &rwc{Reader: bytes.NewReader(in)}, host: "ws.example", max: max, budget: b}
+		l.ticket = b.register("ws.example", nil)
+		if n, err := io.Copy(io.Discard, l); err != nil || n != int64(len(in)) {
+			t.Errorf("%d of %d bytes passed: %v", n, len(in), err)
+		}
+		if b.used != 0 {
+			t.Errorf("%d bytes still held", b.used)
+		}
+	})
+
 	t.Run("a declared length is held until the message ends", func(t *testing.T) {
 		b := newBudget(4 << 20)
 		pr, pw := io.Pipe()
@@ -344,12 +444,7 @@ func TestGuardLimitsWebSocketFrames(t *testing.T) {
 		if !strings.Contains(out, "closed a WebSocket") {
 			t.Errorf("not logged: %q", out)
 		}
-		g.inflight.mu.Lock()
-		used, active := g.inflight.used, len(g.inflight.active)
-		g.inflight.mu.Unlock()
-		if used != 0 || active != 0 {
-			t.Errorf("budget not released: used %d, active %d", used, active)
-		}
+		budgetEmpties(t, g.inflight) // the guard may close its side after ours has closed
 	})
 	t.Run("an extension the server chose is refused", func(t *testing.T) {
 		host := wsOrigin(t, "websocket", "permessage-deflate", hello)
@@ -367,6 +462,100 @@ func TestGuardLimitsWebSocketFrames(t *testing.T) {
 	})
 }
 
+// A server that answers an ordinary request with a WebSocket upgrade, or
+// upgrades in a way httputil.ReverseProxy refuses after the guard's checks,
+// must leave nothing behind: each one used to keep a connection and a place
+// in the budget for as long as the guard ran.
+func TestUpgradesNobodyTakesLeaveNothing(t *testing.T) {
+	g := startGuard(t, &Config{})
+	hello := wsFrame(0x81, 5, []byte("hello"))
+	t.Run("not asked for", func(t *testing.T) {
+		origin := rawOrigin(t, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n"+string(hello))
+		captureStderr(t, func() {
+			for range 20 {
+				if code, body := get(t, zapLike(t, g), origin+"/img.png"); code != http.StatusBadGateway || !strings.Contains(body, "did not ask") {
+					t.Fatalf("status %d: %s", code, body)
+				}
+			}
+		})
+		budgetEmpties(t, g.inflight)
+	})
+	t.Run("refused by ReverseProxy", func(t *testing.T) {
+		host := wsOrigin(t, "websocket\u00a0", "", hello)
+		captureStderr(t, func() {
+			for range 20 {
+				if code, body := upgradeThrough(t, g, host); code != http.StatusBadGateway || !strings.Contains(string(body), "invalid protocol") {
+					t.Fatalf("status %d: %s", code, body)
+				}
+			}
+		})
+		budgetEmpties(t, g.inflight)
+	})
+	t.Run("the client leaves", func(t *testing.T) {
+		host := wsOrigin(t, "websocket", "", hello)
+		c, err := net.Dial("tcp", g.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(c, "GET http://%s/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n", host, host)
+		if resp, err := http.ReadResponse(bufio.NewReader(c), nil); err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+			t.Fatalf("%v %v", resp, err)
+		}
+		c.Close()
+		budgetEmpties(t, g.inflight)
+	})
+}
+
+// The budget drops a response from another goroutine than the one that is
+// decoding it, and the decoders don't allow that. Fails under -race only,
+// which CI uses.
+func TestDroppingADecodedResponse(t *testing.T) {
+	budgetTimes(t, 20*time.Second, 200*time.Millisecond)
+	junk := make([]byte, 1<<20-1024) // just under ZAP_MAX_RESPONSE_MB=1, and incompressible
+	_, _ = rand.NewChaCha8([32]byte{}).Read(junk)
+	for _, enc := range []string{"deflate", "x-gzip"} {
+		t.Run(enc, func(t *testing.T) {
+			release := make(chan struct{})
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/victim" {
+					_, _ = w.Write(junk[:200<<10])
+					return
+				}
+				w.Header().Set("Content-Encoding", enc)
+				var zw interface {
+					io.Writer
+					Flush() error
+				} = zlib.NewWriter(w)
+				if enc == "x-gzip" {
+					zw = gzip.NewWriter(w)
+				}
+				_, _ = zw.Write(junk)
+				_ = zw.Flush() // all of it is on its way; the stream has not ended
+				w.(http.Flusher).Flush()
+				<-release
+			}))
+			defer origin.Close()
+			defer close(release)
+			g := startGuard(t, &Config{MaxResponseMB: 1, MaxInflightMB: 2})
+			cl := zapLike(t, g)
+			for range 2 {
+				go func() {
+					if resp, err := cl.Get(origin.URL + "/hold"); err == nil {
+						_, _ = io.Copy(io.Discard, resp.Body)
+						resp.Body.Close()
+					}
+				}()
+			}
+			budgetReaches(t, g.inflight, "both responses held", func(used int64, _ int) bool { return used == 2*int64(len(junk)) })
+			captureStderr(t, func() {
+				if code, body := get(t, cl, origin.URL+"/victim"); code != 200 || len(body) != 200<<10 {
+					t.Errorf("another site's response: status %d, %d bytes", code, len(body))
+				}
+			})
+		})
+	}
+}
+
 func firstBytes(b []byte) []byte {
 	if len(b) > 40 {
 		return b[:40]
@@ -381,6 +570,11 @@ func TestExtraArgsRefused(t *testing.T) {
 		{"-config", "api.incerrordetails=true"}, {"-config", "api.uienabled=true"}, {"-config", "API.disablekey=true"},
 		{"-config", " api.secure=false"}, {"-config", "network.connection.httpProxy.enabled=false"},
 		{"-config", "network.localServers.mainProxy.address=0.0.0.0"}, {"-config"},
+		{"-config", "api(0).disablekey=true"}, {"-config", ".api.disablekey=true"}, {"-config", " ..api(-1).disablekey(0)=true"},
+		{"-config", "network(0).localServers(0).mainProxy(0).port=1"},
+		{"-config", "api(0)x.disablekey=true"}, {"-config", "network(0)x.connection.httpProxy.enabled=false"}, {"-config", "api(0(1)).key=x"},
+		{"-config", "network(0)...connection.httpProxy.enabled=false"}, {"-config", "network(0)x..y.connection.httpProxy.enabled=false"},
+		{"-config", "connection.proxyChain.enabled=false"},
 		{"-addoninstall", "ascanrules"}, {"-addoninstallall"}, {"-addonupdate"}, {"-addonuninstall", "pscanrules"}, {"-AddonInstallAll"},
 		{"-port", "1"}, {"-configfile", "/x"},
 	} {
@@ -388,7 +582,8 @@ func TestExtraArgsRefused(t *testing.T) {
 			t.Errorf("%v is accepted", a)
 		}
 	}
-	for _, a := range [][]string{{"-config", "pscans.maxAlertsPerRule=10"}, {"-config", "connection.timeoutInSecs=30"}, {}} {
+	for _, a := range [][]string{{"-config", "pscans.maxAlertsPerRule=10"}, {"-config", "connection.timeoutInSecs=30"},
+		{"-config", "globalexcludeurl.url_list.url(0).regex=^https?://api\\.example/(a|b)$"}, {}} {
 		if err := checkExtraArgs(a); err != nil {
 			t.Errorf("%v: %v", a, err)
 		}
@@ -449,5 +644,58 @@ func TestPublicOnly(t *testing.T) {
 	g2 := startGuard(t, &Config{})
 	if code, body := get(t, zapLike(t, g2), origin.URL); code != 200 || body != "lan page" {
 		t.Errorf("without it: status %d: %s", code, body)
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.Method+" "+r.URL.Path)
+	})
+	plain, secure := httptest.NewServer(h), httptest.NewTLSServer(h)
+	defer plain.Close()
+	defer secure.Close()
+	cl := zapLike(t, startGuard(t, &Config{ReadOnly: true, TLSCAFile: caFile(t, secure)}))
+	for _, base := range []string{plain.URL, secure.URL} {
+		for _, method := range []string{"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "get"} {
+			req, err := http.NewRequest(method, base+"/"+method, strings.NewReader("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := cl.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", method, base, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			reads := method == "GET" || method == "HEAD"
+			if reads != (resp.StatusCode == http.StatusOK) || reads == strings.Contains(string(body), "ZAP_EGRESS_READ_ONLY is set") {
+				t.Errorf("%s %s: status %d: %s", method, base, resp.StatusCode, body)
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"GET /GET", "HEAD /HEAD", "GET /GET", "HEAD /HEAD"}; !slices.Equal(got, want) {
+		t.Errorf("the sites got %q, want %q", got, want)
+	}
+}
+
+func TestSettingsThatNeedTheGuard(t *testing.T) {
+	t.Setenv("ZAP_API_KEY", strings.Repeat("k", minKeyLen))
+	for _, name := range []string{"ZAP_EGRESS_PUBLIC_ONLY", "ZAP_EGRESS_READ_ONLY"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "true")
+			if c, err := LoadConfig(nil, false); err != nil || c.PublicOnly != (name == "ZAP_EGRESS_PUBLIC_ONLY") || c.ReadOnly == c.PublicOnly {
+				t.Errorf("with the guard: %+v, %v", c, err)
+			}
+			t.Setenv("ZAP_EGRESS_GUARD", "false")
+			if _, err := LoadConfig(nil, false); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("without the guard: %v", err)
+			}
+		})
 	}
 }

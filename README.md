@@ -12,7 +12,7 @@ Measured 2026-12-06 on amd64 with the scanners pinned in `ci/scan.sh`. Vulnerabi
 
 | | `zaproxy/zap-stable:latest` (ZAP 2.17.1) | Geophone (ZAP 2.17.1) |
 |---|---|---|
-| Base | Debian 12, 522 deb packages | Wolfi packages only, 29 apk packages |
+| Base | Debian 12, 522 deb packages | Wolfi packages only, 34 apk packages (2026-12-24) |
 | Java | OpenJDK 17 | OpenJDK 25 (LTS), headless |
 | Contents | Firefox ESR, Xvfb, x11vnc, xterm, gcc and make, Python and pip, Webswing, 54 add-ons | ZAP core and 13 pinned add-ons |
 | Shell, package manager | bash, apt | none |
@@ -65,7 +65,7 @@ certificate verification failed: x509: certificate has expired or is not yet val
 The page comes back as a 502, and the launcher logs the scheme and host only (paths and queries can carry tokens). Sites you deliberately reach with certificates that won't verify:
 
 - **An internal CA** (a homelab PKI): mount its certificate read-only and set `ZAP_TLS_CA_FILE` to it.
-- **Lab devices with self-signed certificates** (Portainer, a NAS, a router): list them in `ZAP_TLS_SKIP_VERIFY`. A domain covers its subdomains; an IP address matches exactly. The launcher logs how many rules skip verification, and refuses a pattern that matches everything.
+- **Lab devices with self-signed certificates** (Portainer, a NAS, a router): list them in `ZAP_TLS_SKIP_VERIFY`. A domain covers its subdomains; an IP address matches exactly; a `re:` pattern has to match up to the end of the host name, so `re:nas[0-9]\.home` does not cover `nas1.home.attacker.example`. The launcher logs how many rules skip verification, and refuses a pattern that matches everything.
 
 Size limits, measured in this repository's tests:
 
@@ -73,7 +73,7 @@ Size limits, measured in this repository's tests:
 - **With the guard at 2 GB:** ZAP stayed up through three gzip bombs, eight concurrent bombs and 24 concurrent 30 MB downloads (peak 1.75 GiB).
 - **With the guard at 1 GB:** the same tests passed, with a peak of 945 MiB.
 
-- **WebSockets without the guard's check:** ZAP allocates a frame's declared length when it reads the frame header. At 2 GB, one header declaring 1.5 GiB killed it after 12 MiB had arrived; so did a message sent as 1 MiB fragments, at about 340 MiB. The guard closes the connection before such a header reaches ZAP.
+- **WebSockets without the guard's check:** ZAP allocates a frame's declared length when it reads the frame header. At 2 GB, one header declaring 1.5 GiB killed it after 12 MiB had arrived; so did a message sent as 1 MiB fragments, at about 340 MiB. The guard closes the connection before such a header reaches ZAP. It also closes one whose message is split into more than 65,536 frames, because ZAP keeps an object for each: a stream of empty ones, which no size limit sees, had raised its memory from 454 MiB to 1 GiB in 100 seconds.
 
 Under such a flood, some requests fail rather than ZAP: responses beyond the in-flight budget wait, and ZAP's own 20-second upstream timeout drops the ones that wait too long. A page can't hold the budget by parking responses just under the cap: once another response has waited five seconds for room, the guard drops one that has stopped sending, or failing that the one holding the most, and logs it.
 
@@ -84,7 +84,7 @@ Fetch large files outside the proxied container; ZAP buffers every response in m
 
 The guard sits between ZAP and the sites, so it limits what sites send. It does not see what the browser sends before ZAP does: a page's own script can still exhaust ZAP by sending a WebSocket frame of 1.5 GiB (measured: ZAP died after 30 MiB of it). ZAP restarts with its session intact; the fix belongs in ZAP.
 
-By default the guard does not restrict where ZAP may connect: anything the Pi can reach, the proxy can reach. `ZAP_EGRESS_PUBLIC_ONLY=true` makes it refuse private, loopback and link-local addresses, judged by the address it actually connects to, so a public name that resolves to your LAN is refused too; that suits a proxy used only for the internet, such as the [field-test](#field-testing-fingerprints) one. `ZAP_EGRESS_GUARD=false` turns the guard off. The launcher then warns at every start, and ZAP is back to accepting any certificate.
+By default the guard does not restrict where ZAP may connect: anything the Pi can reach, the proxy can reach. `ZAP_EGRESS_PUBLIC_ONLY=true` makes it refuse private, loopback and link-local addresses, judged by the address it actually connects to, so a public name that resolves to your LAN is refused too; that suits a proxy used only for the internet, such as the [field-test](#field-testing-fingerprints) one. `ZAP_EGRESS_READ_ONLY=true` lets only GET and HEAD through, inside HTTPS as well: with it, nothing that goes through the proxy can submit a form or change a site through its API. `ZAP_EGRESS_GUARD=false` turns the guard off. The launcher then warns at every start, and ZAP is back to accepting any certificate.
 
 ## Deploy on a Raspberry Pi (Portainer)
 
@@ -126,35 +126,40 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/benheise/Geophone/m
 git clone https://github.com/benheise/Geophone && sudo bash Geophone/deploy/install.sh
 ```
 
+Options go at the end, in both forms: `… install.sh)" --soak-hours 72 --no-sidecar`.
+
 Taking over keeps the root CA, API key, sessions, findings, port and settings: the installer writes what differs from the stack's defaults to `/opt/geophone/docker-compose.override.yml`, and uses the same volumes. The old containers are only stopped and renamed until the new ones pass their checks, and come back if they don't, also after a dropped SSH session; after a power cut, run the installer again. Settings it can't carry over (extra networks, labels, CPU limits and the like) are listed before it asks to go ahead. Afterwards, **delete the old stack in Portainer (or Arcane) without its volumes**. Portainer still shows the containers, but updates and settings now belong to `/opt/geophone`.
 
 | Option | Meaning |
 |---|---|
 | `--soak-hours 48` | Install a build only this long after the machine first saw it. |
 | `--update-time 05:30` | When the nightly check runs (up to 30 minutes later). |
-| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run. Any URL that accepts a plain-text POST works. |
+| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run, with the machine's name, the builds, and why a run failed; never the sites you visit. Any URL that accepts a plain-text POST works. On ntfy.sh, anyone who knows the topic can read it, so make it a long random one. |
 | `--healthcheck https://hc-ping.com/<uuid>` | A dead-man's switch, pinged after each successful run, and at `/fail` after a failed one. |
 | `--listen 192.168.1.3` | New installs: the address to publish the proxy on (default: the LAN address; `all` for every interface). |
 | `--no-sidecar`, `--no-timer`, `--yes`, `--dir`, `--repo` | See `install.sh --help`. |
 
-**What a run does.** `update.sh` resolves `latest` of both images to digests and runs `verify-image.sh` on them. It then installs the pair if both came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
+**What a run does.** `update.sh` resolves `latest` of both images to digests. A build that is new to this machine is checked with `verify-image.sh`, and once more before it is installed. That happens if both images came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
 
-- **Before switching**, the running proxy must be able to fetch a page, so an internet outage isn't blamed on a build.
-- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored, and the failed one is not tried again on this machine (unless the machine turns out to be offline).
-- **A run cut short** after the switch (power loss, reboot) is finished by the next one.
+- **A newer build** takes the place of one that still waits, and starts its own 48 hours. If builds keep coming like that for a week, or a newer build has only one of its two images, the newest one that has waited long enough is installed.
+- **Before switching**, this machine must be online, so an outage isn't blamed on a build. If it is, but the running proxy loads no page, the update goes ahead: it may be the fix.
+- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored. If that one works, the new build is to blame and is not tried again on this machine. If it doesn't either (the port is taken, the disk is full), or the machine turns out to be offline, the build is not to blame: every run starts by trying again, also when the registry doesn't answer, and fails until the proxy works.
+- **After a reboot**, Docker doesn't try again to start a container whose port, address or mounted folder wasn't there yet. The next run starts it. A proxy that you stopped stays off until the next update; to keep it off, stop the timer, too.
+- **A run cut short** after the switch (power loss, reboot) is finished by the next one, which comes within about half an hour of the next boot.
 - **Older builds** under `latest` are refused, although their signatures verify.
 - **A newest build over 21 days old** gets a warning: the weekly pipeline has stopped.
-- **The scripts in `/opt/geophone`** never replace themselves, because they run as root. When a new build's commit carries different ones, the run says so; run the installer again to get them.
+- **The scripts in `/opt/geophone`** never replace themselves, because they run as root. When a new build's commit carries different ones, the run says so; run the installer again to get them. If the proxy doesn't work with the new compose file, the installer puts the old one back.
 
 ```sh
 sudo /opt/geophone/update.sh --check                     # verify the newest build, say what a run would do
 sudo MIN_RELEASE_AGE_HOURS=0 /opt/geophone/update.sh     # update now, without the wait
-sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk)
+sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk); if it is cut short, run it again
+sudo /opt/geophone/update.sh --apply                     # use changed settings, and check that the proxy works
 systemctl list-timers geophone-update.timer              # next run
 journalctl -u geophone-update                            # what the runs did
 ```
 
-Change this machine's settings in `docker-compose.override.yml`, then `cd /opt/geophone && sudo docker compose up -d`. The updater's own settings are in `.env`; the top of `update.sh` lists them. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
+Change this machine's settings in `docker-compose.override.yml`, then run `update.sh --apply`. The updater's own settings are in `.env`; the top of `update.sh` lists them. (After turning the sidecar on there, run `update.sh` without an option: it has to be downloaded.) The journal of a failed run includes the last lines of the containers' logs, which can name sites you visited; it stays on the machine. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
 
 To stop: `sudo systemctl disable --now geophone-update.timer`. The containers keep running.
 
@@ -204,23 +209,27 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 
 | Detector | Finds | Risk |
 |---|---|---|
-| `tech` | Servers, frameworks, CMSs, JavaScript libraries, admin consoles, edge appliances and third-party services, with versions, from headers, cookies, meta tags, page titles, script and stylesheet URLs (including the version in jsDelivr, unpkg, cdnjs and Google CDN URLs) and content. Its own fingerprint database: 657 technologies, written for this project and not derived from Wappalyzer's GPL-3.0 data (see [Fingerprint database](#fingerprint-database)) | Info |
-| `enrich` | For each version found: known vulnerabilities from OSV (npm packages) or the NVD (by CPE), with CISA KEV and EPSS for each CVE, and end-of-life status from endoflife.date. Also adds KEV and EPSS context to the CVEs in ZAP's Retire.js alerts (rule 10003). Other rules' alerts are left alone, because they quote the page: a comment that names a CVE must not earn the page a KEV finding (`SIDECAR_CVE_ALERT_PLUGINS` adds rules) | KEV: High. Vulnerable component: High at EPSS ≥ 10% or CVSS ≥ 9, else Medium. End of life: Medium |
-| `secrets` | Credentials in responses and in URLs, with gitleaks' default rules (221 content patterns, with their entropy checks and allowlists). The value is never stored or sent to ZAP: alerts carry a redacted prefix and an HMAC fingerprint, and a secret found in a message is replaced with `[redacted]` in the URL and text of every finding about that message. A response is scanned for at most 3 seconds; if that runs out, an Info finding says the scan was incomplete | High in a response, Medium in a URL, Low for gitleaks' generic rule |
-| `exposure` | OpenAPI/Swagger documents, GraphQL introspection, source maps (served or referenced), phpinfo, the Werkzeug debugger, Django/Laravel/Rails debug pages, Spring Boot Actuator, `.git`, `.env`, Apache server-status, nginx stub_status, Prometheus metrics, backup files | Werkzeug, `.git` and `.env`: High. Others Low to Medium |
-| `jwt` | Tokens with `alg: none` or no signature, key-source headers (`jku`, `x5u`, `jwk`), path characters in `kid`, no expiry or a long life, tokens in URLs, sensitive claims | High to Low |
+| `tech` | Servers, frameworks, CMSs, JavaScript libraries, admin consoles, edge appliances and third-party services, with versions, from headers, cookies, meta tags, page titles, script and stylesheet URLs (including the version in jsDelivr, unpkg, esm.sh, cdnjs and Google CDN URLs) and content. A CDN alias such as `jquery@3` stands for the newest 3.x, so that library is listed without a version; a page that loads a library in several versions is listed with each. Its own fingerprint database: 657 technologies, written for this project and not derived from Wappalyzer's GPL-3.0 data (see [Fingerprint database](#fingerprint-database)) | Info |
+| `enrich` | For each version found: known vulnerabilities from OSV (npm packages) or the NVD (by CPE), with CISA KEV and EPSS for each CVE, and end-of-life status from endoflife.date. Also adds KEV and EPSS context to the CVEs in ZAP's Retire.js alerts (rule 10003). Other rules' alerts are left alone, because they quote the page: a comment that names a CVE must not earn the page a KEV finding (`SIDECAR_CVE_ALERT_PLUGINS` adds rules) | KEV: High. Vulnerable component: High at EPSS ≥ 10% or CVSS ≥ 9, else Medium, or Low when every known CVE is rated low. End of life: Medium |
+| `secrets` | Credentials in responses and in URLs (as sent and decoded), with gitleaks' default rules (221 content patterns, with their entropy checks, paths and allowlists). The value is never stored or sent to ZAP: alerts carry its first four and last two characters, its length and an HMAC fingerprint. The strings that `js-endpoints` puts together are read too, for secrets that a script spells in pieces or with escapes. A message is scanned for at most 3 seconds (and those strings for 3 more); if that runs out, an Info finding says the scan was incomplete | High in a response, Medium in a URL, Low for gitleaks' generic rule |
+| `exposure` | OpenAPI/Swagger documents, GraphQL introspection, source maps (served or referenced), phpinfo, the Werkzeug debugger, Django/Laravel/Rails debug pages, Spring Boot Actuator, `.git`, `.env`, Apache server-status, nginx stub_status, Prometheus metrics, backup files | Werkzeug, `.git` and `.env`: High. Others Low to Medium; an API specification or a mere reference to a source map: Info |
+| `jwt` | Tokens with `alg: none` or no signature, key-source headers (`jku`, `x5u`, `jwk`), path characters in `kid`, no expiry or a long life, tokens in URLs, sensitive claims. Tokens of one kind (issuer, header, claim names, place) are one finding | High to Low |
 | `oauth` | Implicit flow, missing `state` and PKCE, `plain` PKCE, HTTP redirect URIs, tokens in URLs | Medium to Low |
 | `cors` | `null` origin allowed with credentials; any cross-site origin reflected with credentials | Medium |
 | `bigip` | Back-end addresses decoded from F5 BIG-IP persistence cookies | Low |
 | `tls` | From the egress guard's log of each site's real certificate (ZAP only sees its own re-signed one): failed verification, expiry within 30 or 7 days, weak keys and signatures, no forward secrecy, `ZAP_TLS_SKIP_VERIFY` hosts | Medium to Info |
 | `cdn` | The CDN, WAF or cloud provider in front of each site, from the address the guard connected to (ProjectDiscovery cdncheck's ranges) or its CNAME | Info |
-| `takeover` | A provider's "unclaimed resource" page on a host whose CNAME points at that provider (can-i-take-over-xyz fingerprints). Needs DNS, so it is off when offline | High |
+| `takeover` | A provider's "unclaimed resource" page on a host whose CNAME points at that provider (can-i-take-over-xyz fingerprints). Needs DNS, so it is off when offline | High, or Medium with Low confidence if the page came with a success status: it may only quote the message |
 | `refs` | Cloud storage buckets (S3, GCS, Azure, DigitalOcean, Firebase) and internal hostnames named in pages and scripts; Azure SAS URLs | Info, Low, Medium |
-| `js-endpoints` | Paths and URLs a script refers to, read from its syntax tree, so concatenated and template-literal paths (`/api/orders/{var}/lines`) are found. Scripts over 256 KiB are not parsed (a syntax tree can take 200 times the script's size): their quoted paths and URLs are still listed, without the joined ones | Info |
+| `js-endpoints` | Paths and URLs a script refers to, read from its syntax tree, so concatenated and template-literal paths (`/api/orders/{var}/lines`) are found. Scripts over 256 KiB are not parsed (a syntax tree can take 200 times the script's size), nor are those the parser doesn't understand: their quoted paths and URLs are still listed, without the joined ones. If the check for secrets among them can't finish, the finding only says how many there are | Info |
 | `favicon` | Each site's favicon hash in Shodan's format (`http.favicon.hash:`), to find other hosts running the same thing | Info |
-| `params` | Parameters named like redirect, URL-fetch, file and command inputs, worth a manual look | Info |
+| `params` | Parameters of addresses and forms named like redirect, URL-fetch, file and command inputs, worth a manual look. What was entered in a form is not quoted | Info |
 
-**How it connects.** Set `ZAP_SHARE_DIR=/share` on ZAP and give both containers a shared volume there. The launcher writes the API key, the public root CA and the egress guard's per-site TLS log (`origins.jsonl`) into it; the sidecar mounts it read-only. The sidecar dials ZAP's API on the stack network over HTTPS (Host and SNI `zap`) and checks ZAP's certificate against that CA. It follows ZAP's history by message ID (each response once, ZAP's hidden types included), follows the TLS log, and polls ZAP's alerts for CVEs. It notices session rotation and starts over in the new session. Findings are deduplicated per site and session, survive restarts, and are raised at most `SIDECAR_ALERTS_PER_MINUTE` a minute.
+**Secrets in findings.** Whatever `secrets`, `jwt`, `oauth` and `refs` recognise as a credential in a message is replaced with `[redacted]` in every finding about that message: in its URL, texts and data, also where it is percent-encoded, written with the escapes of JavaScript or HTML, or cut short. In every URL that a finding names, also one inside another, the values of parameters that carry credentials by name (such as `token`, `access_token`, `authorization`, `api_key`, `sig`, `X-Amz-Signature`, `password`, `user[password]`, `sid`, `jsessionid`, and `code` in an OAuth callback) are replaced whatever they look like. So are a user name and password, and a user name alone from 16 characters, because that is how tokens are passed. Two things stay: a credential that no rule knows, in a path or in a parameter with an ordinary name, and the beginning of a user name and password in an address that is cut before its `@`, if it can be taken for the name of a host. ZAP's own history still has the messages as they were.
+
+**How it connects.** Set `ZAP_SHARE_DIR=/share` on ZAP and give both containers a shared volume there. The launcher writes the API key, the public root CA and the egress guard's per-site TLS log (`origins.jsonl`) into it; the sidecar mounts it read-only. The sidecar dials ZAP's API on the stack network over HTTPS (Host and SNI `zap`) and checks ZAP's certificate against that CA. It follows ZAP's history by message ID (each response once, ZAP's hidden types included), follows the TLS log, and polls ZAP's alerts for CVEs. For its lists of messages and alerts ZAP reads the whole session from disk, seconds of work after a few days of browsing, so the sidecar asks for those rarely, and never has ZAP busy with them for more than about 7% of the time; new messages are found one by one, which costs almost nothing. It notices session rotation and starts in the new session; when you load an older one, it goes on where it had stopped there. Findings are deduplicated per site and session, survive restarts, and are raised at most `SIDECAR_ALERTS_PER_MINUTE` a minute, always on the message they are about.
+
+The container is `healthy` while ZAP answers and its history is being read.
 
 **Deploy.** `deploy/portainer-stack.yml` includes it: verify the sidecar's digest like the ZAP image's (`scripts/verify-image.sh ghcr.io/benheise/geophone-sidecar:latest`) and replace `REPLACE_WITH_VERIFIED_SIDECAR_INDEX_DIGEST`. The stack puts both on a network with a fixed range (`172.30.213.0/28`) and adds that range to `ZAP_API_ALLOW`; change both if the range is taken. Without `ZAP_API_ALLOW` (the private-range default), no change is needed. To run ZAP alone, delete the `sidecar` service.
 
@@ -230,16 +239,16 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 | `SIDECAR_ONLINE` | `true` | `false`: no downloads, lookups or DNS. KEV and EPSS come from what is already cached, versions found later aren't looked up, and the takeover check is off. |
 | `SIDECAR_DETECTORS` | `all` | A list (`tech,secrets,exposure`) or exclusions (`-params,-js-endpoints`). Unknown names are refused. |
 | `SIDECAR_ALERT_PREFIX` | `Sidecar: ` | Put in front of each alert name. |
-| `SIDECAR_ALERTS_PER_MINUTE` | `120` | Rate at which findings become ZAP alerts. The rest wait in a queue of 5,000; every finding is in `findings.jsonl` either way. |
+| `SIDECAR_ALERTS_PER_MINUTE` | `120` | Rate at which findings become ZAP alerts, the gravest first. The rest wait in a queue that survives restarts and holds at most 5,000 of them and 16 MiB, the gravest ones; every finding is in `findings.jsonl` either way. |
 | `SIDECAR_MAX_FINDINGS_PER_HOST` | `200` | Findings one detector records for one site in a session (10–100000). The last one says the limit was reached; further ones are counted in the log only. |
 | `SIDECAR_CVE_ALERT_PLUGINS` | `10003` | ZAP scan rules whose alerts get KEV and EPSS context. List only rules that take their CVEs from their own data, not from the page. |
 | `SIDECAR_NVD_API_KEY_FILE` | unset | File holding an NVD API key. Without one, NVD lookups are spaced 6 s apart. |
 | `SIDECAR_POLL_SECONDS` | `3` | How often to look for new messages. |
 | `SIDECAR_MAX_BODY_MB` | `4` | How much of each response the detectors read. |
-| `SIDECAR_MAX_HAR_MB` | `64` | Largest message to fetch from ZAP (base64 makes it a third larger than the response). Larger ones are skipped and logged. |
+| `SIDECAR_MAX_HAR_MB` | `64` | Largest message to fetch from ZAP (base64 makes it a third larger than the response). Larger ones are skipped and logged. Bodies are cut to `SIDECAR_MAX_BODY_MB` while they are read, so a higher limit costs hardly any memory. |
 | `SIDECAR_SHARE_DIR`, `SIDECAR_DATA_DIR` | `/share`, `/data` | Mount points. |
 
-**Its volume** (`/data`): `findings.jsonl` (every finding as JSON, rotated at 32 MiB, three old files kept), `cache/` (KEV, EPSS and lookup answers, refreshed daily), `state.json` (position in ZAP's history and the TLS log), `seen-*.txt` (what was already raised in the current session) and `hmac.key` (0600, the key secrets are fingerprinted with). To feed a SIEM, ship `findings.jsonl`.
+**Its volume** (`/data`): `findings.jsonl` (every finding as JSON, rotated at 32 MiB, three old files kept), `cache/` (KEV, EPSS and lookup answers, refreshed daily and used beyond that while a source is down), `state.json` (position in ZAP's history and the TLS log), `seen-*.txt` and `alerts-*.jsonl` (what was already found in each of the last eight sessions, and what is still to be raised in ZAP), `lookups.json` (versions that still waited for their lookup when the sidecar stopped) and `hmac.key` (0600, the key secrets are fingerprinted with). To feed a SIEM, ship `findings.jsonl`.
 
 ### Fingerprint database
 
@@ -247,14 +256,14 @@ A second, optional container that reads what ZAP recorded, runs detectors ZAP do
 
 | Basis | Entries | Meaning |
 |---|---|---|
-| `npm` | 70 | Run against the files the package publishes on npm, latest and older releases (74 probes in `npm-probes.json`). This found patterns that didn't match the real files (the AngularJS, Handlebars and Select2 banners, jQuery before 1.9) and releases whose minified files carry no banner or put the version elsewhere (Moment 2.29, Axios 1.x, Lodash 4.17.15, TinyMCE 5, pdf.js 2–4) |
+| `npm` | 70 | Run against the files the package publishes on npm, latest and older releases (77 probes in `npm-probes.json`). This found patterns that didn't match the real files (the AngularJS, Handlebars and Select2 banners, jQuery before 1.9) and releases whose minified files carry no banner or put the version elsewhere (Moment 2.29, Axios 1.x, Lodash 4.17.15, TinyMCE 5, pdf.js 2–4) |
 | `lab` | 54 | Seen in a running copy of the product: `scripts/fingerprint-lab.sh` fetches 47 pages from products in containers (Jenkins, Grafana, Gitea, Keycloak, Nextcloud, Drupal, Tomcat, Kong, Vault, Pi-hole, Jellyfin and more) and saves the page |
-| `field` | 0 | Detected on public hosts that search engines identified as the product independently, by `scripts/fingerprint-field.py` (see [Field-testing fingerprints](#field-testing-fingerprints)); the counts are in `fingerprints/field.json` |
+| `field` | 0 | Detected on public hosts that search engines identified as the product independently, by `scripts/fingerprint-field.py` (see [Field-testing fingerprints](#field-testing-fingerprints)), which writes the counts to `fingerprints/field.json` |
 | `docs` | 533 | From vendor documentation or documented product behaviour (server banners, cookie names, embed URLs, appliance login paths), not checked here |
 
-`sidecar/fingerprints/corpus/` keeps what was checked: 180 excerpts of published library files (permissively licensed packages only; the others are checked but not stored) and 47 lab pages. `go test` runs the database over all of them, so a pattern change that breaks a detection or a version fails CI. A case can also name a technology that must not be detected (`-` in `-expect`, as `apache-httpd=-` on TomEE's pages, whose `Server: Apache TomEE` once read as Apache httpd), so a fixed false positive stays fixed. `fingerprints/verified.json` records that every CPE was found in the NVD CPE dictionary, every slug at endoflife.date and every package on npm; the lint test fails on metadata that isn't there.
+`sidecar/fingerprints/corpus/` keeps what was checked: 189 excerpts of published library files (permissively licensed packages only; the others are checked but not stored) and 47 lab pages. `go test` runs the database over all of them, so a pattern change that breaks a detection or a version fails CI. Where the address alone shows a technology, the page itself has to show it as well. A case can also name a technology that must not be detected (`-` in `-expect`, as `apache-httpd=-` on TomEE's pages, whose `Server: Apache TomEE` once read as Apache httpd), so a fixed false positive stays fixed. `fingerprints/verified.json` records that every CPE was found in the NVD CPE dictionary, every slug at endoflife.date and every package on npm; the lint test fails on metadata that isn't there.
 
-A literal prefilter (text each rule needs, looked for with `strings.Contains` before the regexp runs) keeps the cost down: a 480 KiB page and a 390 KiB script take 54–64 ms together on a 2-vCPU amd64 machine, against 350–370 ms without it (`go test -bench Fingerprint ./internal/detect`). Typical pages are a fraction of that size; a Pi 5 core is slower.
+A literal prefilter keeps the cost down: one pass over a body finds the texts that the rules need, and only the regexps of rules whose text is there run. A 480 KiB page and a 390 KiB script made of all corpus files take 24–33 ms together on a 2.1 GHz amd64 core, against 390–400 ms without it (`go test -bench Fingerprint ./internal/detect`). Ordinary pages name fewer products and take a fraction of that; a Pi 5 core is slower. The secrets scan works the same way.
 
 To add or change a fingerprint, from `sidecar/`:
 
@@ -264,10 +273,12 @@ go run ./cmd/fpcheck verify                   # new CPEs, EOL slugs, npm names (
 go run ./cmd/fpcheck npm -only <id>           # library: check against npm-probes.json packages
 ../scripts/fingerprint-lab.sh <name>          # product: check against a running container
 go run ./cmd/fpcheck show fingerprints/corpus/lab/<name>.json
-go run ./cmd/fpcheck har page.har             # what the database detects in a HAR file
+go run ./cmd/fpcheck har page.har             # what the database detects in a HAR file, and where
 ```
 
-Rules (`in`): `header`, `cookie` (name regex, optional value regex), `meta`, `title`, `html`, `script` (script `src`), `url`, `js`, `css`. A `(?P<v>...)` group captures the version; a later rule may refine it (`11` to `11.1.2`). `version_only` rules never detect on their own, for markers several products share (Atlassian's `ajs-version-number`).
+`fingerprint-lab.sh` saves each page that passes, with everything detected on it as the expectation from then on. It runs the newest release of a product, to notice what changed; `LAB_RECORDED=1` runs the image that the saved page came from, by its digest.
+
+Rules (`in`): `header`, `cookie` (name regex, optional value regex), `meta`, `title`, `html`, `script` (script `src`), `url`, `js`, `css`. A `(?P<v>...)` group captures the version; a later rule may refine it (`11` to `11.1.2`). `version_only` rules never detect on their own, for markers several products share (Atlassian's `ajs-version-number`). A `url` rule counts only for an address that the site has, not for one it answers with 404, 410 or a server error. A cookie name starts with `^`, or it would match the end of other names. In `npm-probes.json`, `shows` is for a file that names another version than its package's, and `no_version` for files that name none.
 
 **Offline use.** `zap-sidecar scan-har FILE` runs the detectors over a HAR file exported from a browser or from ZAP and prints findings as JSON lines:
 
@@ -282,7 +293,8 @@ docker run --rm -v "$PWD/site.har:/in.har:ro" ghcr.io/benheise/geophone-sidecar:
 - The NVD's matching can over- or under-report for a product; OSV is used instead for npm packages because it matches package versions exactly.
 - `cors` sees only the origins your browser sends. A reflected cross-site origin may be an allow-listed partner, so that alert has Low confidence until you repeat the request with an unrelated `Origin`.
 - `js-endpoints` and `params` are leads for manual testing, not vulnerabilities.
-- Sites choose much of what the detectors read, so each has a bound: 200 findings per detector, site and session (200,000 per session in all); 40 component versions per site looked up between feed refreshes, and 300 lookups an hour in all; cached lookups deleted after 30 days. A site that hits a bound gets a log line, and for findings an Info finding.
+- Sites choose much of what the detectors read, so all of it has bounds. With a log line when one is reached: 200 findings per detector, site and session (the last one says so in ZAP, too), 20,000 per session for a domain with all its subdomains, 200,000 per session in all, 40 component versions per site looked up between feed refreshes, and 300 lookups an hour in all (the rest follow when they are seen again). Without one: a message's first 5,000 headers and its first 5,000 parameters in the address and in a form, 50 tokens of it and at most ten in one header or body, and 20 secrets per rule. Cached lookups are deleted after 30 days.
+- A message that ends the sidecar twice while the detectors read it (by using up its memory, for example) is left out after that, with a warning in the log. If ZAP can't give the message that one of its alerts is about, the sidecar tries again for about an hour; after that, what it found is in `findings.jsonl` and the log, but not in ZAP.
 - Text from pages is stored with control characters written as escapes. ZAP's Markdown and JSON reports do not escape `<` and `>` in alert text (its HTML report does), for its own alerts as for the sidecar's: treat those two formats as untrusted input wherever they are rendered.
 - Online, the sidecar tells OSV, the NVD and endoflife.date which components and versions you came across, and resolves the hostnames you visit.
 - Data it bundles, pinned by SHA-256 in `sidecar/data.lock`: gitleaks' rules (MIT), cdncheck's ranges (MIT), can-i-take-over-xyz's fingerprints (CC BY 4.0). Attribution and licences are in `/usr/share/zap-sidecar/` (`NOTICE`, `licenses/`).
@@ -312,14 +324,14 @@ How a host was identified decides what its result proves:
 ```sh
 docker run -d --rm --name zap-field -p 127.0.0.1:8090:8090 \
   -e ZAP_SESSION=none -e ZAP_API_ALLOW=127.0.0.1 \
-  -e ZAP_EGRESS_PUBLIC_ONLY=true \
+  -e ZAP_EGRESS_PUBLIC_ONLY=true -e ZAP_EGRESS_READ_ONLY=true \
   -e 'ZAP_TLS_SKIP_VERIFY=re:^[0-9.]+$' \
   ghcr.io/benheise/geophone:latest
 ```
 
 Verify the image first with `scripts/verify-image.sh`, as for the Pi.
 
-Appliances found by address present self-signed certificates, which the egress guard refuses. `ZAP_TLS_SKIP_VERIFY` here skips the check for IP addresses only; names are still verified (one with a bad certificate counts as unreachable), and the size limits stay. `ZAP_EGRESS_PUBLIC_ONLY` makes the guard refuse private addresses itself; leave it out only for `visit --targets` runs against your own LAN hosts. Keep 8090 on both sides. Don't point the script at your everyday instance: the guard there refuses those hosts, and the session would fill with third-party traffic.
+Appliances found by address present self-signed certificates, which the egress guard refuses. `ZAP_TLS_SKIP_VERIFY` here skips the check for IP addresses only; names are still verified (one with a bad certificate counts as unreachable), and the size limits stay. `ZAP_EGRESS_PUBLIC_ONLY` makes the guard refuse private addresses itself, and `ZAP_EGRESS_READ_ONLY` everything but GET and HEAD; the script stops if the proxy doesn't. Leave the first out only for `visit --targets` runs against your own LAN hosts, and the second only for `--allow-posts`. Keep 8090 on both sides. Don't point the script at your everyday instance: the guard there refuses those hosts, and the session would fill with third-party traffic.
 
 **Running it**, from the repository root:
 
@@ -332,11 +344,21 @@ scripts/fingerprint-field.py summary                                   # rebuild
 scripts/fingerprint-field.py apply                                     # docs -> field where confirmed
 ```
 
-A run visits up to `--max-hosts` (40) hosts and `--per-tech` (4) per technology. It leaves a technology alone once it has `--want` (2) confirmed hosts, and never visits a host twice for the same technology. Each visit ends as `confirmed`, `missed` (identified independently but not detected: the rule needs work), `false_positive` (detected, but you said it isn't the product), `unconfirmed` or `not_detected` (self hosts nobody confirmed), `blocked` (401, 403, 429 or 503) or `unreachable`. `fieldtest/report.md` lists misses with what the page showed (title, `Server`, `X-Powered-By`, generator, cookie names) to write a better rule from. Read a miss before changing the rule: a CPE can be broader than the entry (FortiOS covers every FortiGate web interface, not only the SSL VPN portal), and an engine's data can be weeks old. After `apply`, run `go test ./...` in `sidecar/`.
+A run visits up to `--max-hosts` (40) hosts and `--per-tech` (4) per technology. It leaves a technology alone once it has `--want` (2) confirmed hosts, and never visits a host twice for the same technology. Each visit ends as `confirmed`, `missed` (identified independently but not detected: the rule needs work), `false_positive` (detected, but you said it isn't the product), `unconfirmed` or `not_detected` (self hosts nobody confirmed), `blocked` (401, 403, 406, 429 or 503) or `unreachable`.
+
+A detection counts where the visited host shows the product, or a host of the same domain or address that it led the browser to. A script, stylesheet or embed of the product counts from anywhere, because the page loads it. What doesn't count: a third party's server, the error page of ZAP or its guard about a host that can't be reached, and an address that matches only because the script itself asked for it, the one from the engine or from `--targets` included. The report says where such a detection was seen (`detected only at`). What you once said about a host holds for later visits.
+
+`fieldtest/report.md` lists misses with what the page showed (title, `Server`, `X-Powered-By`, generator, cookie names) to write a better rule from. Read a miss before changing the rule: a CPE can be broader than the entry (FortiOS covers every FortiGate web interface, not only the SSL VPN portal), and an engine's data can be weeks old. After `apply`, run `go test ./...` in `sidecar/`.
 
 `fieldtest/` is git-ignored: its results, HARs, cache and report name third-party hosts, so keep them to yourself. `fingerprints/field.json` holds only per-technology counts, the versions seen and which engines and oracles confirmed them. `fpcheck lint` requires basis `field` to have at least two confirmed hosts and no false positives there. Third-party pages never go into the corpus.
 
-**Safeguards.** The browser only reads. It sends GET and HEAD only (anything else is blocked unless `--allow-posts`), fills in no forms, and uses no credentials. It opens the page the engine found plus at most two paths taken from `url` rules or `field-queries.json`. Each host gets a fresh browser context; pop-ups are closed, downloads refused and service workers blocked; it waits 3 seconds between hosts. Requests and WebSockets to names that resolve to non-public addresses are blocked in the browser, so a public page can't steer ZAP onto your network. That check uses this machine's resolver; a name can answer differently when ZAP connects, which is why the field-test ZAP above runs with `ZAP_EGRESS_PUBLIC_ONLY=true`: its guard checks the address it connects to. Never visited: government and military names (`.gov`, `.mil` and national equivalents), organizations matching `--exclude-org`, the US DoD's /8 networks, hosts tagged as honeypots, urlscan pages with a malicious verdict, and anything in `fieldtest/exclude.txt` (domains, addresses and CIDR ranges, one per line). `--include-gov` lifts the government exclusions.
+**Safeguards.** The browser only reads. It sends GET and HEAD only (anything else is blocked unless `--allow-posts`), fills in no forms, and uses no credentials. It opens the page the engine found plus at most two paths taken from `url` rules or `field-queries.json`. Each host gets a fresh browser context; pop-ups are closed, downloads refused and service workers blocked; it waits 3 seconds between hosts.
+
+Never visited: government and military names (`.gov`, `.mil` and national equivalents), organizations matching `--exclude-org`, the US DoD's /8 networks, hosts tagged as honeypots, urlscan pages with a malicious verdict, and anything in `fieldtest/exclude.txt` (domains, addresses and CIDR ranges, one per line). `--include-gov` lifts the government exclusions. Names, networks and `exclude.txt` also hold for every address that a name resolves to and for whatever a page loads or redirects to, and so does the rule that an address must be public: a page can't steer the browser onto your network or to a host you left out. A host in `--targets` may be on your network, but the rest holds for it as well.
+
+That is checked in the browser, and again in a small proxy that the script puts between the browser and ZAP, because the browser's filter sees neither the later hops of a redirect nor a worker's WebSockets. Shared workers, `fetchLater` and WebRTC, which it doesn't see either, are off; the script stops if the browser sends WebRTC packets around the proxy all the same.
+
+Two things only ZAP's guard can check, which is why the script insists on a ZAP with both settings above. A name can answer differently when ZAP connects than when the script looked it up; the guard judges the address that it connects to. And the browser itself sends some POST requests that its filter doesn't see, for a page that is being left (`sendBeacon`) and to report what a site asked it to report; over HTTPS, only the guard sees the method. `--unguarded-proxy` goes on without: then a page can do both.
 
 This still visits hosts you don't own. They are public pages that search engines have already fetched, and the script only views them. Even so, check the engines' terms and your employer's policy, and run it from your own connection, not a work network or VPN. Pages can carry hostile script; the browser profile is fresh each time, but a VM is better still.
 
@@ -348,13 +370,14 @@ The engine clients follow each API's documentation and are tested against record
 |---|---|---|
 | `ZAP_API_KEY` | unset | API key. If neither this nor `ZAP_API_KEY_FILE` is set, the first start generates a 64-character key in `/home/zap/api-key` (`docker exec zap zap-launcher api-key` prints it). Prefer that, or `ZAP_API_KEY_FILE`: an environment variable is visible to anyone who can inspect the container, and the launcher warns when the key comes from one. |
 | `ZAP_API_KEY_FILE` | unset | Read the key from a file instead (a Docker secret, for example). |
-| `ZAP_API_ALLOW` | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | Who may use the API: IPv4 addresses or CIDR ranges, IPv6 addresses, hostnames, `re:<regex>`. `127.0.0.1`, `localhost` and `zap` are always added. A pattern that matches everything is refused. The proxy is not restricted by this. Left unset, the launcher warns: the default includes every Docker network. |
+| `ZAP_API_ALLOW` | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | Who may use the API: IPv4 addresses or CIDR ranges, IPv6 addresses, hostnames, `re:<regex>` (ZAP matches it against the whole address or name). `127.0.0.1`, `localhost` and `zap` are always added. A pattern that matches every address is refused. The proxy is not restricted by this. Left unset, the launcher warns: the default includes every Docker network. |
 | `ZAP_API_HTTPS` | `true` | The API answers over HTTPS only (ZAP's `api.secure`); the launcher's own calls use HTTPS on loopback and check ZAP's certificate. `false` restores plain HTTP. |
 | `ZAP_PASSTHROUGH` | empty | Sites not to decrypt or record. A domain covers itself and its subdomains on any port; `re:<regex>` is matched against `host:port`. HTTPS to them is tunnelled untouched; plain HTTP is forwarded but kept out of the session (ZAP's "exclude from proxy" list, re-applied at every start and session change). Separate entries with commas or spaces. |
 | `ZAP_EGRESS_GUARD` | `true` | Route ZAP's outbound traffic through the egress guard. `false` makes ZAP connect directly, without certificate checks or size limits. |
 | `ZAP_EGRESS_PUBLIC_ONLY` | `false` | The guard refuses connections to addresses that are not public (private, loopback, link-local, carrier-grade NAT, and IPv4 addresses of those kinds carried in IPv6). Leave it off to browse LAN sites through the proxy. |
+| `ZAP_EGRESS_READ_ONLY` | `false` | The guard refuses every method but GET and HEAD, with a 502 page that says so. WebSockets still open, and HTTPS to sites in `ZAP_PASSTHROUGH` goes around the guard. |
 | `ZAP_TLS_CA_FILE` | unset | PEM file of extra CA certificates the guard trusts, on top of the system roots. |
-| `ZAP_TLS_SKIP_VERIFY` | empty | Hosts whose certificates the guard does not check: domains (with subdomains), IP addresses, `re:<regex>` on the host name. |
+| `ZAP_TLS_SKIP_VERIFY` | empty | Hosts whose certificates the guard does not check: domains (with subdomains), IP addresses, `re:<regex>` on the host name. The regex has to match up to the end of the name, with or without a `$`. |
 | `ZAP_MAX_RESPONSE_MB` | `32` | Largest response the guard passes to ZAP, after decoding (1–1024). Also the largest WebSocket message from a site. |
 | `ZAP_MAX_INFLIGHT_MB` | an eighth of the memory limit, 64–1024 (256 at 2 GB) | All responses and unfinished WebSocket messages the guard is passing at once. Beyond it, responses wait (the oldest that holds anything always proceeds), and after five seconds of waiting the guard drops a stalled one, or the largest, to make room. At least `ZAP_MAX_RESPONSE_MB`. |
 | `ZAP_PSCAN_DISABLE` | `10094,90005` | Passive rule IDs to switch off at every start (commas or spaces). Empty switches nothing off; rules already off stay off until re-enabled through the API (`/JSON/pscan/action/enableScanners/?ids=...`). Rule IDs are listed by `/JSON/pscan/view/scanners/`. Technology Detection isn't in that list; to drop it, remove it from `addons.lock` and rebuild. |
@@ -362,7 +385,7 @@ The engine clients follow each API's documentation and are tested against record
 | `ZAP_SESSION_ROTATE` | `weekly` | `off`, `daily`, `weekly` (ISO week) or `monthly`. The period is appended to the name (`passive-2026-W49`); when it changes, the launcher switches ZAP to a new session through the API. |
 | `ZAP_SESSION_KEEP` | `4` | Rotated sessions to keep, the current one included. Older ones are deleted at start and at each rotation. Sessions under other names, and the unrotated base name, are never touched. |
 | `ZAP_SHARE_DIR` | unset | A directory (a volume shared with [the sidecar](#sidecar-geophone-sidecar)) where the launcher writes the API key (0600), the public root CA and the egress guard's per-site TLS log `origins.jsonl` (0600, rolled at 8 MiB). Must be writable by UID 65532; a volume mounted at `/share` is. |
-| `ZAP_STOP_TIMEOUT` | `45` | Seconds to wait for ZAP's API shutdown before signalling it. Keep the stack's `stop_grace_period` above this. |
+| `ZAP_STOP_TIMEOUT` | `45` | Seconds ZAP gets to shut down before the launcher signals it; 10 seconds after that it is killed. Keep the stack's `stop_grace_period` more than 10 seconds above this. |
 | `ZAP_CA_DAYS` | `730` | Validity of a newly generated root CA (2 years). A shorter life limits how long a stolen CA key is useful; replacing it means re-importing it in Firefox. |
 | `ZAP_CA_FILE` | unset | Use your own root CA: a PEM file with the certificate and its unencrypted PKCS#8 RSA key. ZAP accepts only RSA root CAs. |
 | `JDK_JAVA_OPTIONS` | unset | Extra JVM options, for example `-Xmx1g`. By default the heap is 70% of the container's memory limit and Netty's off-heap buffers are capped at an eighth of it: at 75% and uncapped, the kernel killed ZAP under concurrent large responses. |
@@ -443,7 +466,8 @@ Only the build stages run commands, and they run on the build platform: the fina
 - **Add-ons**: exactly the ones in `addons.lock`, each downloaded from the zap-extensions releases and checked against the marketplace SHA-256. The build fails if a URL doesn't match the add-on's ID and version, or if the count is off.
 - **Netty**: the network add-on (the proxy engine) shades Netty 4.1.134.Final, which has fixable critical and high advisories in the HTTP, HTTP/2 and TLS handlers, the code that parses whatever sites send. The build removes that copy, unpacks the modules pinned in `netty.lock` (4.1.142.Final, same 4.1 line, each checked against its SHA-256) in its place, and corrects the add-on's SBOM to match. The build fails if the add-on's SBOM lists a Netty module that `netty.lock` doesn't cover. Empty `netty.lock` once a network release ships a fixed Netty; `scripts/bump-versions.sh` tells you when.
 - **SBOMs**: each add-on's CycloneDX SBOM goes to `/zap/sbom/`, so scanners see the libraries inside the add-ons.
-- **Build images** (`cgr.dev/chainguard/go`, `wolfi-base`): in CI, `ci/resolve-bases.sh` resolves each to its digest, verifies Chainguard's keyless signature on that digest (`chainguard-images/images` release workflow), and the build uses exactly those digests. The image labels `dev.geophone.build.*` record them.
+- **Build images** (`cgr.dev/chainguard/go`, `wolfi-base`): in CI, `ci/resolve-bases.sh` resolves each to its digest, verifies Chainguard's keyless signature on that digest (`chainguard-images/images` release workflow), and the build uses exactly those digests. The image labels `dev.geophone.build.*` record them. The tests in CI use the same digests.
+- **Build tools**: BuildKit (in the workflow) and the image that reads the Dockerfile syntax (first line of each Dockerfile) are pinned by digest, because they run every build step.
 - **Launcher**: Go standard library only, static, built with `-trimpath`. `go vet`, the unit tests and govulncheck run in the build; govulncheck fails it on any reachable vulnerability (override deliberately with `--build-arg GOVULNCHECK=0`).
 - **Runtime**: no base image. `wolfi-baselayout`, `ca-certificates-bundle`, `java-cacerts`, `openjdk-25-jre-headless` and its dependencies, installed from the Wolfi repository with apk, which checks every package signature against the keys in the verified `wolfi-base`. The JDK major is pinned (`JDK_MAJOR=25`, an LTS release); patch releases arrive with the weekly rebuild. Headless means no X11, font or ALSA libraries.
 
@@ -458,13 +482,16 @@ After `--apply`, rebuild, run the smoke test and re-scan before publishing.
 
 ## CI
 
-`.github/workflows/build.yml` runs on pull requests, on pushes to `main`, every Monday at 05:23 UTC, and on demand. The weekly run rebuilds from scratch (no cache), so the image picks up fixes in the Wolfi packages and build images even when nothing in the repository changed.
+`.github/workflows/build.yml` runs on pull requests, on pushes to `main`, every Monday at 05:23 UTC, and on demand. Every build starts from scratch (no cache), so the weekly run picks up fixes in the Wolfi packages and build images even when nothing in the repository changed.
 
 | Job | Pull request | `main` (push, schedule, manual) |
 |---|---|---|
-| Lint | hadolint (both Dockerfiles), shellcheck, launcher and sidecar `go vet`/tests, the field-test script's tests, the updater's tests, actionlint, zizmor (pedantic) | same |
-| Build (amd64 and arm64, native runners) | build both images, smoke tests, scan, gate; nothing pushed | fresh builds pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
+| Lint | hadolint (both Dockerfiles), shellcheck, launcher and sidecar `go vet`/tests, the tests of the scripts (field test, vulnerability gate, publishing, updater, installer), actionlint, zizmor (pedantic) | same |
+| Build (amd64 and arm64, native runners) | build both images, smoke tests, scan, gate; nothing pushed, and the job's token can't write packages | the same steps with that right: builds pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
 | Publish (environment `release`) | — | after approval: for each image, index, sign, attest; verify both, then move tags |
+| Pinned versions | — | report which pins have newer releases (`scripts/bump-versions.sh`); a failure shows, but doesn't fail the run |
+
+A newer run on `main` ends the builds of an older one. Publishing runs one at a time and is never cut short, and an older run (one that somebody re-runs, for example) can't take the tags back from a newer one. Don't re-run an older run while a newer one still builds, though: GitHub lets the last one started win, so that would end the newer one's builds.
 
 The smoke test (`ci/smoke-test.sh`) needs no internet. It starts a local target (`ci/target`) that serves HTTP and HTTPS responses built to trip passive rules, then runs the image read-only with no capabilities and checks:
 
@@ -491,23 +518,23 @@ The sidecar's unit tests include the fingerprint corpus and the database lint ([
 - that neither planted secret reaches `findings.jsonl` or ZAP, and that the secret's ZAP alert is High with redacted evidence;
 - alerts raised in ZAP with plugin ID -1; the healthcheck; no duplicates after a restart; `scan-har` on a HAR exported from ZAP.
 
-The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
+The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix, and on a report that shows the scanner never looked at the operating system's packages. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
 
 Publishing happens only if every platform passed, and in the `release` environment: once a required reviewer is set there, a merge alone cannot publish a signed image; the run waits for that person's approval (weekly scheduled runs too). `ci/publish.sh` then:
 
-1. Creates the multi-platform index with only a `sha-<commit>` tag, and checks that it references exactly the digests that were tested and scanned.
+1. Creates the multi-platform index with only the tag `candidate` (not for use: nothing about it has been verified yet), and checks that it references exactly the digests that were tested and scanned. It stops if either platform is missing.
 2. Signs the index and each platform image with keyless cosign (the GitHub OIDC identity of this workflow on `main`).
 3. Attests each platform's SPDX SBOM (Syft) and vulnerability report (Trivy, cosign-vuln format), and adds GitHub build provenance for the index.
-4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `latest`, `zap-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
+4. Runs `scripts/verify-image.sh` against the digests of both images. Only if every signature and attestation of both verifies does it move `latest`, `zap-<version>`, `<YYYY-MM-DD>` and `sha-<commit>`, and it then checks that each tag resolves to the signed digest.
 
-The sidecar goes through the same steps under `ghcr.io/benheise/geophone-sidecar`, tagged `latest`, `<YYYY-MM-DD>` and `sha-<commit>` (the same commit tag as the ZAP image it was tested with). Both images are verified before either image's tags move.
+The sidecar goes through the same steps under `ghcr.io/benheise/geophone-sidecar`, tagged `latest`, `<YYYY-MM-DD>` and `sha-<commit>` (the same commit tag as the ZAP image it was tested with). Its build provenance is checked with cosign, as on a machine without `gh`, and the ZAP image's with `gh`.
 
 Where the results go:
 
 - **Images and attestations:** GHCR. Signatures, SBOMs and vulnerability reports are attached to each image as OCI referrers, or as `sha256-…` tags on registries without the referrers API.
 - **Code scanning:** Trivy and Grype SARIF per platform, in the Security tab.
 - **Workflow artifacts** (90 days): `scan-<arch>` (and `sidecar-scan-<arch>`) holds all scan outputs, both SBOM formats (SPDX and CycloneDX) and the gate summary. `verified-attestations` holds the SBOMs and reports as extracted from the signed attestations.
-- **Run summary:** per-platform scan counts, digests and tags, plus the `scripts/bump-versions.sh` drift report.
+- **Run summary:** per-platform scan counts, digests and tags, plus the report on pinned versions.
 
 ### Verifying an image
 
@@ -528,7 +555,7 @@ This checks the keyless signature on the index and each platform, the SBOM and v
 - The sidecar's first publish creates a second private GHCR package, `geophone-sidecar`; make it public too if you want anonymous pulls.
 - Settings > Environments > `release` (created by the first run that reaches it): add yourself as a required reviewer and limit deployment branches to `main`. Until then the publish job runs unattended. The cosign identity doesn't change: it is the workflow file and ref.
 - GitHub disables scheduled workflows after 60 days without repository activity. Re-enable the workflow from the Actions tab if that happens.
-- On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR. Nothing references them; a GHCR retention policy or cleanup action can remove untagged versions.
+- On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR, and nothing references them. **Don't clean up by "delete untagged versions":** the platform images behind `latest`, their signatures, SBOMs and provenance are untagged versions too, and deleting them breaks every pull and every verification. A cleanup has to keep whatever a tagged index, or a referrer of it, points to.
 - Harden-Runner runs in `audit` mode. After a few runs, its insights list the endpoints the jobs reach, and you can switch to `egress-policy: block` with those as `allowed-endpoints`.
 
 ### Running the CI steps locally

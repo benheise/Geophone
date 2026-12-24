@@ -23,12 +23,16 @@ const kevJSON = `{"catalogVersion":"2026.12.11","count":2,"vulnerabilities":[
  {"cveID":"CVE-2020-11023","vendorProject":"JQuery","product":"JQuery","vulnerabilityName":"JQuery Cross-Site Scripting (XSS) Vulnerability","dateAdded":"2025-01-23","dueDate":"2025-02-13","knownRansomwareCampaignUse":"Unknown","requiredAction":"Apply mitigations per vendor instructions."},
  {"cveID":"CVE-2021-44228","vendorProject":"Apache","product":"Log4j2","vulnerabilityName":"Log4Shell","dateAdded":"2021-12-10","dueDate":"2021-12-24","knownRansomwareCampaignUse":"Known","requiredAction":"Patch."}]}`
 
-func epssGz() []byte {
+func gz(data []byte) []byte {
 	var b bytes.Buffer
-	w := gzip.NewWriter(&b)
-	io.WriteString(w, "#model_version:v2026.06.15,score_date:2026-12-11T12:00:20Z\ncve,epss,percentile\nCVE-2020-11023,0.31,0.98\nCVE-2019-11358,0.02,0.80\nCVE-2024-0001,0.5,0.99\n")
+	w, _ := gzip.NewWriterLevel(&b, gzip.BestSpeed)
+	w.Write(data)
 	w.Close()
 	return b.Bytes()
+}
+
+func epssGz() []byte {
+	return gz([]byte("#model_version:v2026.06.15,score_date:2026-12-11T12:00:20Z\ncve,epss,percentile\nCVE-2020-11023,0.31,0.98\nCVE-2019-11358,0.02,0.80\nCVE-2024-0001,0.5,0.99\n"))
 }
 
 const nvdJSON = `{"vulnerabilities":[

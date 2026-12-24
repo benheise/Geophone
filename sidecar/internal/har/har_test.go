@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/benheise/geophone/sidecar/internal/detect"
 )
 
 func entry(t *testing.T, js string) *Entry {
@@ -65,5 +69,49 @@ func TestPlainBodyAndBrowserHAR(t *testing.T) {
 	bad := entry(t, `{"request":{"url":"http://s.test/"},"response":{"status":200,"content":{"text":"!!!!","encoding":"base64"}}}`)
 	if _, err := bad.Message(100); err == nil || !strings.Contains(err.Error(), "body") {
 		t.Errorf("corrupt base64: %v", err)
+	}
+}
+
+// ZAP writes a form as a list of its fields, decoded, and leaves the text
+// empty. This is what 2.17.1 made of a=1&bad=%zz&c;d=2&=novalue&u=ü.
+func TestFormsFromZAP(t *testing.T) {
+	const form = `{"startedDateTime":"2026-12-24T10:50:00.000+00:00","request":{"method":"POST","url":"http://s.test/","headers":[],
+	  "postData":{"mimeType":"application/x-www-form-urlencoded; charset=UTF-8","params":[{"name":"","value":"novalue"},{"name":"a","value":"1"},{"name":"bad","value":"%zz"},{"name":"c;d","value":"2"},{"name":"u","value":"ü"}],"text":""}},
+	  "response":{"status":200,"headers":[],"content":{"mimeType":"text/html","text":""}}}`
+	e := entry(t, form)
+	m, err := e.Message(1 << 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := url.ParseQuery(string(m.ReqBody))
+	if want := (url.Values{"": {"novalue"}, "a": {"1"}, "bad": {"%zz"}, "c;d": {"2"}, "u": {"ü"}}); err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: %v, %v", m.ReqBody, got, err)
+	}
+	if m, err := e.Message(5); err != nil || string(m.ReqBody) != "=nova" {
+		t.Errorf("cut to five bytes: %s, %v", m.ReqBody, err)
+	}
+}
+
+// Browsers accept a "%" that begins no escape, which url.Parse does not. An
+// address that can't be read isn't quoted: it can hold a password.
+func TestOddURLs(t *testing.T) {
+	message := func(raw string) (*detect.Message, error) {
+		e := entry(t, `{"request":{"url":"http://s.test/"},"response":{"status":200,"content":{"text":""}}}`)
+		e.Request.URL = raw
+		return e.Message(100)
+	}
+	for raw, want := range map[string]string{
+		"http://s.test/100%":          "/100%",
+		"http://s.test/100%/a%20b%2":  "/100%/a b%2",
+		"http://s.test/%%41%zz?a=%zz": "/%A%zz",
+	} {
+		if m, err := message(raw); err != nil || m.URL.Path != want {
+			t.Errorf("%s: %+v, %v", raw, m, err)
+		}
+	}
+	for _, raw := range []string{"https://ci:s3cret/x@s.test/", "http://s.test:s3cret/", "http://s.test/\x01s3cret"} {
+		if _, err := message(raw); err == nil || strings.Contains(err.Error(), "s3cret") {
+			t.Errorf("%q: %v", raw, err)
+		}
 	}
 }

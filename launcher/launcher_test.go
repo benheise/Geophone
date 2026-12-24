@@ -74,12 +74,24 @@ func TestParseAllowKeepsBuiltinsAndRejectsCatchAll(t *testing.T) {
 	if len(got) != 7 {
 		t.Fatalf("want 7 entries (duplicates removed), got %d: %v", len(got), names)
 	}
+	// ZAP compares the text of the client's address, which Java writes in full.
+	for in, want := range map[string]string{"FD00:5::1": "fd00:5:0:0:0:0:0:1", "2001:db8::1:0:0:7": "2001:db8:0:0:1:0:0:7", "::ffff:10.1.2.3": "10.1.2.3"} {
+		if got, err := ParseAllow(in); err != nil || got[3].Name != want {
+			t.Errorf("%s: %v %v, want %s", in, got, err, want)
+		}
+	}
 	if empty, _ := ParseAllow(""); len(empty) != 3 {
 		t.Fatalf("empty allowlist should keep only the builtins, got %v", empty)
 	}
-	for _, bad := range []string{"re:.*", "0.0.0.0/0", "bad_host!", "re:(", "fe80::/10"} {
+	for _, bad := range []string{"re:.*", "0.0.0.0/0", "bad_host!", "re:(", "fe80::/10",
+		"re:^.+$", "re:.*.*", "re:(.*)", `re:\S+`, "re:^.*", "re:[0-9.]+", `re:\d+\.\d+\.\d+\.\d+`, "re:[0-9a-f:]+", "re:[a-z0-9.-]+"} {
 		if _, err := ParseAllow(bad); err == nil {
 			t.Errorf("ParseAllow(%q) should fail", bad)
+		}
+	}
+	for _, good := range []string{`re:192\.168\.[0-9]+\.[0-9]+`, "re:fe80:.*", `re:[a-z0-9-]+\.lan`, `re:pi[0-9]`} {
+		if _, err := ParseAllow(good); err != nil {
+			t.Errorf("ParseAllow(%q): %v", good, err)
 		}
 	}
 }
@@ -103,6 +115,15 @@ func TestPassThroughRegex(t *testing.T) {
 	}
 	if _, err := PassThroughRegex("re:^login\\.example\\.com:443$"); err != nil {
 		t.Error(err)
+	}
+	for _, item := range []string{"2001:DB8:0::5", "[2001:db8::5]"} {
+		re, err := PassThroughRegex(item)
+		if err != nil || !regexp.MustCompile(re).MatchString("[2001:db8::5]:443") || regexp.MustCompile(re).MatchString("[2001:db8::55]:443") {
+			t.Errorf("%s: %s %v", item, re, err)
+		}
+		if re := PassThroughURLRegex(item); !regexp.MustCompile(re).MatchString("http://[2001:db8::5]/x") {
+			t.Errorf("%s: %s", item, re)
+		}
 	}
 	if _, err := PassThroughRegex("bad domain"); err == nil {
 		t.Error("expected an error for an invalid domain")

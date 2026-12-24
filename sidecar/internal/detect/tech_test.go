@@ -2,8 +2,10 @@ package detect
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -143,7 +145,7 @@ func TestTechDetectorFinding(t *testing.T) {
 }
 
 // benchPage builds a large, realistic HTML page and script from the corpus.
-func benchMessages(b *testing.B) []*Message {
+func benchMessages(b testing.TB) []*Message {
 	b.Helper()
 	cases, err := LoadCorpus("../../fingerprints/corpus")
 	if err != nil {
@@ -247,6 +249,57 @@ func TestCorpusMustNotDetect(t *testing.T) {
 	}
 }
 
+const pathDB = `{"_meta": {}, "technologies": [
+ {"id": "box", "name": "Box", "category": "VPN", "basis": "docs",
+  "rules": [{"in": "url", "match": "/remote/login"}, {"in": "header", "key": "server", "match": "^boxd"},
+            {"in": "html", "match": "id=\"box-form\""}]}]}`
+
+func pathOnly(t *testing.T) *TechDB {
+	t.Helper()
+	db, err := ParseTechDB(strings.NewReader(pathDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// TestURLRuleNeedsThePath checks that an address counts only where the site
+// has it, and that a detection says which kinds of rule matched.
+func TestURLRuleNeedsThePath(t *testing.T) {
+	db := pathOnly(t)
+	for status, want := range map[int]bool{0: true, 200: true, 302: true, 400: true, 401: true, 403: true,
+		404: false, 410: false, 500: false, 502: false, 504: false} {
+		m := msg(t, "https://vpn.example/remote/login", "text/html", nil, "")
+		m.Status = status
+		if got := db.Fingerprint(m); (len(got) == 1) != want {
+			t.Errorf("status %d: detected %v, want %v", status, got, want)
+		}
+	}
+	m := msg(t, "https://vpn.example/remote/login", "text/html", map[string]string{"Server": "boxd"}, `<form id="box-form">`)
+	if got := db.Fingerprint(m); len(got) != 1 || !slices.Equal(got[0].In, []string{"url", "header", "html"}) {
+		t.Errorf("kinds of rule: %+v", got)
+	}
+	m.Status = 404
+	if got := db.Fingerprint(m); len(got) != 1 || !slices.Equal(got[0].In, []string{"header", "html"}) {
+		t.Errorf("the page still counts when the path isn't there: %+v", got)
+	}
+}
+
+// TestCorpusNeedsThePage checks that a case fails when the rules for its page
+// stop matching, though its address still does.
+func TestCorpusNeedsThePage(t *testing.T) {
+	db := pathOnly(t)
+	c := &CorpusCase{URL: "https://vpn.example/remote/login?x=1", Status: 200, Body: `<form id="box-form">`,
+		Headers: map[string][]string{"Content-Type": {"text/html"}}, Expect: map[string]string{"box": ""}}
+	if problems := db.Check(c); len(problems) != 0 {
+		t.Errorf("address and page match: %v", problems)
+	}
+	c.Body = `<form id="new-form">`
+	if problems := db.Check(c); len(problems) != 1 || !strings.Contains(problems[0], "address is left out") {
+		t.Errorf("only the address matches: %v", problems)
+	}
+}
+
 // TestTechCorpus runs the database over every captured response in
 // fingerprints/corpus: library files as published on npm, and pages from
 // products run in scripts/fingerprint-lab.sh.
@@ -274,10 +327,12 @@ func TestPrefilterNeverHides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &pageFacts{}
 	checked := 0
 	for _, c := range cases {
-		f.lower = nil
+		f := &pageFacts{has: make([]bool, db.rules)}
+		for _, words := range db.words {
+			words.each(c.Body, func(rule, _ int) { f.has[rule] = true })
+		}
 		for _, tech := range db.Techs {
 			for i := range tech.Rules {
 				r := &tech.Rules[i]
@@ -286,7 +341,7 @@ func TestPrefilterNeverHides(t *testing.T) {
 				}
 				if r.match.MatchString(c.Body) {
 					checked++
-					if !f.contains("body", c.Body, r.lits) {
+					if !f.mayMatch(r, c.Body) {
 						t.Errorf("%s: prefilter %v hides a match of %q", tech.ID, r.lits, r.Match)
 					}
 				}
@@ -339,6 +394,98 @@ func TestCDNVersions(t *testing.T) {
 	for id, v := range map[string]string{"vue": "3.4.21", "popper": "2.11.8", "bootstrap": "4.6.2", "jquery": "3.7.1", "bulma": "0.9.4"} {
 		if got[id] != v {
 			t.Errorf("%s: got %q, want %q (all: %v)", id, got[id], v, got)
+		}
+	}
+}
+
+// Only a full version in a CDN's URL is one. "@3" is whichever 3.x is the
+// newest: the library is there, its version isn't known.
+func TestCDNAliases(t *testing.T) {
+	db := loadDB(t)
+	for url, want := range map[string]string{
+		"https://cdn.jsdelivr.net/npm/jquery@3/dist/jquery.min.js":          "jquery",
+		"https://cdn.jsdelivr.net/npm/jquery@3.7/dist/jquery.min.js":        "jquery",
+		"https://cdn.jsdelivr.net/npm/jquery@3.7.1":                         "jquery 3.7.1",
+		"https://cdn.jsdelivr.net/npm/jquery/dist/jquery.min.js":            "jquery",
+		"https://unpkg.com/vue@latest/dist/vue.global.js":                   "vue",
+		"https://unpkg.com/vue@%5E3.4.0/dist/vue.global.js":                 "vue",
+		"https://unpkg.com/vue@3.5.0-beta.1/dist/vue.global.js":             "vue 3.5.0-beta.1",
+		"https://unpkg.com/vue":                                             "vue",
+		"https://esm.sh/react@18.2.0?dev":                                   "react 18.2.0",
+		"https://esm.sh/react@18":                                           "react",
+		"https://ajax.googleapis.com/ajax/libs/jquery/3/jquery.min.js":      "jquery",
+		"https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js":  "jquery 3.7.1",
+		"https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js": "jquery 3.7.1",
+		"https://cdn.jsdelivr.net/npm/no-such-package-here@1.0.0/x.js":      "",
+	} {
+		page := `<link rel="alternate stylesheet" href="` + url + `">`
+		got := ""
+		for _, d := range db.Fingerprint(msg(t, "https://site.example/", "text/html", nil, page)) {
+			got = strings.TrimSpace(d.Tech.ID + " " + d.Version)
+		}
+		if got != want {
+			t.Errorf("%s: %q, want %q", url, got, want)
+		}
+	}
+}
+
+// A page that loads a library twice has both versions, and the older one is
+// often the vulnerable one.
+func TestSeveralVersionsOfALibrary(t *testing.T) {
+	db := loadDB(t)
+	script := func(urls ...string) (page string) {
+		for _, u := range urls {
+			page += `<script src="` + u + `"></script>`
+		}
+		return page
+	}
+	versions := func(page, id string) (all []string) {
+		(&TechDetector{DB: db}).Inspect(t.Context(), msg(t, "https://site.example/", "text/html", nil, page), func(f Finding) {
+			if f.Data["tech"] == id {
+				all = append(all, f.Data["version"].(string)+" "+f.Key)
+			}
+		})
+		return all
+	}
+	page := script("https://ajax.googleapis.com/ajax/libs/jquery/3.7.1/jquery.min.js", "/js/jquery-1.12.4.min.js",
+		"https://code.jquery.com/jquery-3.7.1.min.js", "https://cdn.jsdelivr.net/npm/jquery@3/dist/jquery.min.js", "/old/jquery-1.12.4.js")
+	got := versions(page, "jquery")
+	slices.Sort(got)
+	if fmt.Sprint(got) != "[1.12.4 jquery@1.12.4 3.7.1 jquery@3.7.1]" {
+		t.Errorf("jQuery: %v", got)
+	}
+	var many []string
+	for i := range 50 {
+		many = append(many, fmt.Sprintf("/js/jquery-1.%d.0.min.js", i))
+	}
+	if got := versions(script(many...), "jquery"); len(got) != maxMore+1 {
+		t.Errorf("%d versions reported of 50", len(got))
+	}
+}
+
+func TestTitleIsThePages(t *testing.T) {
+	for page, want := range map[string]string{
+		`<svg><title>Harbor</title></svg><h1>Marina</h1>`:                              "",
+		`<svg><g><title>Harbor</title></g></svg><title>Marina</title>`:                 "Marina",
+		`<svg/><svg><svg><title>a</title></svg><title>b</title></svg><title>c</title>`: "c",
+		`<title>Marina</title><svg><title>Harbor</title></svg>`:                        "Marina",
+	} {
+		if _, _, _, title := extractHTML("<html><body>" + page); title != want {
+			t.Errorf("%s: %q, want %q", page, title, want)
+		}
+	}
+}
+
+// A regexp that ignores case matches ſ for s and K for k, so the check for
+// its literals has to as well.
+func TestPrefilterOddLetters(t *testing.T) {
+	db, err := ParseTechDB(strings.NewReader(`{"_meta":{},"technologies":[{"id":"x","name":"X","category":"CMS","basis":"docs","rules":[{"in":"html","match":"(?i)task-sink"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"<p>Task-Sink", "<p>taſK-ſink"} {
+		if got := found(db.Fingerprint(msg(t, "https://a.example/", "text/html", nil, body))); len(got) != 1 {
+			t.Errorf("%q: %v", body, got)
 		}
 	}
 }

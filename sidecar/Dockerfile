@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 #
 # geophone-sidecar: detectors and vulnerability enrichment that run next
 # to Geophone and raise their findings as ZAP alerts. One static Go
@@ -122,7 +122,7 @@ WORKDIR /data
 # Findings log, enrichment cache, dedupe state and the key secrets are
 # fingerprinted with. /share is ZAP's share volume, mounted read-only.
 VOLUME ["/data"]
-HEALTHCHECK --interval=1m --timeout=10s --start-period=2m --retries=3 \
+HEALTHCHECK --interval=1m --timeout=10s --start-period=2m --start-interval=10s --retries=3 \
   CMD ["/usr/bin/zap-sidecar", "healthcheck"]
 ENTRYPOINT ["/usr/bin/zap-sidecar"]
 CMD ["run"]

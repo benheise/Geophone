@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -113,6 +114,61 @@ func TestOutboundHostHasNoDefaultPort(t *testing.T) {
 	}
 	if out.Header.Get("Sec-WebSocket-Extensions") != "" {
 		t.Error("Sec-WebSocket-Extensions was kept")
+	}
+}
+
+// What the browser asked for is what the site gets. httputil.ReverseProxy
+// drops query parameters with a ";" in them, which is how Google Fonts names
+// more than one weight, and every forwarding header.
+func TestRequestsReachTheSiteUnchanged(t *testing.T) {
+	type request struct {
+		target string
+		header http.Header
+	}
+	got := make(chan request, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got <- request{r.RequestURI, r.Header.Clone()} })
+	plain, secure := httptest.NewServer(h), httptest.NewTLSServer(h)
+	defer plain.Close()
+	defer secure.Close()
+	g := startGuard(t, &Config{TLSCAFile: caFile(t, secure)})
+	host := strings.TrimPrefix(plain.URL, "http://")
+	const headers = "X-Forwarded-For: 203.0.113.9\r\nX-Forwarded-Host: a.example\r\nX-Forwarded-Proto: https\r\nForwarded: for=203.0.113.9\r\nX-Custom: kept\r\n" +
+		"Keep-Alive: 5\r\nProxy-Authorization: Basic eDp5\r\n"
+	for _, target := range []string{
+		"/css2?family=Roboto:wght@400;700&display=swap",
+		"/search?q=100%&lang=en",  // a stray percent sign
+		"/track?z=1&a=2&u=%u20AC", // what JavaScript's escape() writes
+		"/p?", "/p?x=1&x=2&a=3", "/p?q=a+b&r=a%20b", "/a%2Fb/c;jsessionid=1?d=%7e", "//x//y", "/a/./b/../c", "/caf%c3%a9",
+	} {
+		// Over HTTP, written by hand: a Go client would tidy the target first.
+		c, err := net.Dial("tcp", g.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(c, "GET http://%s%s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n", host, target, host, headers)
+		r := <-got
+		c.Close()
+		if r.target != target {
+			t.Errorf("asked for  %s\nthe site got %s", target, r.target)
+		}
+		for _, k := range []string{"X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "Forwarded", "X-Custom"} {
+			if r.header.Get(k) == "" {
+				t.Errorf("the site did not get the browser's %s header", k)
+			}
+			r.header.Del(k)
+		}
+		r.header.Del("Accept-Encoding") // the guard's own: it decodes gzip itself
+		if len(r.header) != 0 {
+			t.Errorf("the site got headers it should not, or that nobody sent: %v", r.header)
+		}
+		// Over HTTPS, inside the tunnel.
+		if code, _ := get(t, zapLike(t, g), secure.URL+target); code != 200 {
+			t.Errorf("%s over HTTPS: status %d", target, code)
+			continue
+		}
+		if r := <-got; r.target != target {
+			t.Errorf("over HTTPS, asked for  %s\nthe site got %s", target, r.target)
+		}
 	}
 }
 
@@ -232,9 +288,7 @@ func TestGuardCapsAndDecodes(t *testing.T) {
 }
 
 func TestBudgetBoundsConcurrentResponses(t *testing.T) {
-	old := budgetWait
-	budgetWait = 5 * time.Second
-	defer func() { budgetWait = old }()
+	budgetTimes(t, 5*time.Second, stallGrace)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(900<<10))
 		_, _ = w.Write(make([]byte, 900<<10))
@@ -314,6 +368,12 @@ func TestSkipVerifyRegex(t *testing.T) {
 		{"*.example.org", []string{"example.org", "a.example.org"}, []string{"example.org.x"}},
 		{"192.168.1.10", []string{"192.168.1.10"}, []string{"192.168.1.100"}},
 		{`re:^nas[0-9]\.home$`, []string{"nas1.home"}, []string{"nas10.home"}},
+		// Without a $ the pattern still has to reach the end of the name.
+		{`re:nas[0-9]\.home`, []string{"nas1.home", "old-nas1.home"}, []string{"nas1.home.attacker.example"}},
+		{`re:^nas|^router\.lan`, []string{"router.lan", "nas"}, []string{"nas.attacker.example", "router.lan.attacker.example"}},
+		{`re:\.lab$`, []string{"a.lab", "b.a.lab"}, []string{"a.lab.example"}},
+		{`re:^[0-9.]+$`, []string{"192.168.1.10", "10.0.0.1"}, []string{"example.org"}},
+		{`re:^[a-z0-9-]+$`, []string{"router", "nas-1"}, []string{"router.example"}},
 	}
 	for _, tc := range cases {
 		re, err := SkipVerifyRegex(tc.item)
@@ -332,7 +392,7 @@ func TestSkipVerifyRegex(t *testing.T) {
 			}
 		}
 	}
-	for _, bad := range []string{"re:.*", "bad host!", "re:("} {
+	for _, bad := range []string{"re:.*", "bad host!", "re:(", "re:", "re:^.+$", "re:(.*)", `re:\S+`, "re:.", "re:^.*", "re:.?", "re:[a-z0-9.-]+", "re:^[^/]*$", "re:|x"} {
 		if _, err := SkipVerifyRegex(bad); err == nil {
 			t.Errorf("%q should be rejected", bad)
 		}
@@ -441,5 +501,81 @@ func TestGuardRecordsOrigins(t *testing.T) {
 	}
 	if bad.Host != "localhost" || !strings.Contains(bad.Error, "certificate") || bad.Verified {
 		t.Errorf("failed record wrong: %+v", bad)
+	}
+}
+
+// Go's error texts name the time, or a source port, so the same failure
+// reads differently on every visit. It is one outcome all the same.
+func TestOriginsLogRepeats(t *testing.T) {
+	dir := t.TempDir()
+	o, err := openOriginLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	t0 := time.Date(2026, 12, 24, 2, 15, 0, 0, time.UTC)
+	see := func(after time.Duration, host, msg string) {
+		o.write(OriginRecord{Time: t0.Add(after), Scheme: "https", Host: host, Port: "443", Error: msg})
+	}
+	expired := "certificate verification failed: x509: certificate has expired or is not yet valid: current time 2026-12-24T02:15:%02dZ is after 2026-12-23T00:00:00Z"
+	for i := range 3 {
+		see(time.Duration(i)*time.Second, "old.example", fmt.Sprintf(expired, i))
+		see(time.Duration(i)*time.Second, "10.0.0.7", fmt.Sprintf("read tcp 172.18.0.2:%d->10.0.0.7:443: read: connection reset by peer", 40000+i))
+	}
+	see(time.Minute, "old.example", "")                                                                                 // repaired
+	see(2*time.Minute, "old.example", "certificate verification failed: x509: certificate signed by unknown authority") // another failure
+	see(3*time.Minute, "old.example", "")                                                                               // known by now
+	see(6*time.Hour, "old.example", fmt.Sprintf(expired, 59))                                                           // six hours later
+	data, err := os.ReadFile(filepath.Join(dir, originsFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), "\n"); n != 5 {
+		t.Errorf("%d records, want 5:\n%s", n, data)
+	}
+}
+
+func TestOriginsLogRollsOver(t *testing.T) {
+	dir := t.TempDir()
+	o, err := openOriginLog(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer o.Close()
+	see := func(host string) { o.write(OriginRecord{Time: time.Now(), Scheme: "https", Host: host, Port: "443"}) }
+	lines := func(name string) int { return strings.Count(contents(dir, name), "\n") }
+	see("first.example")
+	o.size = originsMaxBytes // as if it were full
+	// It can't be renamed: a directory is in the way.
+	if err := os.MkdirAll(filepath.Join(dir, originsFile+".1", "x"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStderr(t, func() { see("second.example"); see("third.example") })
+	if strings.Count(out, "origins log can't be written") != 1 {
+		t.Errorf("a failure should be logged once: %q", out)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, originsFile+".1")); err != nil {
+		t.Fatal(err)
+	}
+	see("second.example") // not lost: it was never written
+	if a, b := lines(originsFile+".1"), lines(originsFile); a != 1 || b != 1 {
+		t.Errorf("%d record(s) in the old file and %d in the new one, want 1 and 1", a, b)
+	}
+}
+
+// Nothing the guard's servers report may be lost: a panic in a handler was.
+func TestServerProblemsAreLogged(t *testing.T) {
+	g := startGuard(t, &Config{})
+	out := captureStderr(t, func() {
+		g.outer.ErrorLog.Printf("http: panic serving 127.0.0.1:1: boom\ngoroutine 1 [running]:\n")
+		g.outer.Close() // what a failing listener would do, apart from the error
+	})
+	if want := "zap-launcher: egress guard: http: panic serving 127.0.0.1:1: boom\nzap-launcher: egress guard: goroutine 1 [running]:\n"; out != want {
+		t.Errorf("logged %q, want %q", out, want)
+	}
+	select {
+	case err := <-g.down:
+		t.Errorf("a deliberate stop was reported as a failure: %v", err)
+	default:
 	}
 }

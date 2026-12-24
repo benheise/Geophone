@@ -2,7 +2,7 @@
  "_meta": {
   "license": "Apache-2.0, as the rest of this repository",
   "provenance": "Original. Written for Geophone (formerly zap-hardened), not derived from Wappalyzer, webappanalyzer, HTTPArchive/wappalyzer or wappalyzergo data. Each entry's basis says how its rules were checked: lab (seen in a running copy of the product; the capture is in fingerprints/corpus/lab), npm (run against the package as published on npm by fpcheck npm; excerpts in fingerprints/corpus/npm), field (detected by scripts/fingerprint-field.py on hosts identified as the product independently; counts in fingerprints/field.json, no captures stored), docs (from vendor documentation or documented product behaviour, not checked here). CPE vendor:product names, endoflife.date slugs and npm names are checked by fpcheck verify (fingerprints/verified.json).",
-  "format": "rules: in = header (key: header name) | cookie (key: name regex) | meta (key: name) | html | script (script src) | url | js | css; match is a Go regexp; a (?P<v>...) group or the version regex captures the version; version_only rules only read the version of a technology another rule found. Libraries with an npm (or cdnjs) name are also recognised, with their version, in jsDelivr, unpkg, esm.sh, cdnjs and Google Hosted Libraries URLs."
+  "format": "rules: in = header (key: header name) | cookie (key: name regex) | meta (key: name) | html | script (script src) | url | js | css; match is a Go regexp; a (?P<v>...) group captures the version; version_only rules only read the version of a technology another rule found. Libraries with an npm (or cdnjs) name are also recognised, with their version, in jsDelivr, unpkg, esm.sh, cdnjs and Google Hosted Libraries URLs."
  },
  "technologies": [
   {
@@ -5695,6 +5695,10 @@
     {
      "in": "script",
      "match": "/mermaid(?:\\.esm)?(?:\\.min)?\\.m?js(?:\\?|$)"
+    },
+    {
+     "in": "js",
+     "match": "\\.mermaidTooltip\\b|\"data-mermaid-version\":"
     }
    ]
   },
@@ -9233,7 +9237,7 @@
    "rules": [
     {
      "in": "js",
-     "match": "Stimulus \\d+\\.\\d+\\.\\d+\\s+Copyright \u00a9 \\d{4} Basecamp"
+     "match": "Stimulus (?P<v>\\d+\\.\\d+\\.\\d+)\\s+Copyright \u00a9 \\d{4} Basecamp"
     }
    ]
   },
@@ -10427,10 +10431,6 @@
     {
      "in": "html",
      "match": "ng-app=\"esxUiApp\""
-    },
-    {
-     "in": "url",
-     "match": "/ui/#/login"
     }
    ]
   },

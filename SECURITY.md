@@ -54,11 +54,16 @@ applying, so every waiver is revisited.
   mounts it read-only. Whoever can read that volume, or take over the
   sidecar, can drive ZAP's API. The share volume never holds the CA's private
   key. The sidecar reads every response ZAP recorded; it stores findings,
-  never captured traffic, and stores secrets only as a redacted prefix and an
-  HMAC fingerprint keyed by `/data/hmac.key`. A secret it finds in a message
-  is also taken out of the URL and text of every finding about that message,
-  and user names and passwords are taken out of URLs. Findings keep the rest
-  of the URL, query string included, as ZAP's own session does.
+  never captured traffic. Of a secret it stores the first four and the last
+  two characters (less of a short one), the length, and an HMAC fingerprint
+  keyed by `/data/hmac.key`. A secret it finds in a message is also taken out
+  of the URL and text of every finding about that message, and so are the
+  values of parameters named like a credential, and user names and passwords
+  in URLs. Findings keep the rest of the URL, query string included: a
+  credential that no rule knows, in the path or in a parameter with an
+  ordinary name, is in them as it is in ZAP's own session. So is the
+  beginning of a user name and password in an address that a page or a
+  detector cut before the `@`, if it can be taken for the name of a host.
 - **What sites can make the sidecar do** is bounded: findings per site,
   version lookups per site and per hour, time spent scanning one response,
   and the size of script it parses. Only ZAP's Retire.js alerts get KEV and

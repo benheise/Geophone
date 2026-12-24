@@ -15,14 +15,16 @@ package main
 //     are refused rather than passed to ZAP. WebSocket messages from origins
 //     get the same cap, applied at the frame header (wsLimiter).
 //   - It is a clean HTTP client: hop-by-hop headers are dropped, HTTP/2 is
-//     used where the origin offers it.
+//     used where the origin offers it. Everything else the browser asked for
+//     reaches the site as it was (rewriteOutbound).
 //
 // ZAP accepts any certificate from its upstream proxy, so the guard presents
 // one ephemeral self-signed certificate, generated in memory at start. Its
 // key never touches disk. By default the guard does not restrict
 // destinations: anything ZAP may reach, it may reach (the proxy is meant for
 // the LAN as well). ZAP_EGRESS_PUBLIC_ONLY refuses addresses that are not
-// public (publicOnly).
+// public (publicOnly), and ZAP_EGRESS_READ_ONLY every method but GET and HEAD
+// (RoundTrip).
 
 import (
 	"bufio"
@@ -51,6 +53,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -64,6 +67,7 @@ type Guard struct {
 	maxBody  int64
 	inflight *budget
 	skip     []*regexp.Regexp
+	readOnly bool
 
 	verified *http.Transport
 	insecure *http.Transport
@@ -74,6 +78,7 @@ type Guard struct {
 	inner   *http.Server
 	tunnels *chanListener
 	origins *originLog // nil unless ZAP_SHARE_DIR is set
+	down    chan error // a server that ended although nobody closed the guard
 }
 
 type ctxKey int
@@ -267,10 +272,20 @@ func (b *budget) release(id uint64, n int64) {
 		}
 		h.held -= n
 		b.used -= n
+		b.wakeLocked()
+	}
+	b.mu.Unlock()
+}
+
+// wakeLocked lets the responses waiting in acquire look again. A waiter
+// counts itself in waiters before it reads wake, under the same lock, so
+// with none there is nobody to wake and no channel to replace (a WebSocket
+// otherwise allocated one for every message it carried).
+func (b *budget) wakeLocked() {
+	if b.waiters > 0 {
 		close(b.wake)
 		b.wake = make(chan struct{})
 	}
-	b.mu.Unlock()
 }
 
 // done ends accounting for a response and frees what it held.
@@ -279,23 +294,29 @@ func (b *budget) done(id uint64) {
 	if h := b.active[id]; h != nil {
 		delete(b.active, id)
 		b.used -= h.held
-		close(b.wake)
-		b.wake = make(chan struct{})
+		b.wakeLocked()
 	}
 	b.mu.Unlock()
 }
 
 // SkipVerifyRegex turns a ZAP_TLS_SKIP_VERIFY entry into a regex matched
 // against the lower-case host name (no port). A domain covers itself and its
-// subdomains; an IP address matches exactly; re:<regex> is used as given.
+// subdomains; an IP address matches exactly; re:<regex> must match up to the
+// end of the name, whether or not it ends with $: anyone can register a name
+// that only begins like one of yours (nas1.home.attacker.example).
 func SkipVerifyRegex(item string) (string, error) {
 	if strings.HasPrefix(item, "re:") {
 		re := strings.TrimPrefix(item, "re:")
 		if _, err := regexp.Compile(re); err != nil || re == "" {
 			return "", fmt.Errorf("ZAP_TLS_SKIP_VERIFY: invalid regex %q", re)
 		}
-		if re == ".*" || re == "^.*$" || re == ".+" {
-			return "", fmt.Errorf("ZAP_TLS_SKIP_VERIFY: %q would turn verification off everywhere; set ZAP_EGRESS_GUARD=off instead if you really mean that", item)
+		re = "(?:" + re + ")$"
+		rx, err := regexp.Compile(re)
+		if err != nil {
+			return "", fmt.Errorf("ZAP_TLS_SKIP_VERIFY: invalid regex %q", item)
+		}
+		if name := strangerMatched(rx); name != "" {
+			return "", fmt.Errorf("ZAP_TLS_SKIP_VERIFY: %q would turn verification off everywhere (it even matches %s); set ZAP_EGRESS_GUARD=off instead if you really mean that", item, name)
 		}
 		return re, nil
 	}
@@ -458,10 +479,12 @@ func NewGuard(c *Config) (*Guard, error) {
 		return nil, err
 	}
 	g := &Guard{
+		down:     make(chan error, 2),
 		maxBody:  int64(c.MaxResponseMB) << 20,
 		inflight: newBudget(int64(c.MaxInflightMB) << 20),
 		verified: newTransport(pool, false, c.PublicOnly),
 		insecure: newTransport(pool, true, c.PublicOnly),
+		readOnly: c.ReadOnly,
 		cert:     cert,
 	}
 	for _, re := range c.SkipVerify {
@@ -476,11 +499,34 @@ func NewGuard(c *Config) (*Guard, error) {
 		Rewrite:        rewriteOutbound,
 		Transport:      g,
 		FlushInterval:  -1,
+		BufferPool:     &copyBuffers,
 		ModifyResponse: g.checkResponse,
 		ErrorHandler:   g.errorPage,
 		ErrorLog:       log.New(io.Discard, "", 0),
 	}
 	return g, nil
+}
+
+// copyBufferLen is the size httputil.ReverseProxy copies a response with.
+const copyBufferLen = 32 << 10
+
+// copyBufferPool lends httputil.ReverseProxy its copy buffers. Without a
+// pool it allocates one for every response it passes on.
+type copyBufferPool struct{ pool sync.Pool }
+
+var copyBuffers copyBufferPool
+
+func (p *copyBufferPool) Get() []byte {
+	if b, ok := p.pool.Get().(*[copyBufferLen]byte); ok {
+		return b[:]
+	}
+	return make([]byte, copyBufferLen)
+}
+
+func (p *copyBufferPool) Put(b []byte) {
+	if cap(b) >= copyBufferLen {
+		p.pool.Put((*[copyBufferLen]byte)(b[:copyBufferLen]))
+	}
 }
 
 // rewriteOutbound prepares the request the guard sends to a site.
@@ -499,6 +545,18 @@ func rewriteOutbound(pr *httputil.ProxyRequest) {
 	// as different: WordPress answers such a request with a redirect to the
 	// same URL, without end.
 	pr.Out.Host = withoutDefaultPort(pr.Out.URL.Scheme, pr.Out.Host)
+	// ReverseProxy is written for a proxy in front of a server: before it
+	// calls this it drops every query parameter it can't parse (one with a
+	// ";" or a stray "%") and the forwarding headers it got. This proxy
+	// stands in front of a browser, and passes on what the browser asked for:
+	// fonts.googleapis.com/css2?family=Roboto:wght@400;700&display=swap is an
+	// ordinary request.
+	pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+	for _, k := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+		if v, ok := pr.In.Header[k]; ok {
+			pr.Out.Header[k] = v
+		}
+	}
 }
 
 // withoutDefaultPort drops ":80" from an http authority and ":443" from an
@@ -528,13 +586,13 @@ func StartGuard(c *Config) (*Guard, error) {
 		return nil, err
 	}
 	g.Addr = ln.Addr().String()
-	quiet := log.New(io.Discard, "", 0)
+	problems := log.New(serverLog{}, "", 0)
 	g.tunnels = newChanListener(ln.Addr())
 	g.inner = &http.Server{
 		Handler:           http.HandlerFunc(g.serveTunnel),
 		ReadHeaderTimeout: time.Minute,
 		IdleTimeout:       2 * time.Minute,
-		ErrorLog:          quiet,
+		ErrorLog:          problems,
 		ConnContext: func(ctx context.Context, conn net.Conn) context.Context {
 			if t, ok := conn.(*tunnelConn); ok {
 				return context.WithValue(ctx, authorityKey, t.authority)
@@ -546,12 +604,29 @@ func StartGuard(c *Config) (*Guard, error) {
 		Handler:           http.HandlerFunc(g.serveProxy),
 		ReadHeaderTimeout: time.Minute,
 		IdleTimeout:       2 * time.Minute,
-		ErrorLog:          quiet,
+		ErrorLog:          problems,
 	}
-	go func() { _ = g.inner.Serve(g.tunnels) }()
-	go func() { _ = g.outer.Serve(ln) }()
+	serve := func(s *http.Server, l net.Listener) {
+		if err := s.Serve(l); !errors.Is(err, http.ErrServerClosed) {
+			g.down <- err
+		}
+	}
+	go serve(g.inner, g.tunnels)
+	go serve(g.outer, ln)
 	_ = writeFileAtomic(GuardAddrFile, []byte(g.Addr+"\n"), 0o644)
 	return g, nil
+}
+
+// serverLog passes on what net/http's servers report: a panic in a handler,
+// with its stack, or connections that can't be accepted. Each line becomes a
+// log line of its own.
+type serverLog struct{}
+
+func (serverLog) Write(p []byte) (int, error) {
+	for line := range strings.Lines(string(p)) {
+		logf("egress guard: %s", strings.TrimRight(line, "\r\n"))
+	}
+	return len(p), nil
 }
 
 // Close stops the guard.
@@ -578,8 +653,13 @@ func (g *Guard) skipVerify(host string) bool {
 }
 
 // RoundTrip sends a request with the verifying transport, or the
-// non-verifying one for hosts in ZAP_TLS_SKIP_VERIFY.
+// non-verifying one for hosts in ZAP_TLS_SKIP_VERIFY. With
+// ZAP_EGRESS_READ_ONLY it sends GET and HEAD only: this is the one place that
+// sees the method of every request, those inside TLS included.
 func (g *Guard) RoundTrip(req *http.Request) (*http.Response, error) {
+	if g.readOnly && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return nil, &refusal{fmt.Sprintf("the method is %s, and ZAP_EGRESS_READ_ONLY is set: only GET and HEAD are passed on.", req.Method)}
+	}
 	skip := req.URL.Scheme == "https" && g.skipVerify(req.URL.Hostname())
 	t := g.verified
 	if skip {
@@ -666,6 +746,9 @@ func (g *Guard) serveTunnel(w http.ResponseWriter, r *http.Request) {
 // encodings the guard cannot decode. It decodes gzip and deflate that the
 // transport left encoded, so the cap always counts decoded bytes.
 func (g *Guard) checkResponse(resp *http.Response) error {
+	// What the budget closes to abort a response. Never a decoder put in
+	// front of it below: another goroutine may be inside the decoder's Read.
+	wire := resp.Body
 	if resp.StatusCode == http.StatusSwitchingProtocols {
 		return g.checkUpgrade(resp)
 	}
@@ -711,9 +794,8 @@ func (g *Guard) checkResponse(resp *http.Response) error {
 		resp.Body.Close()
 		return &refusal{fmt.Sprintf("the server sent Content-Encoding %q, which was not requested and which the guard cannot decode to check its size.", enc)}
 	}
-	body := resp.Body
-	resp.Body = &capReader{rc: body, left: g.maxBody, host: hostOf(resp.Request), budget: g.inflight,
-		ticket: g.inflight.register(hostOf(resp.Request), func() { body.Close() })}
+	resp.Body = &capReader{rc: resp.Body, left: g.maxBody, host: hostOf(resp.Request), budget: g.inflight,
+		ticket: g.inflight.register(hostOf(resp.Request), func() { wire.Close() })}
 	return nil
 }
 
@@ -722,6 +804,10 @@ func (g *Guard) checkResponse(resp *http.Response) error {
 // header, and joins the fragments of a message in memory, so one frame header
 // is enough to exhaust its heap unless the guard checks frames first.
 func (g *Guard) checkUpgrade(resp *http.Response) error {
+	if resp.Request == nil || !strings.EqualFold(resp.Request.Header.Get("Upgrade"), "websocket") {
+		resp.Body.Close()
+		return &refusal{"the server switched protocols although the request did not ask for that."}
+	}
 	if !strings.EqualFold(strings.TrimSpace(resp.Header.Get("Upgrade")), "websocket") {
 		resp.Body.Close()
 		return &refusal{fmt.Sprintf("the server switched protocols to %q, which the guard cannot check; only WebSocket is passed on.", resp.Header.Get("Upgrade"))}
@@ -739,6 +825,11 @@ func (g *Guard) checkUpgrade(resp *http.Response) error {
 	l := &wsLimiter{ReadWriteCloser: rwc, host: host, max: g.maxBody, budget: g.inflight}
 	l.ticket = g.inflight.register(host, func() { rwc.Close() })
 	resp.Body = l
+	// ReverseProxy has checks of its own after this one (it refuses a protocol
+	// name with a non-breaking space at its end, for example) and answers 502
+	// when one fails, without closing the connection. The request's context
+	// ends with the exchange, however it ends.
+	context.AfterFunc(resp.Request.Context(), func() { l.Close() })
 	return nil
 }
 
@@ -847,7 +938,11 @@ func (c *capReader) Close() error {
 // passed on, when the frame or the message it continues is larger than
 // ZAP_MAX_RESPONSE_MB. A data frame's declared length is counted against the
 // in-flight budget from its header (that is when ZAP allocates it) until its
-// message is complete. What ZAP sends to the server passes unchanged.
+// message is complete. ZAP also keeps an object for every frame of an
+// unfinished message, so a message may have maxFragments frames at most, and
+// each after the first counts fragmentCost bytes more against the budget: a
+// message of nothing but empty frames made ZAP's memory grow without end. What
+// ZAP sends to the server passes unchanged.
 type wsLimiter struct {
 	io.ReadWriteCloser
 	host   string
@@ -860,11 +955,19 @@ type wsLimiter struct {
 	fin     bool   // the current frame ends its message
 	control bool   // the current frame is a control frame
 	msg     int64  // declared bytes of the data message in progress
-	out     []byte // checked bytes not yet returned
+	frames  int64  // data frames of it so far
+	out     []byte // checked bytes; those from off on are not yet returned
+	off     int
 	buf     []byte
 	err     error
 	once    sync.Once
+	closed  atomic.Bool
 }
+
+const (
+	maxFragments = 1 << 16
+	fragmentCost = 128
+)
 
 // wsHeaderLen returns the full length of a frame header from its first two
 // bytes.
@@ -883,6 +986,10 @@ func wsHeaderLen(b0, b1 byte) int {
 }
 
 func (l *wsLimiter) refuse(format string, a ...any) {
+	if l.closed.Load() { // by the browser, for example: nothing to report
+		l.err = net.ErrClosed
+		return
+	}
 	msg := fmt.Sprintf(format, a...)
 	logf("egress guard: closed a WebSocket from %s: %s", l.host, msg)
 	l.err = errors.New("WebSocket closed by the egress guard: " + msg)
@@ -891,8 +998,8 @@ func (l *wsLimiter) refuse(format string, a ...any) {
 // endMessage frees what a finished data message held.
 func (l *wsLimiter) endMessage() {
 	if !l.control && l.fin {
-		l.budget.release(l.ticket, l.msg)
-		l.msg = 0
+		l.budget.release(l.ticket, l.msg+max(0, l.frames-1)*fragmentCost)
+		l.msg, l.frames = 0, 0
 	}
 }
 
@@ -921,13 +1028,21 @@ func (l *wsLimiter) header() {
 	case n > uint64(l.max) || !l.control && int64(n) > l.max-l.msg:
 		l.refuse("a message is over the %d MiB limit (ZAP_MAX_RESPONSE_MB)", l.max>>20)
 		return
+	case !l.control && l.frames >= maxFragments:
+		l.refuse("a message is split into more than %d frames", maxFragments)
+		return
 	}
-	if !l.control && n > 0 {
-		if !l.budget.acquire(l.ticket, int64(n)) {
+	if !l.control {
+		cost := int64(n)
+		if l.frames > 0 {
+			cost += fragmentCost
+		}
+		if cost > 0 && !l.budget.acquire(l.ticket, cost) {
 			l.refuse("%v", errBusy)
 			return
 		}
 		l.msg += int64(n)
+		l.frames++
 	}
 	l.payload = int64(n)
 	l.out = append(l.out, l.hdr...)
@@ -969,26 +1084,30 @@ func (l *wsLimiter) feed(p []byte) {
 }
 
 func (l *wsLimiter) Read(p []byte) (int, error) {
-	for len(l.out) == 0 {
+	for l.off == len(l.out) {
 		if l.err != nil {
 			return 0, l.err
 		}
 		if len(l.buf) < len(p) {
 			l.buf = make([]byte, len(p))
 		}
-		l.out = l.out[:0]
+		// Start again at the front of out: slicing it forward instead
+		// (out = out[n:]) gave away its capacity, and every read then
+		// allocated a new array.
+		l.out, l.off = l.out[:0], 0
 		n, err := l.ReadWriteCloser.Read(l.buf[:len(p)])
 		l.feed(l.buf[:n])
 		if err != nil && l.err == nil {
 			l.err = err
 		}
 	}
-	n := copy(p, l.out)
-	l.out = l.out[n:]
+	n := copy(p, l.out[l.off:])
+	l.off += n
 	return n, nil
 }
 
 func (l *wsLimiter) Close() error {
+	l.closed.Store(true)
 	l.once.Do(func() { l.budget.done(l.ticket) })
 	return l.ReadWriteCloser.Close()
 }

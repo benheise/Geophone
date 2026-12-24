@@ -9,22 +9,29 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// Fixed layout inside the image. The volume is mounted at Home.
+// Fixed layout inside the image. The volume is mounted at Home. These are
+// variables only so that the tests can run the launcher outside the image,
+// against a stand-in for ZAP.
+var (
+	Home       = "/home/zap"
+	ZapDir     = Home + "/.ZAP"
+	CADir      = Home + "/ca"
+	CAFile     = CADir + "/zap-root-ca.pem" // certificate + private key (0600)
+	CACertFile = CADir + "/zap-root-ca.crt" // public certificate only (0644)
+	SessionDir = Home + "/session"
+	KeyFile    = Home + "/api-key"
+	ProxyPort  = 8090
+	javaCmd    = "java"
+)
+
 const (
-	Home        = "/home/zap"
-	ZapDir      = Home + "/.ZAP"
-	CADir       = Home + "/ca"
-	CAFile      = CADir + "/zap-root-ca.pem" // certificate + private key (0600)
-	CACertFile  = CADir + "/zap-root-ca.crt" // public certificate only (0644)
-	SessionDir  = Home + "/session"
-	KeyFile     = Home + "/api-key"
 	ZapJar      = "/zap/zap.jar"
 	ZapInstall  = "/zap"
-	ProxyPort   = 8090
 	minKeyLen   = 16
 	defaultDays = 730
 )
@@ -114,6 +121,7 @@ type Config struct {
 	APIHTTPS      bool     // api.secure: the API answers over HTTPS only
 	Guard         bool     // route ZAP's outbound traffic through the egress guard
 	PublicOnly    bool     // the guard refuses destinations that are not public addresses
+	ReadOnly      bool     // the guard refuses methods other than GET and HEAD
 	SkipVerify    []string // host regexes the guard does not verify
 	TLSCAFile     string   // extra roots the guard trusts
 	MaxResponseMB int      // per-response cap (decoded) in the guard
@@ -224,7 +232,7 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 			if _, err := regexp.Compile(re); err != nil || re == "" {
 				return nil, fmt.Errorf("ZAP_API_ALLOW: invalid regex %q", re)
 			}
-			if re == ".*" || re == "^.*$" || re == ".+" {
+			if allowsEveryone(re) {
 				return nil, fmt.Errorf("ZAP_API_ALLOW: %q would allow every address; list your networks instead", item)
 			}
 			add(AllowEntry{Name: re, Regex: true})
@@ -235,7 +243,7 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 			}
 			add(AllowEntry{Name: re, Regex: true})
 		case net.ParseIP(item) != nil:
-			add(AllowEntry{Name: net.ParseIP(item).String()})
+			add(AllowEntry{Name: javaAddr(net.ParseIP(item))})
 		case hostnameRule.MatchString(item):
 			add(AllowEntry{Name: strings.ToLower(item)})
 		default:
@@ -243,6 +251,52 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// javaAddr writes an address the way ZAP sees a client's, whose text it
+// compares with the entries: Java never shortens an IPv6 address.
+func javaAddr(ip net.IP) string {
+	if ip.To4() != nil {
+		return ip.String()
+	}
+	parts := make([]string, 0, 8)
+	for i := 0; i < 16; i += 2 {
+		parts = append(parts, strconv.FormatUint(uint64(ip[i])<<8|uint64(ip[i+1]), 16))
+	}
+	return strings.Join(parts, ":")
+}
+
+// Addresses and names that have nothing in common but their form. A pattern
+// that matches all the addresses of one kind matches every address of it, and
+// no pattern written for real hosts matches one of the names.
+var (
+	strangeIPv4  = []string{"8.31.207.4", "93.184.215.14", "203.0.113.250"}
+	strangeIPv6  = []string{"2001:db8::9f3:1", "2a00:1450:4001:82f:0:0:0:200e", "2606:4700:0:0:0:0:6810:84e5"}
+	strangeNames = []string{"qzjxkw.vqhxz", "k3v9q2.w8z4j7.x5n1m6", "a-b.c7-d.zq9w", "xn--4gbrim.w0"}
+)
+
+// strangerMatched returns a name from nobody's network that re matches, or "".
+func strangerMatched(re *regexp.Regexp) string {
+	for _, n := range strangeNames {
+		if re.MatchString(n) {
+			return n
+		}
+	}
+	return ""
+}
+
+// allowsEveryone reports whether a ZAP_API_ALLOW regex lets everyone in,
+// however it is written. ZAP matches it against the whole client address and
+// the whole Host name.
+func allowsEveryone(re string) bool {
+	rx, err := regexp.Compile("^(?:" + re + ")$")
+	if err != nil {
+		return false
+	}
+	all := func(addrs []string) bool {
+		return !slices.ContainsFunc(addrs, func(a string) bool { return !rx.MatchString(a) })
+	}
+	return all(strangeIPv4) || all(strangeIPv6) || strangerMatched(rx) != ""
 }
 
 const octetRe = `(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])`
@@ -291,11 +345,25 @@ func PassThroughRegex(item string) (string, error) {
 		}
 		return re, nil
 	}
-	d := strings.ToLower(strings.TrimPrefix(item, "*."))
-	if !hostnameRule.MatchString(d) && net.ParseIP(d) == nil {
+	d := passHost(item)
+	if !hostnameRule.MatchString(d) && net.ParseIP(strings.Trim(d, "[]")) == nil {
 		return "", fmt.Errorf("ZAP_PASSTHROUGH: %q is not a domain, IP address or re:<regex>", item)
 	}
 	return `^(?:.*\.)?` + regexp.QuoteMeta(d) + `(?::[0-9]+)?$`, nil
+}
+
+// passHost returns the host of a ZAP_PASSTHROUGH entry as it stands in a URL:
+// browsers write an IPv6 address in brackets, and in its shortest form.
+func passHost(item string) string {
+	d := strings.ToLower(strings.TrimPrefix(item, "*."))
+	ip := net.ParseIP(strings.Trim(d, "[]"))
+	switch {
+	case ip == nil:
+		return d
+	case ip.To4() == nil:
+		return "[" + ip.String() + "]"
+	}
+	return ip.String()
 }
 
 // PassThroughURLRegex turns a ZAP_PASSTHROUGH entry into a URL regex for
@@ -311,8 +379,7 @@ func PassThroughURLRegex(item string) string {
 		re = strings.TrimSuffix(strings.TrimPrefix(re, "^"), "$")
 		return `(?i)^https?://(?:` + re + `)` + tail
 	}
-	d := strings.ToLower(strings.TrimPrefix(item, "*."))
-	return `(?i)^https?://(?:[^/?#@]*\.)?` + regexp.QuoteMeta(d) + `(?::[0-9]+)?` + tail
+	return `(?i)^https?://(?:[^/?#@]*\.)?` + regexp.QuoteMeta(passHost(item)) + `(?::[0-9]+)?` + tail
 }
 
 // ParseRuleIDs reads ZAP_PSCAN_DISABLE: passive rule IDs separated by commas
@@ -336,9 +403,26 @@ func ParseRuleIDs(s string) ([]int, error) {
 // launcherOwned are the ZAP option prefixes the launcher sets itself: every
 // api.* key (the key, who may call the API, HTTPS, and switches such as
 // api.disablekey or api.autofillkey that would undo them) and the proxy
-// settings. Passing them as extra arguments would silently weaken or break
-// the configuration.
-var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy"}
+// settings, one of them also by the old name that ZAP still takes over from.
+// Passing them as extra arguments would silently weaken or break the
+// configuration.
+var launcherOwned = []string{"api.", "network.localServers.mainProxy", "network.connection.httpProxy", "connection.proxyChain"}
+
+// configKey returns the option of a -config argument as launcherOwned has it,
+// in lower case. It reads the key as ZAP's configuration does: two dots stand
+// for a dot within a name, dots in front are skipped, and an index in brackets
+// is dropped with whatever follows it in the name. So "api(0).disablekey",
+// "api(0)x...disablekey" and ".api.disablekey" are all api.disablekey.
+func configKey(arg string) string {
+	key, _, _ := strings.Cut(strings.ToLower(arg), "=")
+	var names []string
+	for _, part := range strings.Split(strings.ReplaceAll(strings.TrimSpace(key), "..", ""), ".") {
+		if name, _, _ := strings.Cut(part, "("); name != "" {
+			names = append(names, name)
+		}
+	}
+	return strings.Join(names, ".")
+}
 
 // checkExtraArgs refuses extra ZAP arguments that would undo what the
 // launcher or the image sets up. The add-on options make ZAP download
@@ -355,7 +439,7 @@ func checkExtraArgs(args []string) error {
 			if i+1 >= len(args) {
 				return fmt.Errorf("-config needs key=value")
 			}
-			key := strings.ToLower(strings.TrimSpace(args[i+1]))
+			key := configKey(args[i+1])
 			for _, p := range launcherOwned {
 				if strings.HasPrefix(key, strings.ToLower(p)) {
 					return fmt.Errorf("-config %s: %s options are set by the launcher (see the README for the environment variables)", args[i+1], strings.TrimSuffix(p, "."))
@@ -421,8 +505,11 @@ func LoadConfig(args []string, create bool) (*Config, error) {
 	if c.PublicOnly, err = boolEnv("ZAP_EGRESS_PUBLIC_ONLY", false); err != nil {
 		return nil, err
 	}
-	if c.PublicOnly && !c.Guard {
-		return nil, fmt.Errorf("ZAP_EGRESS_PUBLIC_ONLY needs the egress guard (ZAP_EGRESS_GUARD=true)")
+	if c.ReadOnly, err = boolEnv("ZAP_EGRESS_READ_ONLY", false); err != nil {
+		return nil, err
+	}
+	if (c.PublicOnly || c.ReadOnly) && !c.Guard {
+		return nil, fmt.Errorf("ZAP_EGRESS_PUBLIC_ONLY and ZAP_EGRESS_READ_ONLY need the egress guard (ZAP_EGRESS_GUARD=true)")
 	}
 	for _, item := range splitList(os.Getenv("ZAP_TLS_SKIP_VERIFY")) {
 		re, err := SkipVerifyRegex(item)

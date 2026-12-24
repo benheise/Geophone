@@ -16,7 +16,10 @@ import (
 var client = &http.Client{Timeout: 60 * time.Second}
 
 func getJSON(u string, hdr map[string]string, out any) (int, error) {
-	req, _ := http.NewRequest(http.MethodGet, u, nil)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return 0, err
+	}
 	req.Header.Set("User-Agent", "geophone-fpcheck (+https://github.com/benheise/Geophone)")
 	for k, v := range hdr {
 		req.Header.Set(k, v)
@@ -26,7 +29,10 @@ func getJSON(u string, hdr map[string]string, out any) (int, error) {
 		return 0, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return 0, err
+	}
 	if resp.StatusCode != http.StatusOK || out == nil {
 		return resp.StatusCode, nil
 	}
@@ -49,6 +55,7 @@ func verify(dbPath, verifiedPath string, recheck bool) error {
 	}
 	today := time.Now().UTC().Format(time.DateOnly)
 	var failed []string
+	unchecked := 0 // a source did not answer
 
 	// endoflife.date: one list of every product.
 	var products struct {
@@ -96,7 +103,8 @@ func verify(dbPath, verifiedPath string, recheck bool) error {
 			}
 			switch {
 			case err != nil || code != http.StatusOK:
-				fmt.Printf("%s %s: NVD error (HTTP %d, %v); try again later\n", t.ID, c, code, err)
+				fmt.Printf("%s %s: NVD error (HTTP %d, %v)\n", t.ID, c, code, err)
+				unchecked++
 			case res.Total == 0:
 				failed = append(failed, fmt.Sprintf("%s: CPE %s is not in the NVD CPE dictionary", t.ID, c))
 				delete(v.CPE, c)
@@ -116,10 +124,11 @@ func verify(dbPath, verifiedPath string, recheck bool) error {
 		if t.NPM != "" && (v.NPM[t.NPM] == "" || recheck) {
 			code, err := getJSON("https://registry.npmjs.org/"+strings.Replace(t.NPM, "/", "%2F", 1), map[string]string{"Accept": "application/vnd.npm.install-v1+json"}, nil)
 			switch {
-			case err != nil:
-				fmt.Printf("%s %s: npm error %v\n", t.ID, t.NPM, err)
-			case code == http.StatusOK:
+			case code == http.StatusOK && err == nil:
 				v.NPM[t.NPM] = today
+			case code != http.StatusNotFound: // no answer, or one about the registry
+				fmt.Printf("%s %s: npm error (HTTP %d, %v)\n", t.ID, t.NPM, code, err)
+				unchecked++
 			default:
 				failed = append(failed, fmt.Sprintf("%s: npm has no package %q (HTTP %d)", t.ID, t.NPM, code))
 				delete(v.NPM, t.NPM)
@@ -132,8 +141,11 @@ func verify(dbPath, verifiedPath string, recheck bool) error {
 	for _, f := range failed {
 		fmt.Println("FAIL", f)
 	}
-	if len(failed) > 0 {
-		return fmt.Errorf("%d failed check(s)", len(failed))
+	switch {
+	case len(failed) > 0:
+		return fmt.Errorf("%d failed check(s), %d not made", len(failed), unchecked)
+	case unchecked > 0:
+		return fmt.Errorf("%d check(s) not made; run it again later", unchecked)
 	}
 	return nil
 }

@@ -24,9 +24,10 @@ type takeoverService struct {
 	NXDomain    bool     `json:"nxdomain"`
 	Vulnerable  bool     `json:"vulnerable"`
 	Status      string   `json:"status"`
+	HTTPStatus  *int     `json:"http_status"` // that the page comes with; nil: not said
 	Discussion  string   `json:"discussion"`
 
-	re *regexp.Regexp // fingerprints written as regular expressions
+	re *litRegexp // fingerprints written as regular expressions
 }
 
 // TakeoverDB holds the services whose dangling records can be claimed.
@@ -51,11 +52,12 @@ func LoadTakeoverDB(path string) (*TakeoverDB, error) {
 		// A few fingerprints are regular expressions (".*", "\."), with "|"
 		// written as an HTML entity.
 		if strings.ContainsAny(s.Fingerprint, `\|`) || strings.Contains(s.Fingerprint, ".*") || strings.Contains(s.Fingerprint, "&#124;") {
-			re, err := regexp.Compile(strings.ReplaceAll(s.Fingerprint, "&#124;", "|"))
+			pattern := strings.ReplaceAll(s.Fingerprint, "&#124;", "|")
+			re, err := regexp.Compile(pattern)
 			if err != nil {
 				continue
 			}
-			s.re = re
+			s.re = &litRegexp{Regexp: re, lits: requiredLiterals(pattern)}
 		}
 		db.services = append(db.services, s)
 	}
@@ -91,14 +93,14 @@ func (d TakeoverDetector) Inspect(ctx context.Context, m *Message, emit Emit) {
 	if d.LookupCNAME == nil || len(m.RespBody) == 0 || len(m.RespBody) > 256<<10 || m.Status < 200 {
 		return
 	}
-	body := string(m.RespBody)
+	body := m.Text()
 	host := strings.ToLower(m.URL.Hostname())
 	cname := ""
 	looked := false
 	for i := range d.DB.services {
 		s := &d.DB.services[i]
 		ev, ok := s.matches(body)
-		if !ok {
+		if !ok || s.HTTPStatus != nil && *s.HTTPStatus != m.Status {
 			continue
 		}
 		if !looked {
@@ -133,6 +135,11 @@ func (d TakeoverDetector) Inspect(ctx context.Context, m *Message, emit Emit) {
 		f.References = []string{"https://github.com/EdOverflow/can-i-take-over-xyz"}
 		f.OtherInfo = "CNAME: " + cname + "\nFingerprints: EdOverflow/can-i-take-over-xyz (CC BY 4.0). " + s.Discussion
 		f.Data = map[string]any{"service": s.Service, "cname": cname}
+		if s.HTTPStatus == nil && m.Status < 400 {
+			// A page that works, and only quotes the message, does too.
+			f.Risk, f.Confidence = Medium, ConfLow
+			f.Description += fmt.Sprintf(" The page came with status %d, though, and not with an error, so it can also be one that only quotes that message.", m.Status)
+		}
 		emit(f)
 	}
 }

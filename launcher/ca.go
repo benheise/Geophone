@@ -108,7 +108,7 @@ func EnsureCA(ctx context.Context, c *Config, javaArgs []string) (*CAInfo, error
 			"-jar", ZapJar, "-cmd", "-silent", "-notel", "-installdir", ZapInstall, "-dir", ZapDir,
 			"-config", fmt.Sprintf("network.serverCertificates.rootCa.certValidityDays=%d", c.CADays),
 			"-certfulldump", tmp)
-		cmd := exec.CommandContext(ctx, "java", args...)
+		cmd := exec.CommandContext(ctx, javaCmd, args...)
 		out, err := cmd.CombinedOutput()
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("interrupted while generating the root CA")

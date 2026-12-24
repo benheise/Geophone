@@ -49,7 +49,7 @@ func main() {
 	switch cmd {
 	case "lint":
 		var problems []string
-		problems, err = lintFiles(dbPath, verifiedPath, fieldPath)
+		problems, err = lintFiles(dbPath, verifiedPath, fieldPath, probesPath, corpusDir)
 		for _, p := range problems {
 			fmt.Println(p)
 		}

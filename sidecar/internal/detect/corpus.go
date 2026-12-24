@@ -45,7 +45,33 @@ func (c *CorpusCase) Message() (*Message, error) {
 }
 
 // Check runs the database over the case and describes what's wrong.
+//
+// Where the address alone shows a technology, the case would pass whatever
+// happened to the rules for the page, so that technology has to be detected
+// without the address, too.
 func (db *TechDB) Check(c *CorpusCase) []string {
+	out := db.check(c, c.Expect)
+	u, err := url.Parse(c.URL)
+	if len(out) > 0 || err != nil {
+		return out
+	}
+	bare, unnamed := *c, *c
+	bare.Headers, bare.Body = map[string][]string{"Content-Type": c.Headers["Content-Type"]}, ""
+	unnamed.URL = u.Scheme + "://" + u.Host + "/"
+	for id, want := range c.Expect {
+		one := map[string]string{id: want}
+		if want == "-" || len(db.check(&bare, one)) > 0 {
+			continue
+		}
+		for _, p := range db.check(&unnamed, one) {
+			out = append(out, p+" once the address is left out")
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (db *TechDB) check(c *CorpusCase, expect map[string]string) []string {
 	m, err := c.Message()
 	if err != nil {
 		return []string{err.Error()}
@@ -55,13 +81,13 @@ func (db *TechDB) Check(c *CorpusCase) []string {
 		got[d.Tech.ID] = d
 	}
 	var out []string
-	ids := make([]string, 0, len(c.Expect))
-	for id := range c.Expect {
+	ids := make([]string, 0, len(expect))
+	for id := range expect {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
 	for _, id := range ids {
-		want := c.Expect[id]
+		want := expect[id]
 		d, ok := got[id]
 		switch {
 		case db.Tech(id) == nil:

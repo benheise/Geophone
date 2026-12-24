@@ -1,6 +1,7 @@
 [
   {"service": "Example Pages", "cname": ["pages.example.org"], "fingerprint": "There is no site configured at this address.", "nxdomain": false, "vulnerable": true, "status": "Vulnerable", "discussion": "", "cicd_pass": true, "documentation": "", "http_status": 404},
   {"service": "Regex Host", "cname": ["pages.example.org"], "fingerprint": "no app here \\(code \\d+\\)&#124;app deleted", "nxdomain": false, "vulnerable": true, "status": "Vulnerable", "discussion": "", "cicd_pass": true, "documentation": "", "http_status": 404},
+  {"service": "Unstated Status", "cname": ["unstated.example.org"], "fingerprint": "No page has this name yet.", "nxdomain": false, "vulnerable": true, "status": "Vulnerable", "discussion": "", "cicd_pass": true, "documentation": "", "http_status": null},
   {"service": "Generic", "cname": [], "fingerprint": "404 Not Found", "nxdomain": false, "vulnerable": true, "status": "Vulnerable", "discussion": "", "cicd_pass": true, "documentation": "", "http_status": 404},
   {"service": "Not Vulnerable Host", "cname": ["safe.example.org"], "fingerprint": "Nothing here at all", "nxdomain": false, "vulnerable": false, "status": "Not vulnerable", "discussion": "", "cicd_pass": true, "documentation": "", "http_status": 404},
   {"service": "Dangling Only", "cname": ["dangle.example.org"], "fingerprint": "NXDOMAIN", "nxdomain": true, "vulnerable": true, "status": "Vulnerable", "discussion": "", "cicd_pass": true, "documentation": "", "http_status": null}

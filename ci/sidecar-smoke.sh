@@ -7,14 +7,15 @@
 #   ci/sidecar-smoke.sh ZAP_IMAGE SIDECAR_IMAGE
 #
 #   READY_TIMEOUT=240   seconds to wait for ZAP to become healthy
-#   HELPER_IMAGE        image with a shell for the volumes
-#                       (default cgr.dev/chainguard/busybox:latest)
+#   GO_IMAGE, WOLFI_BASE  images to build the target with, and with a shell for
+#                       the volumes (default: Chainguard's latest; CI passes
+#                       the digests that ci/resolve-bases.sh verified)
 set -euo pipefail
 
 zap_image=${1:?usage: sidecar-smoke.sh ZAP_IMAGE SIDECAR_IMAGE}
 image=${2:?usage: sidecar-smoke.sh ZAP_IMAGE SIDECAR_IMAGE}
 ready_timeout=${READY_TIMEOUT:-240}
-helper=${HELPER_IMAGE:-cgr.dev/chainguard/busybox:latest}
+helper=${WOLFI_BASE:-cgr.dev/chainguard/wolfi-base:latest}
 root=$(cd "$(dirname "$0")/.." && pwd)
 
 suffix="$$-$RANDOM"
@@ -56,7 +57,7 @@ wait_healthy() {
       "healthy running") return 0 ;;
       *exited*|*dead*|gone) return 1 ;;
     esac
-    sleep 3
+    sleep 1
   done
   return 1
 }
@@ -73,7 +74,7 @@ ver=$(docker run --rm "$image" version 2>&1 || true)
 check "version: $ver" grep -q '^zap-sidecar ' <<<"$ver"
 files=$(docker create "$image")
 docker cp "$files:/usr/share/zap-sidecar" "$tmp/files" >/dev/null
-docker rm "$files" >/dev/null
+docker rm -v "$files" >/dev/null
 for f in technologies.json gitleaks.toml sources_data.json fingerprints.json NOTICE licenses/can-i-take-over-xyz-LICENSE licenses/gitleaks-LICENSE licenses/cdncheck-LICENSE.md; do
   check "image carries /usr/share/zap-sidecar/$f" test -s "$tmp/files/$f"
 done
@@ -91,7 +92,7 @@ check "refuses an unknown detector name" grep -q 'unknown detector "nope"' <<<"$
 
 # --- network, target, ZAP -----------------------------------------------------
 docker network create "$net" >/dev/null
-docker build -q -t zap-smoke-target "$root/ci/target" >/dev/null
+docker build -q ${GO_IMAGE:+--build-arg GO_IMAGE="$GO_IMAGE"} -t zap-smoke-target "$root/ci/target" >/dev/null
 docker run -d --name "$target_ctr" --network "$net" --network-alias target zap-smoke-target >/dev/null
 for _ in $(seq 1 30); do
   docker logs "$target_ctr" > "$tmp/target.log" 2>&1
@@ -140,10 +141,10 @@ start_sidecar() {
 }
 if ! start_sidecar; then fail "sidecar did not start"; exit 1; fi
 for _ in $(seq 1 30); do
-  docker logs "$side" 2>&1 | grep -q 'connected to ZAP' && break
+  slog=$(docker logs "$side" 2>&1)
+  grep -q 'connected to ZAP' <<<"$slog" && break
   sleep 1
 done
-slog=$(docker logs "$side" 2>&1)
 check "sidecar connected to ZAP over the verified HTTPS API" grep -q 'connected to ZAP' <<<"$slog"
 check "sidecar is offline (no lookups)" grep -q 'offline' <<<"$slog"
 top=$(docker top "$side" -o pid,user,args)
@@ -210,19 +211,24 @@ check "planted token never sent to ZAP's alerts" bash -c '! grep -qF "$1" "$2"' 
 check "Werkzeug alert in ZAP is High" bash -c 'jq -e ".alerts[] | select(.name == \"Sidecar: Werkzeug Debugger Exposed\" and .risk == \"High\")" "$1" >/dev/null' _ "$tmp/alerts.json"
 
 # --- health, restart persistence ----------------------------------------------
-sleep 2
-check "sidecar healthcheck passes" docker exec "$side" /usr/bin/zap-sidecar healthcheck
+check "sidecar healthy (the image's own healthcheck)" wait_healthy "$side"
 in_data 'ls -l /d' > "$tmp/data.ls"
 check "data volume holds state, findings, dedupe set and HMAC key (0600)" bash -c \
   'grep -q "state.json" "$1" && grep -q "findings.jsonl" "$1" && grep -q "seen-" "$1" && grep -qE "^-rw------- .* hmac.key$" "$1"' _ "$tmp/data.ls"
-before=$(wc -l < "$tmp/findings.jsonl")
+last_read() { in_data 'cat /d/state.json' | jq -r .last_message_id; }
+findings() { in_data 'cat /d/findings.jsonl' | wc -l; }
+last=$(last_read)
+before=$(findings)
 docker restart -t 20 "$side" >/dev/null
 pcurl -o /dev/null "http://target:8080/sc/.git/config"
-sleep 8
-in_data 'cat /d/findings.jsonl' > "$tmp/findings2.jsonl"
-after=$(wc -l < "$tmp/findings2.jsonl")
+for _ in $(seq 1 60); do
+  now=$(last_read)
+  (( now > last )) && break
+  sleep 0.5
+done
+check "after a restart, the sidecar reads on (message $last -> $now)" test "$now" -gt "$last"
+after=$(findings)
 check "after a restart, nothing is reported twice ($before -> $after lines)" test "$after" -eq "$before"
-check "after a restart, the sidecar resumes from its saved position" bash -c 'docker logs "$1" 2>&1 | grep -c "connected to ZAP" | grep -q 2' _ "$side"
 
 # --- scan-har -----------------------------------------------------------------
 har_ids=$(api '/JSON/core/view/messages/?baseurl=http://target:8080/sc/.git/config' | jq -r '[.messages[].id] | join(",")')

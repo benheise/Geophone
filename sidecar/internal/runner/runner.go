@@ -14,9 +14,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/benheise/geophone/sidecar/internal/detect"
@@ -100,6 +99,7 @@ func Build(c *Config) (*Set, error) {
 		}
 		s.Message = append(s.Message, &detect.TechDetector{DB: db})
 	}
+	var secrets *detect.SecretsDetector
 	if c.on("secrets") {
 		rules, err := detect.LoadSecretRules(file("gitleaks.toml"))
 		if err != nil {
@@ -109,12 +109,13 @@ func Build(c *Config) (*Set, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.Message = append(s.Message, &detect.SecretsDetector{Rules: rules, HMACKey: key})
+		secrets = &detect.SecretsDetector{Rules: rules, HMACKey: key}
+		s.Message = append(s.Message, secrets)
 	}
 	simple := map[string]detect.Detector{
 		"jwt": detect.JWTDetector{}, "oauth": detect.OAuthDetector{}, "cors": detect.CORSDetector{}, "bigip": detect.BigIPDetector{},
 		"params": detect.ParamsDetector{}, "exposure": detect.ExposureDetector{}, "refs": detect.ReferencesDetector{},
-		"js-endpoints": detect.JSEndpointsDetector{}, "favicon": detect.FaviconDetector{},
+		"js-endpoints": detect.JSEndpointsDetector{Secrets: secrets}, "favicon": detect.FaviconDetector{},
 	}
 	for _, n := range AllDetectors {
 		if d, ok := simple[n]; ok && c.on(n) {
@@ -148,58 +149,50 @@ func Build(c *Config) (*Set, error) {
 	return s, nil
 }
 
-// Inspect runs the message detectors on m, isolating panics so one bad
-// detector or message can't stop the sidecar.
 // Inspect runs every detector over a message. Findings are passed on when
 // all detectors are done, with the secret values any of them found removed
 // (detect.Finding.Scrub): a token in the URL is in every finding's URL.
 func (s *Set) Inspect(ctx context.Context, m *detect.Message, emit detect.Emit) {
 	var found []detect.Finding
 	for _, d := range s.Message {
-		func() {
-			defer func() {
-				if r := recover(); r != nil {
-					log.Printf("detector %s panicked on message %d (%s): %v", d.Name(), m.ID, m.Host(), r)
-				}
-			}()
-			d.Inspect(ctx, m, func(f detect.Finding) { found = append(found, f) })
-		}()
+		inspect(ctx, d, m, func(f detect.Finding) {
+			f.Shorten()
+			found = append(found, f)
+		})
 	}
+	mask := m.Mask()
 	for i := range found {
-		found[i].Scrub(m.Sensitive)
+		found[i].Scrub(mask)
 		emit(found[i])
 	}
 }
 
-// ---------------------------------------------------------------- state --
-
-type state struct {
-	Session      string `json:"session"`
-	LastID       int    `json:"last_message_id"`
-	AlertOffset  int    `json:"alert_offset"`
-	OriginsInode uint64 `json:"origins_inode,omitempty"`
-	OriginsOff   int64  `json:"origins_offset"`
+// Mask returns the mask for the secrets the detectors find in a message.
+func (s *Set) Mask(ctx context.Context, m *detect.Message) *detect.Mask {
+	for _, d := range s.Message {
+		if _, dns := d.(detect.TakeoverDetector); !dns {
+			inspect(ctx, d, m, func(detect.Finding) {})
+		}
+	}
+	return m.Mask()
 }
 
-func (r *Runner) loadState() {
-	b, err := os.ReadFile(filepath.Join(r.c.DataDir, "state.json"))
-	if err == nil {
-		json.Unmarshal(b, &r.st)
-	}
-}
-
-func (r *Runner) saveState() {
-	b, _ := json.Marshal(r.st)
-	p := filepath.Join(r.c.DataDir, "state.json")
-	if os.WriteFile(p+".tmp", b, 0o600) == nil {
-		os.Rename(p+".tmp", p)
-	}
+// inspect runs one detector. A panic in it is logged, so that one bad
+// detector or message can't stop the sidecar.
+func inspect(ctx context.Context, d detect.Detector, m *detect.Message, emit detect.Emit) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("detector %s panicked on message %d (%s): %v", d.Name(), m.ID, m.Host(), r)
+		}
+	}()
+	d.Inspect(ctx, m, emit)
 }
 
 // --------------------------------------------------------------- runner --
 
 type hostMsg struct {
 	id  int
+	at  time.Time
 	url string
 }
 
@@ -213,151 +206,59 @@ type Runner struct {
 	api  *zapapi.Client
 	set  *Set
 	sink *Sink
-	st   state
 
-	mu      sync.Mutex
-	hosts   map[string]hostMsg // scheme://host:port -> newest message
-	pending []pendingOrigin
-	enrichQ chan detect.Finding
+	// Only the poll loop touches these.
+	st           state
+	saved        string // state.json as this process last wrote it
+	stateTrouble repeated
+	opened       bool               // a session was opened in this process
+	checked      bool               // the history was checked since ZAP last failed to answer
+	lastCheck    time.Time          // and when
+	careful      int                // up to which message begin is asked
+	unreadable   int                // failed tries at the next message
+	readable     int                // a later one that ZAP could give (skippable)
+	look, list   pacer              // for messages after a gap (laterMessage)
+	alerts       pacer              // for ZAP's alerts
+	maskTries    int                // failed tries at the message of the next one (inspectAlert)
+	later        pacer              // for those left for later
+	hosts        map[string]hostMsg // scheme://host:port -> newest message
+	pending      []pendingOrigin
+	origins      *os.File
+	originsRd    *bufio.Reader
+	messages     int
+	lastSummary  time.Time
+	lastBeat     time.Time
 
-	origins     *os.File
-	originsRd   *bufio.Reader
-	messages    int
-	lastSummary time.Time
+	// Shared with the enrichment loop.
+	started    time.Time
+	gate       *enrichGate
+	enrichQ    chan lookup
+	unfinished []lookup // cut off when the sidecar stopped
+	feedsTried atomic.Bool
 }
 
 func New(c *Config, set *Set) *Runner {
 	api := zapapi.New(c.ZAPAddr, filepath.Join(c.ShareDir, "api-key"), filepath.Join(c.ShareDir, "zap-root-ca.crt"), c.MaxHAR)
+	api.MaxString = har.MaxString(c.MaxBody)
 	sink := NewSink(c.DataDir, c.AlertPrefix, c.AlertsPerMin, api)
 	if c.MaxPerHost > 0 {
-		sink.perHostMax = c.MaxPerHost
+		sink.setLimits(c.MaxPerHost)
 	}
 	return &Runner{c: c, api: api, set: set, sink: sink,
-		hosts: map[string]hostMsg{}, enrichQ: make(chan detect.Finding, 2000)}
-}
-
-// emit sends a finding to the sink, and technology findings with a
-// version to enrichment.
-func (r *Runner) emit(f detect.Finding) {
-	r.sink.Emit(f)
-	if f.Detector == "tech" && r.set.Enrich != nil {
-		if v, _ := f.Data["version"].(string); v != "" {
-			select {
-			case r.enrichQ <- f:
-			default:
-			}
-		}
-	}
-}
-
-func (r *Runner) enrichLoop(ctx context.Context) {
-	if r.set.Enrich == nil {
-		return
-	}
-	refresh := func() {
-		cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-		err := r.set.Enrich.Refresh(cctx)
-		cancel()
-		switch {
-		case err != nil && r.c.Online:
-			log.Printf("enrichment feeds: %v", strings.ReplaceAll(err.Error(), "\n", "; "))
-		case !r.set.Enrich.Ready():
-			log.Printf("enrichment: offline, and no KEV or EPSS feed cached in %s yet; versions and ZAP's CVE alerts are not enriched", filepath.Join(r.c.DataDir, "cache"))
-			return
-		}
-		log.Printf("enrichment: %s", r.set.Enrich.Status())
-	}
-	refresh()
-	t := time.NewTicker(6 * time.Hour)
-	defer t.Stop()
-	gate := newEnrichGate()
-	limited := false
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-			refresh()
-			if n := r.set.Enrich.Prune(); n > 0 {
-				log.Printf("enrichment: %d old cached lookups deleted", n)
-			}
-			gate, limited = newEnrichGate(), false
-		case f := <-r.enrichQ:
-			ok, over := gate.admit(f.Host, f.Key)
-			if over {
-				log.Printf("enrichment: %s showed more than %d component versions; no more are looked up for it for now", detect.CleanText(f.Host), enrichPerHost)
-			}
-			if !ok {
-				continue
-			}
-			cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			err := r.set.Enrich.Component(cctx, f, r.sink.Emit)
-			cancel()
-			switch {
-			case err == nil || strings.Contains(err.Error(), "offline"):
-			case enrich.IsLimited(err):
-				if !limited {
-					limited = true
-					log.Printf("enrichment: %v; more versions are looked up later", err)
-				}
-				gate.retry(f.Host, f.Key)
-			default:
-				log.Printf("enrichment: %v", err)
-				gate.retry(f.Host, f.Key) // try again when it's seen next
-			}
-		}
-	}
-}
-
-// enrichPerHost is how many component versions of one site are looked up
-// between feed refreshes (six hours).
-var enrichPerHost = 40
-
-// enrichGate decides which technology findings are looked up. A page chooses
-// the versions it shows (a script URL is enough), and each new one is a
-// request to OSV or the NVD and a cache file. So a site gets enrichPerHost
-// versions looked up between feed refreshes; the enricher also limits
-// lookups per hour and deletes old cache files.
-type enrichGate struct {
-	done    map[string]bool
-	perHost map[string]int
-}
-
-func newEnrichGate() *enrichGate {
-	return &enrichGate{done: map[string]bool{}, perHost: map[string]int{}}
-}
-
-// admit reports whether to look the finding up, and whether its site has
-// just gone over the limit (to log it once).
-func (g *enrichGate) admit(host, key string) (ok, over bool) {
-	k := host + "|" + key
-	if g.done[k] {
-		return false, false
-	}
-	if g.perHost[host] >= enrichPerHost {
-		over = g.perHost[host] == enrichPerHost
-		g.perHost[host]++
-		return false, over
-	}
-	if len(g.done) >= 20000 {
-		g.done = map[string]bool{}
-	}
-	g.done[k] = true
-	g.perHost[host]++
-	return true, false
-}
-
-// retry forgets a lookup that failed, so it is tried when seen again.
-func (g *enrichGate) retry(host, key string) {
-	if g.done[host+"|"+key] {
-		delete(g.done, host+"|"+key)
-		g.perHost[host]--
-	}
+		look:   pacer{least: c.Poll, most: time.Minute, share: 20},
+		list:   pacer{least: time.Minute, most: 30 * time.Minute, share: 50},
+		alerts: pacer{least: c.Poll, most: 30 * time.Minute, share: 20},
+		later:  pacer{least: time.Minute, most: 30 * time.Minute, share: 20},
+		hosts:  map[string]hostMsg{}, gate: newEnrichGate(), enrichQ: make(chan lookup, 2000), started: time.Now()}
 }
 
 // Run polls until ctx ends.
 func (r *Runner) Run(ctx context.Context) error {
+	if r.c.Heartbeat != "" {
+		os.Remove(r.c.Heartbeat) // the last run's says nothing about this one
+	}
 	r.loadState()
+	var trouble repeated
 	for {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		v, err := r.api.Version(cctx)
@@ -366,185 +267,114 @@ func (r *Runner) Run(ctx context.Context) error {
 			log.Printf("connected to ZAP %s at %s", v, r.c.ZAPAddr)
 			break
 		}
-		log.Printf("waiting for ZAP at %s: %v", r.c.ZAPAddr, err)
+		if ctx.Err() != nil {
+			return nil
+		}
+		trouble.log("waiting for ZAP at %s: %v%s", r.c.ZAPAddr, err, closedHint(err))
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-time.After(10 * time.Second):
+		case <-time.After(5 * time.Second):
 		}
 	}
-	go r.sink.RaiseLoop(ctx)
-	go r.enrichLoop(ctx)
-	defer r.sink.Close()
+	trouble.over()
+	r.lastSummary = time.Now()
+
+	var others sync.WaitGroup
+	others.Go(func() { r.sink.RaiseLoop(ctx) })
+	others.Go(func() { r.enrichLoop(ctx) })
+	defer func() {
+		others.Wait() // they use the sink
+		r.saveLookups()
+		r.saveState()
+		r.sink.Close()
+	}()
 	t := time.NewTicker(r.c.Poll)
 	defer t.Stop()
 	for {
-		if err := r.tick(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("poll: %v", err)
+		err := r.tick(ctx)
+		switch {
+		case ctx.Err() != nil:
+			return nil
+		case err != nil:
+			trouble.log("poll: %s", oneLine(err))
+		case trouble.over():
+			log.Print("poll: ZAP answers again")
 		}
-		r.heartbeat()
+		r.summary()
 		select {
 		case <-ctx.Done():
-			r.saveState()
 			return nil
 		case <-t.C:
 		}
 	}
 }
 
-func (r *Runner) heartbeat() {
-	if r.c.Heartbeat != "" {
-		now := time.Now()
-		if os.Chtimes(r.c.Heartbeat, now, now) != nil {
-			os.WriteFile(r.c.Heartbeat, nil, 0o600)
-		}
+// alive marks that ZAP answered, for the healthcheck.
+func (r *Runner) alive() {
+	now := time.Now()
+	if r.c.Heartbeat == "" || now.Sub(r.lastBeat) < 15*time.Second {
+		return
 	}
-	if time.Since(r.lastSummary) > 15*time.Minute {
-		rec, raised, dropped, queued := r.sink.Stats()
-		if r.messages > 0 || rec > 0 {
-			log.Printf("%d messages inspected, %d findings recorded, %d raised in ZAP, %d queued, %d left out (alert queue full, or a per-site or session limit)", r.messages, rec, raised, queued, dropped)
-		}
-		r.lastSummary = time.Now()
+	if os.Chtimes(r.c.Heartbeat, now, now) != nil && os.WriteFile(r.c.Heartbeat, nil, 0o600) != nil {
+		return
 	}
+	r.lastBeat = now
 }
 
+// summary logs what was done, every fifteen minutes.
+func (r *Runner) summary() {
+	if time.Since(r.lastSummary) < 15*time.Minute {
+		return
+	}
+	rec, raised, dropped, queued := r.sink.Stats()
+	if r.messages > 0 || rec > 0 {
+		log.Printf("%d messages inspected, %d findings recorded, %d raised in ZAP, %d queued, %d left out (alert queue or disk full, or a limit per site or session)", r.messages, rec, raised, queued, dropped)
+	}
+	r.lastSummary = time.Now()
+}
+
+// tick reads what is new in ZAP and in the guard's log.
 func (r *Runner) tick(ctx context.Context) error {
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	loc, err := r.api.SessionLocation(cctx)
 	cancel()
 	if err != nil {
+		r.checked = false // ZAP may come back with another history
 		return err
 	}
-	if loc != r.st.Session {
-		if r.st.Session != "" {
-			log.Printf("ZAP session changed to %s; starting over in it", loc)
+	if !r.opened || loc != r.st.Session {
+		r.openSession(loc)
+	}
+	if !r.checked || time.Since(r.lastCheck) > 10*time.Minute {
+		if err := r.checkHistory(ctx); err != nil {
+			return fmt.Errorf("history: %w", err)
 		}
-		r.st.Session, r.st.LastID, r.st.AlertOffset = loc, 0, 0
-		r.mu.Lock()
-		r.hosts = map[string]hostMsg{}
-		r.mu.Unlock()
-	}
-	if err := r.sink.SetSession(loc); err != nil {
-		return err
+		r.careful = min(r.careful, r.st.LastID+perPoll) // it can have gone back
+		if !r.checked {
+			r.look.now()
+			r.list.now()
+			r.alerts.now()
+			r.loadLookups()
+		}
+		r.checked, r.lastCheck = true, time.Now()
 	}
 	errM := r.pollMessages(ctx)
+	if errM == nil {
+		r.alive()
+	}
 	errA := r.pollAlerts(ctx)
+	for _, err := range []error{errM, errA} {
+		if err != nil && !zapapi.Answered(err) {
+			r.checked = false
+		}
+	}
 	errO := r.pollOrigins(ctx)
 	r.saveState()
 	return errors.Join(errM, errA, errO)
 }
 
-// pollMessages walks history IDs upward. ZAP's history list leaves out some
-// message types, and IDs can have gaps, so a missing ID is skipped only when
-// a newer one is known to exist.
-func (r *Runner) pollMessages(ctx context.Context) error {
-	visible := -1
-	for n := 0; n < 1000 && ctx.Err() == nil; n++ {
-		id := r.st.LastID + 1
-		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		e, err := r.api.MessageHAR(cctx, id)
-		cancel()
-		switch {
-		case errors.Is(err, zapapi.ErrNotExist):
-			if visible < 0 {
-				cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				visible, err = r.api.LastVisibleID(cctx)
-				cancel()
-				if err != nil {
-					return err
-				}
-			}
-			if id < visible {
-				r.st.LastID = id // a gap
-				continue
-			}
-			return nil
-		case errors.Is(err, zapapi.ErrTooLarge):
-			log.Printf("message %d is larger than SIDECAR_MAX_HAR_MB; skipped", id)
-			r.st.LastID = id
-			continue
-		case err != nil:
-			return err
-		}
-		r.st.LastID = id
-		zid, typ := e.ZAP()
-		if typ == 0 || e.Response.Status == 0 {
-			continue // site-tree placeholders, not traffic
-		}
-		m, err := e.Message(r.c.MaxBody)
-		if err != nil {
-			log.Printf("message %d: %v", zid, err)
-			continue
-		}
-		m.ID = zid
-		r.messages++
-		r.mu.Lock()
-		r.hosts[m.Host()] = hostMsg{id: zid, url: m.URL.String()}
-		r.mu.Unlock()
-		// Before a large message, record that it was reached: if a detector
-		// exhausts memory on it, the restarted sidecar goes on with the next
-		// message instead of dying on this one again.
-		if len(m.RespBody) >= 128<<10 {
-			r.saveState()
-		}
-		r.set.Inspect(ctx, m, r.emit)
-	}
-	return nil
-}
-
-// pollAlerts adds KEV and EPSS context to ZAP's own alerts that name CVEs.
-func (r *Runner) pollAlerts(ctx context.Context) error {
-	if r.set.Enrich == nil || !r.set.Enrich.Ready() {
-		return nil // until the feeds are loaded; ZAP's alerts wait for them
-	}
-	for ctx.Err() == nil {
-		cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-		alerts, err := r.api.Alerts(cctx, r.st.AlertOffset, 200)
-		cancel()
-		if err != nil {
-			return err
-		}
-		for _, a := range alerts {
-			r.st.AlertOffset++
-			if a.PluginID == "-1" {
-				continue // added through the API, ours included
-			}
-			text := a.Description + "\n" + a.OtherInfo + "\n" + a.Reference
-			for k := range a.Tags {
-				text += "\n" + k
-			}
-			if len(enrich.CVEsIn(text)) == 0 {
-				continue
-			}
-			mid, _ := strconv.Atoi(a.MessageID)
-			za := enrich.ZAPAlert{ID: a.ID, PluginID: a.PluginID, Name: a.Name, URL: a.URL, Param: a.Param, Evidence: a.Evidence, MessageID: mid, Text: text}
-			r.set.Enrich.Alert(za, func(f detect.Finding) {
-				if u, err := urlHost(a.URL); err == nil {
-					f.Host = u
-				}
-				r.sink.Emit(f)
-			})
-		}
-		if len(alerts) < 200 {
-			return nil
-		}
-	}
-	return nil
-}
-
-func urlHost(raw string) (string, error) {
-	m := &detect.Message{}
-	u, err := parseURL(raw)
-	if err != nil {
-		return "", err
-	}
-	m.URL = u
-	return m.Host(), nil
-}
-
 // ------------------------------------------------------------- origins ---
-
-func inode(fi os.FileInfo) uint64 { return statIno(fi) }
 
 // pollOrigins reads new lines of the guard's origins log. The launcher
 // renames a full log to origins.jsonl.1 and starts a new one; the open file
@@ -562,29 +392,35 @@ func (r *Runner) pollOrigins(ctx context.Context) error {
 			}
 			return err
 		}
-		fi, _ := f.Stat()
-		if inode(fi) == r.st.OriginsInode && r.st.OriginsOff <= fi.Size() {
-			f.Seek(r.st.OriginsOff, io.SeekStart)
-		} else {
+		fi, err := f.Stat()
+		if err != nil {
+			f.Close()
+			return err
+		}
+		if inode(fi) != r.st.OriginsInode || r.st.OriginsOff > fi.Size() {
 			r.st.OriginsOff = 0
+		}
+		if _, err := f.Seek(r.st.OriginsOff, io.SeekStart); err != nil {
+			f.Close()
+			return err
 		}
 		r.st.OriginsInode = inode(fi)
 		r.origins, r.originsRd = f, bufio.NewReaderSize(f, 64<<10)
 	}
-	r.readOrigins(ctx)
-	// Rotated? Finish the old file, then open the new one next time.
-	if fi, err := os.Stat(p); err == nil {
-		if cur, _ := r.origins.Stat(); cur != nil && !os.SameFile(fi, cur) {
-			r.readOrigins(ctx)
-			r.origins.Close()
-			r.origins, r.st.OriginsInode, r.st.OriginsOff = nil, 0, 0
-		}
+	// A log that has another name by now is complete: this reads the rest of
+	// it, and the next poll the new one.
+	fi, err := os.Stat(p)
+	cur, _ := r.origins.Stat()
+	r.readOrigins()
+	if err == nil && cur != nil && !os.SameFile(fi, cur) {
+		r.origins.Close()
+		r.origins, r.st.OriginsInode, r.st.OriginsOff = nil, 0, 0
 	}
 	r.flushOrigins(ctx)
 	return nil
 }
 
-func (r *Runner) readOrigins(ctx context.Context) {
+func (r *Runner) readOrigins() {
 	for {
 		line, err := r.originsRd.ReadBytes('\n')
 		if err != nil {
@@ -600,9 +436,7 @@ func (r *Runner) readOrigins(ctx context.Context) {
 		if json.Unmarshal(line, &o) != nil || o.Host == "" {
 			continue
 		}
-		r.mu.Lock()
 		r.pending = append(r.pending, pendingOrigin{o: o, since: time.Now()})
-		r.mu.Unlock()
 	}
 }
 
@@ -610,33 +444,25 @@ func (r *Runner) readOrigins(ctx context.Context) {
 // to attach findings to. The guard logs before ZAP stores the message, so
 // records wait up to ten minutes.
 func (r *Runner) flushOrigins(ctx context.Context) {
-	r.mu.Lock()
-	var keep []pendingOrigin
-	var ready []struct {
-		o detect.Origin
-		h hostMsg
-	}
+	keep := r.pending[:0]
 	for _, p := range r.pending {
-		if h, ok := r.hosts[p.o.Key()]; ok {
-			ready = append(ready, struct {
-				o detect.Origin
-				h hostMsg
-			}{p.o, h})
-		} else if time.Since(p.since) < 10*time.Minute {
+		h, ok := r.hosts[p.o.Key()]
+		switch {
+		case ok:
+			for _, d := range r.set.Origin {
+				d.InspectOrigin(ctx, &p.o, h.id, h.url, func(f detect.Finding) {
+					f.MessageTime = h.at
+					r.sink.Emit(f)
+				})
+			}
+		case time.Since(p.since) < 10*time.Minute:
 			keep = append(keep, p)
 		}
 	}
 	if len(keep) > 10000 {
-		keep = keep[len(keep)-10000:]
+		keep = append([]pendingOrigin(nil), keep[len(keep)-10000:]...)
 	}
 	r.pending = keep
-	r.mu.Unlock()
-	for _, x := range ready {
-		o := x.o
-		for _, d := range r.set.Origin {
-			d.InspectOrigin(ctx, &o, x.h.id, x.h.url, r.sink.Emit)
-		}
-	}
 }
 
 // ------------------------------------------------------------- scan-har --
@@ -654,10 +480,13 @@ func ScanHAR(ctx context.Context, set *Set, path string, maxBody int, w io.Write
 	}
 	sink := NewSink("", "", 0, nil)
 	sink.stdout = json.NewEncoder(w)
-	sink.SetSession(path)
+	if err := sink.SetSession(path); err != nil {
+		return 0, err
+	}
+	var trouble repeated
 	if set.Enrich != nil {
 		if err := set.Enrich.Refresh(ctx); err != nil {
-			log.Printf("enrichment feeds: %v", err)
+			trouble.log("enrichment feeds: %s", oneLine(err))
 		}
 	}
 	n := 0
@@ -678,8 +507,8 @@ func ScanHAR(ctx context.Context, set *Set, path string, maxBody int, w io.Write
 		set.Inspect(ctx, m, func(f detect.Finding) {
 			sink.Emit(f)
 			if f.Detector == "tech" && set.Enrich != nil {
-				if err := set.Enrich.Component(ctx, f, sink.Emit); err != nil && !enrich.IsOffline(err) && !enrich.IsLimited(err) && !strings.Contains(err.Error(), "offline") {
-					log.Printf("enrichment: %v", err)
+				if err := set.Enrich.Component(ctx, f, sink.Emit); err != nil && !enrich.IsOffline(err) {
+					trouble.log("enrichment: %s", oneLine(err))
 				}
 			}
 		})

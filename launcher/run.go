@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -34,6 +35,8 @@ var jvmArgs = []string{
 	// Netty (network add-on) still uses sun.misc.Unsafe; JDK 24+ warns.
 	"--sun-misc-unsafe-memory-access=allow",
 }
+
+var launchGuard = StartGuard // the tests need to get at the guard that Run starts
 
 func apiURL(path string) string { return fmt.Sprintf("http://127.0.0.1:%d%s", ProxyPort, path) }
 
@@ -187,19 +190,24 @@ func Run(args []string) int {
 		logf("sharing the API key, the public root CA and the origins log in %s (for geophone-sidecar)", c.ShareDir)
 	}
 
+	var guardDown <-chan error // without a guard, never ready
 	if c.Guard {
-		g, err := StartGuard(c)
+		g, err := launchGuard(c)
 		if err != nil {
 			logf("egress guard: %v", err)
 			return 1
 		}
 		defer g.Close()
 		c.GuardAddr = g.Addr
+		guardDown = g.down
 		_, extra, _ := rootPool(c.TLSCAFile)
 		logf("egress guard on %s: origin certificates verified (system roots + %d from ZAP_TLS_CA_FILE), %d host rule(s) not verified (ZAP_TLS_SKIP_VERIFY), responses capped at %d MiB each and %d MiB in flight",
 			g.Addr, extra, len(c.SkipVerify), c.MaxResponseMB, c.MaxInflightMB)
 		if c.PublicOnly {
 			logf("egress guard: ZAP_EGRESS_PUBLIC_ONLY is set: connections to private, loopback and link-local addresses are refused")
+		}
+		if c.ReadOnly {
+			logf("egress guard: ZAP_EGRESS_READ_ONLY is set: requests other than GET and HEAD are refused")
 		}
 		// The guard's own buffers are small; keep the Go heap from growing
 		// into the room the JVM needs.
@@ -245,7 +253,7 @@ func Run(args []string) int {
 	zapArgs = append(zapArgs, sessionArgs(session)...)
 	zapArgs = append(zapArgs, c.ExtraArgs...)
 
-	cmd := exec.Command("java", append(javaArgs, zapArgs...)...)
+	cmd := exec.Command(javaCmd, append(javaArgs, zapArgs...)...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if err := cmd.Start(); err != nil {
 		logf("starting java: %v", err)
@@ -256,46 +264,71 @@ func Run(args []string) int {
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
 
-	// Delete the options file (it holds the API key) once ZAP has read it.
-	ready := make(chan struct{})
+	// What talks to ZAP runs in the background, so that a call ZAP doesn't
+	// answer can't hold up a stop. It ends with Run.
+	ctx, cancel := context.WithCancel(context.Background())
+	var background sync.WaitGroup
+	background.Add(1)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-		for ctx.Err() == nil {
-			rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
-			_, err := api.Get(rctx, "/JSON/core/view/version/")
-			rcancel()
-			if err == nil {
-				_ = os.Remove(propsPath)
-				close(ready)
-				return
-			}
-			time.Sleep(2 * time.Second)
+		defer background.Done()
+		if !waitReady(ctx, api) {
+			return
+		}
+		// The options file holds the API key; ZAP has read it.
+		_ = os.Remove(propsPath)
+		logf("ZAP is ready")
+		disableRules(ctx, api, c)
+		applyExclusions(ctx, api, c)
+		if session != "" && c.Rotate != "off" && ctx.Err() == nil {
+			pruneSessions(c, session)
+			rotateSessions(ctx, api, c, session)
 		}
 	}()
+	defer func() { cancel(); background.Wait() }()
+	select {
+	case err := <-exited:
+		return exitCode(err, "ZAP exited")
+	case sig := <-sigs:
+		cancel()
+		return stop(cmd, exited, api, c, fmt.Sprintf("received %v", sig))
+	case err := <-guardDown:
+		cancel()
+		logf("the egress guard ended (%v), and ZAP can't fetch anything without it", err)
+		stop(cmd, exited, api, c, "restart needed")
+		return 1
+	}
+}
 
-	select {
-	case err := <-exited:
-		return exitCode(err, "ZAP exited")
-	case <-ready:
-		logf("ZAP is ready")
-		disableRules(api, c)
-		applyExclusions(api, c)
-	case sig := <-sigs:
-		return stop(cmd, exited, api, c, sig)
-	}
-	rotCtx, stopRotation := context.WithCancel(context.Background())
-	defer stopRotation()
-	if session != "" && c.Rotate != "off" {
-		pruneSessions(c, session)
-		go rotateSessions(rotCtx, api, c, session)
-	}
-	select {
-	case err := <-exited:
-		return exitCode(err, "ZAP exited")
-	case sig := <-sigs:
-		stopRotation()
-		return stop(cmd, exited, api, c, sig)
+// How often waitReady asks, and after how long it says that it is waiting.
+var (
+	readyPoll   = 2 * time.Second
+	readyNotice = 5 * time.Minute
+)
+
+// waitReady waits until ZAP answers its API, however long that takes: on a
+// Raspberry Pi, or with a large session to open, it can be many minutes, and
+// what follows it (the passive rules to switch off, the pass-through
+// exclusions, the session rotation) is needed all the same. It returns false
+// when ctx ends first.
+func waitReady(ctx context.Context, api *API) bool {
+	notice := time.NewTimer(readyNotice)
+	defer notice.Stop()
+	poll := time.NewTicker(readyPoll)
+	defer poll.Stop()
+	for {
+		rctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, err := api.Get(rctx, "/JSON/core/view/version/")
+		cancel()
+		if err == nil {
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-notice.C:
+			logf("ZAP has not answered its API for %s; still waiting (%v)", readyNotice, err)
+		case <-poll.C:
+		}
 	}
 }
 
@@ -315,14 +348,14 @@ func writeShare(c *Config, ca *CAInfo) error {
 // applyExclusions keeps plain-HTTP requests to pass-through sites out of the
 // session (ZAP still forwards them). The list belongs to the session, so it
 // is applied at start and after every rotation.
-func applyExclusions(api *API, c *Config) {
+func applyExclusions(ctx context.Context, api *API, c *Config) {
 	if len(c.ExcludeURLs) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	have := map[string]bool{}
-	if body, err := api.Get(ctx, "/JSON/core/view/excludedFromProxy/"); err == nil {
+	if body, err := api.Get(actx, "/JSON/core/view/excludedFromProxy/"); err == nil {
 		var v struct {
 			List []string `json:"excludedFromProxy"`
 		}
@@ -337,7 +370,10 @@ func applyExclusions(api *API, c *Config) {
 		if have[re] {
 			continue
 		}
-		if _, err := api.GetQ(ctx, "/JSON/core/action/excludeFromProxy/", url.Values{"regex": {re}}); err != nil {
+		if _, err := api.GetQ(actx, "/JSON/core/action/excludeFromProxy/", url.Values{"regex": {re}}); err != nil {
+			if ctx.Err() != nil {
+				return // the launcher is stopping
+			}
 			logf("WARNING: could not exclude %s from recording: %v", re, err)
 			continue
 		}
@@ -356,10 +392,13 @@ func pruneSessions(c *Config, current string) {
 	}
 }
 
+// rotateEvery is how often rotateSessions looks whether the period changed.
+var rotateEvery = time.Minute
+
 // rotateSessions switches ZAP to the next period's session when the period
 // changes, then re-applies the exclusions and prunes old sessions.
 func rotateSessions(ctx context.Context, api *API, c *Config, current string) {
-	t := time.NewTicker(time.Minute)
+	t := time.NewTicker(rotateEvery)
 	defer t.Stop()
 	for {
 		select {
@@ -386,7 +425,7 @@ func rotateSessions(ctx context.Context, api *API, c *Config, current string) {
 			}
 			logf("session rotated: now %s", name)
 			current = name
-			applyExclusions(api, c)
+			applyExclusions(ctx, api, c)
 			pruneSessions(c, current)
 		}
 	}
@@ -396,7 +435,7 @@ func rotateSessions(ctx context.Context, api *API, c *Config, current string) {
 // every start, so a rule stays off whatever the saved settings say; rules not
 // listed are left as they are. A failure only costs noise, so it is logged
 // and ZAP keeps running.
-func disableRules(api *API, c *Config) {
+func disableRules(ctx context.Context, api *API, c *Config) {
 	if len(c.PscanOff) == 0 {
 		return
 	}
@@ -405,20 +444,28 @@ func disableRules(api *API, c *Config) {
 		ids[i] = fmt.Sprint(id)
 	}
 	list := strings.Join(ids, ",")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	actx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if _, err := api.Get(ctx, "/JSON/pscan/action/disableScanners/?ids="+list); err != nil {
-		logf("WARNING: could not disable passive rules %s: %v", list, err)
+	if _, err := api.Get(actx, "/JSON/pscan/action/disableScanners/?ids="+list); err != nil {
+		if ctx.Err() == nil {
+			logf("WARNING: could not disable passive rules %s: %v", list, err)
+		}
 		return
 	}
 	logf("passive rules disabled: %s", list)
 }
 
+// killAfter is how long ZAP gets after SIGTERM, before SIGKILL.
+var killAfter = 10 * time.Second
+
 // stop asks ZAP to shut down through its API, which saves state and closes
-// the session database cleanly, then falls back to signals.
-func stop(cmd *exec.Cmd, exited chan error, api *API, c *Config, sig os.Signal) int {
-	logf("received %v: asking ZAP to shut down (up to %ds)", sig, c.StopTimeout)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+// the session database cleanly, then falls back to signals. All of it takes
+// ZAP_STOP_TIMEOUT and killAfter at most: with the default, 55 s, which has to
+// stay below the stack's stop_grace_period (60 s).
+func stop(cmd *exec.Cmd, exited chan error, api *API, c *Config, why string) int {
+	logf("%s: asking ZAP to shut down (up to %ds)", why, c.StopTimeout)
+	timeout := time.After(time.Duration(c.StopTimeout) * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), min(10, time.Duration(c.StopTimeout))*time.Second)
 	_, err := api.Get(ctx, "/JSON/core/action/shutdown/")
 	cancel()
 	if err != nil {
@@ -428,14 +475,14 @@ func stop(cmd *exec.Cmd, exited chan error, api *API, c *Config, sig os.Signal) 
 	select {
 	case err := <-exited:
 		return exitCode(err, "ZAP stopped")
-	case <-time.After(time.Duration(c.StopTimeout) * time.Second):
+	case <-timeout:
 	}
 	logf("ZAP did not stop within %ds; sending SIGTERM", c.StopTimeout)
 	_ = cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case err := <-exited:
 		return exitCode(err, "ZAP stopped")
-	case <-time.After(10 * time.Second):
+	case <-time.After(killAfter):
 	}
 	logf("ZAP still running; killing it")
 	_ = cmd.Process.Kill()

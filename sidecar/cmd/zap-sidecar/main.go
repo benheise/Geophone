@@ -7,13 +7,16 @@
 //
 //	zap-sidecar [run]           follow ZAP (the default)
 //	zap-sidecar scan-har FILE   inspect a HAR file, print findings as JSON lines
-//	zap-sidecar healthcheck     exit 0 if the poll loop ran in the last 2 minutes
+//	zap-sidecar healthcheck     exit 0 if ZAP's history was read in the last 2 minutes
+//	                            (longer when SIDECAR_POLL_SECONDS is above 30)
 //	zap-sidecar version
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/signal"
@@ -29,8 +32,32 @@ import (
 
 var version = "dev"
 
-// heartbeat is touched after every poll; healthcheck reads its age.
+// heartbeat is touched when ZAP's history was read; healthcheck reads its age.
 func heartbeat() string { return filepath.Join(env("SIDECAR_DATA_DIR", "/data"), ".heartbeat") }
+
+func pollEvery() (time.Duration, error) {
+	n, err := envInt("SIDECAR_POLL_SECONDS", 3, 1, 300)
+	return time.Duration(n) * time.Second, err
+}
+
+func healthy() error {
+	poll, err := pollEvery()
+	if err != nil {
+		return err
+	}
+	limit := max(2*time.Minute, time.Minute+2*poll)
+	st, err := os.Stat(heartbeat())
+	if errors.Is(err, fs.ErrNotExist) {
+		return errors.New("ZAP's history has not been read since the start")
+	}
+	if err != nil {
+		return err
+	}
+	if age := time.Since(st.ModTime()); age > limit {
+		return fmt.Errorf("ZAP's history was last read %s ago", age.Round(time.Second))
+	}
+	return nil
+}
 
 func env(k, def string) string {
 	if v, ok := os.LookupEnv(k); ok {
@@ -77,11 +104,9 @@ func config() (*runner.Config, error) {
 	if c.Online, err = envBool("SIDECAR_ONLINE", true); err != nil {
 		return nil, err
 	}
-	poll, err := envInt("SIDECAR_POLL_SECONDS", 3, 1, 300)
-	if err != nil {
+	if c.Poll, err = pollEvery(); err != nil {
 		return nil, err
 	}
-	c.Poll = time.Duration(poll) * time.Second
 	body, err := envInt("SIDECAR_MAX_BODY_MB", 4, 1, 64)
 	if err != nil {
 		return nil, err
@@ -206,9 +231,8 @@ func main() {
 	case "version":
 		fmt.Println("zap-sidecar", version)
 	case "healthcheck":
-		st, err := os.Stat(heartbeat())
-		if err != nil || time.Since(st.ModTime()) > 2*time.Minute {
-			fmt.Fprintln(os.Stderr, "unhealthy: no poll in the last 2 minutes")
+		if err := healthy(); err != nil {
+			fmt.Fprintln(os.Stderr, "unhealthy:", err)
 			os.Exit(1)
 		}
 	case "scan-har":

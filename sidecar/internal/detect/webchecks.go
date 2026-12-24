@@ -13,21 +13,28 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"golang.org/x/net/publicsuffix"
+	"maps"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 // ---------------------------------------------------------------- JWT ----
 
-var jwtRe = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
+var jwtRe = mustLitRegexp(`\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
 
 var sensitiveClaims = regexp.MustCompile(`(?i)^(?:password|passwd|pwd|secret|client_secret|ssn|social_security|credit_?card|card_?number|cvv|private_?key)$`)
+
+// maxTokens is how many tokens of a message are looked at, and at most ten of
+// one header or text.
+const maxTokens = 50
 
 // JWTDetector inspects JSON Web Tokens wherever the browser saw them.
 type JWTDetector struct{}
@@ -45,7 +52,7 @@ func shortHash(s string) string {
 
 func (d JWTDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	type place struct{ where, text string }
-	places := []place{{"URL", m.URL.RawQuery}}
+	places := []place{{"URL", m.URL.EscapedPath() + "?" + m.URL.RawQuery}}
 	for _, v := range m.ReqHeader.Values("Authorization") {
 		places = append(places, place{"Authorization header", v})
 	}
@@ -56,15 +63,18 @@ func (d JWTDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		places = append(places, place{"Set-Cookie header", v})
 	}
 	if m.IsText() {
-		places = append(places, place{"response body", clip(m.RespBody)})
+		places = append(places, place{"response body", m.Text()})
 	}
 	seen := map[string]bool{}
 	for _, p := range places {
-		for _, tok := range jwtRe.FindAllString(p.text, 10) {
-			if seen[tok] {
+		n := 0
+		for _, tok := range jwtRe.FindAllString(p.text, -1) {
+			m.Hide(tok)
+			if seen[tok] || n == 10 || len(seen) == maxTokens {
 				continue
 			}
 			seen[tok] = true
+			n++
 			d.check(m, tok, p.where, emit)
 		}
 	}
@@ -83,15 +93,17 @@ func (d JWTDetector) check(m *Message, tok, where string, emit Emit) {
 		return
 	}
 	alg, _ := hdr["alg"].(string)
-	id := shortHash(tok)
 	var keys []string
 	for k := range claims {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	// A site issues such tokens again and again. One finding is enough for
+	// those of a kind: from one issuer, with one header and set of claims.
+	kind := shortHash(fmt.Sprintf("%q %q %q %q %s", alg, hdr["typ"], claims["iss"], keys, where))
 	evidence := fmt.Sprintf("header %s, claims: %s", string(hb), strings.Join(keys, ", "))
 	add := func(name string, risk Risk, desc, sol string, cwe int) {
-		f := Base(d.Name(), m, name+":"+id)
+		f := Base(d.Name(), m, name+":"+kind)
 		f.Name = name
 		f.Risk = risk
 		f.Confidence = ConfHigh
@@ -100,7 +112,7 @@ func (d JWTDetector) check(m *Message, tok, where string, emit Emit) {
 		f.Solution = sol
 		f.CWE = cwe
 		f.References = []string{"https://datatracker.ietf.org/doc/html/rfc8725"}
-		f.Data = map[string]any{"alg": alg, "where": where, "token_sha256_12": id}
+		f.Data = map[string]any{"alg": alg, "where": where, "token_sha256_12": shortHash(tok)}
 		emit(f)
 	}
 	if strings.EqualFold(alg, "none") {
@@ -119,15 +131,20 @@ func (d JWTDetector) check(m *Message, tok, where string, emit Emit) {
 	if where == "URL" {
 		add("JWT in URL", Medium, "A token travels in the URL, where it is kept in browser history, server and proxy logs and Referer headers", "Send tokens in the Authorization header or an HttpOnly cookie.", 598)
 	}
+	seen := m.Time
+	if seen.IsZero() {
+		seen = time.Now()
+	}
 	exp, hasExp := claims["exp"].(float64)
 	iat, hasIat := claims["iat"].(float64)
+	left := exp - float64(seen.Unix())
 	switch {
 	case !hasExp:
 		add("JWT Without Expiry", Low, "The token has no exp claim, so it stays valid until the key changes", "Issue short-lived tokens with exp, and refresh them.", 613)
 	case hasIat && exp-iat > 30*24*3600:
 		add("Long-Lived JWT", Low, fmt.Sprintf("The token is valid for %.0f days", (exp-iat)/86400), "Keep access tokens short-lived (minutes to hours).", 613)
-	case !hasIat && exp-float64(time.Now().Unix()) > 30*24*3600:
-		add("Long-Lived JWT", Low, fmt.Sprintf("The token stays valid for another %.0f days", (exp-float64(time.Now().Unix()))/86400), "Keep access tokens short-lived (minutes to hours).", 613)
+	case !hasIat && left > 30*24*3600:
+		add("Long-Lived JWT", Low, fmt.Sprintf("The token stays valid for another %.0f days", left/86400), "Keep access tokens short-lived (minutes to hours).", 613)
 	}
 	var sens []string
 	for _, k := range keys {
@@ -142,13 +159,20 @@ func (d JWTDetector) check(m *Message, tok, where string, emit Emit) {
 
 // -------------------------------------------------------------- OAuth ----
 
+// isOAuthCallback reports whether a query is an authorization server's
+// answer, which the browser takes to the application: with a code that the
+// application trades for tokens.
+func isOAuthCallback(q url.Values) bool {
+	return q.Has("code") && (q.Has("state") || q.Has("session_state") || q.Has("iss") || q.Has("scope"))
+}
+
 // OAuthDetector flags weak OAuth 2.0 / OpenID Connect authorization requests.
 type OAuthDetector struct{}
 
 func (OAuthDetector) Name() string { return "oauth" }
 
 func (d OAuthDetector) Inspect(_ context.Context, m *Message, emit Emit) {
-	q := m.URL.Query()
+	q := parseQuery(m.URL.RawQuery)
 	add := func(name string, risk Risk, key, desc, sol string, cwe int) {
 		f := Base(d.Name(), m, name+":"+key)
 		f.Name = name
@@ -161,6 +185,9 @@ func (d OAuthDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		emit(f)
 	}
 	for _, p := range []string{"access_token", "id_token", "refresh_token"} {
+		for _, v := range q[p] {
+			m.Hide(v)
+		}
 		if q.Get(p) != "" {
 			f := Base(d.Name(), m, "token-in-url:"+p+":"+m.URL.Path)
 			f.Name = "OAuth Token in URL Query"
@@ -213,7 +240,9 @@ type CORSDetector struct{}
 
 func (CORSDetector) Name() string { return "cors" }
 
-func siteOf(host string) string {
+// SiteOf returns the registrable domain a host name belongs to (example.co.uk
+// for a.b.example.co.uk), or the host itself when it has none.
+func SiteOf(host string) string {
 	h := strings.TrimSuffix(strings.ToLower(host), ".")
 	if net.ParseIP(h) != nil {
 		return h
@@ -251,7 +280,7 @@ func (d CORSDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	if err != nil || o.Host == "" || strings.EqualFold(o.Host, m.URL.Host) {
 		return
 	}
-	cross := siteOf(o.Hostname()) != siteOf(m.URL.Hostname())
+	cross := SiteOf(o.Hostname()) != SiteOf(m.URL.Hostname())
 	f.Key = "reflect:" + origin
 	f.Evidence = "Origin: " + origin + " -> Access-Control-Allow-Origin: " + acao
 	switch {
@@ -280,14 +309,20 @@ var (
 	bigipName = regexp.MustCompile(`^BIGipServer(.*)$`)
 )
 
-func swap16(p string) int {
-	n, _ := strconv.Atoi(p)
-	return int(uint16(n)>>8 | uint16(n)<<8)
-}
-
 // DecodeBigIP returns the pool member address hidden in a BIG-IP
 // persistence cookie, or "" if it is encrypted or not recognised.
 func DecodeBigIP(v string) string {
+	member := func(ip net.IP, port string, swapped bool) string {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil {
+			return ""
+		}
+		p := uint16(n)
+		if swapped {
+			p = p>>8 | p<<8
+		}
+		return net.JoinHostPort(ip.String(), strconv.Itoa(int(p)))
+	}
 	if m := bigipV4.FindStringSubmatch(v); m != nil {
 		n, err := strconv.ParseUint(m[1], 10, 32)
 		if err != nil {
@@ -295,21 +330,19 @@ func DecodeBigIP(v string) string {
 		}
 		b := make([]byte, 4)
 		binary.LittleEndian.PutUint32(b, uint32(n))
-		return net.JoinHostPort(net.IP(b).String(), strconv.Itoa(swap16(m[2])))
+		return member(b, m[2], true)
 	}
-	if m := bigipRD4.FindStringSubmatch(v); m != nil {
-		b, _ := hex.DecodeString(m[1])
-		port, _ := strconv.Atoi(m[2])
-		return net.JoinHostPort(net.IP(b).String(), strconv.Itoa(port))
-	}
-	if m := bigipV6.FindStringSubmatch(v); m != nil {
-		b, _ := hex.DecodeString(m[1])
-		return net.JoinHostPort(net.IP(b).String(), strconv.Itoa(swap16(m[2])))
-	}
-	if m := bigipRD6.FindStringSubmatch(v); m != nil {
-		b, _ := hex.DecodeString(m[1])
-		port, _ := strconv.Atoi(m[2])
-		return net.JoinHostPort(net.IP(b).String(), strconv.Itoa(port))
+	for _, c := range []struct {
+		re      *regexp.Regexp
+		swapped bool
+	}{{bigipRD4, false}, {bigipV6, true}, {bigipRD6, false}} {
+		if m := c.re.FindStringSubmatch(v); m != nil {
+			b, err := hex.DecodeString(m[1])
+			if err != nil {
+				return ""
+			}
+			return member(b, m[2], c.swapped)
+		}
 	}
 	return ""
 }
@@ -366,34 +399,44 @@ type ParamsDetector struct{}
 func (ParamsDetector) Name() string { return "params" }
 
 func (d ParamsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
-	vals := m.URL.Query()
+	query, form := parseQuery(m.URL.RawQuery), url.Values{}
 	if strings.HasPrefix(strings.ToLower(m.ReqHeader.Get("Content-Type")), "application/x-www-form-urlencoded") {
-		if form, err := url.ParseQuery(string(m.ReqBody)); err == nil {
-			for k, v := range form {
-				vals[k] = append(vals[k], v...)
-			}
-		}
+		form = parseQuery(string(m.ReqBody))
 	}
-	for name, vs := range vals {
+	all := maps.Clone(form)
+	maps.Copy(all, query)
+	if isOAuthCallback(all) || all.Has("grant_type") {
+		all.Del("code") // not one that a server runs
+	}
+	path := m.URL.Path
+	if len(path) > maxKey/2 {
+		path = path[:maxKey/2] + shortHash(path)
+	}
+	for _, name := range slices.Sorted(maps.Keys(all)) {
 		for _, c := range paramClasses {
 			if !c.re.MatchString(name) {
 				continue
 			}
-			val := ""
-			if len(vs) > 0 {
-				val = vs[0]
-			}
+			val := all.Get(name)
 			conf := ConfLow
 			if strings.Contains(val, "://") || strings.HasPrefix(val, "/") {
 				conf = ConfMedium
 			}
-			f := Base(d.Name(), m, c.class+":"+m.URL.Path+":"+name)
+			f := Base(d.Name(), m, c.class+":"+path+":"+name)
 			f.Name = "Parameter Worth Testing: " + c.class
 			f.Risk = Info
 			f.Confidence = conf
 			f.Param = name
-			f.Evidence = name + "=" + Truncate(val, 80)
-			f.Description = fmt.Sprintf("The parameter %q on %s is a common carrier for %s issues: %s. This is a lead for manual testing, not a vulnerability.", name, m.URL.Path, strings.ToLower(c.class), c.why)
+			what := "The parameter"
+			// It can be a URL with credentials, which are hard to tell when
+			// their end is cut off.
+			f.Evidence = name + "=" + Truncate((*Mask)(nil).clean(val, maxURL, true), 80)
+			if !query.Has(name) {
+				// What people type into forms is not copied: the message in
+				// ZAP has it, and a code can be one that signs them in.
+				what, f.Evidence = "The form field", name+"="
+			}
+			f.Description = fmt.Sprintf("%s %q on %s is a common carrier for %s issues: %s. This is a lead for manual testing, not a vulnerability.", what, name, Truncate(path, 300), strings.ToLower(c.class), c.why)
 			emit(f)
 		}
 	}

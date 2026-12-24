@@ -1,7 +1,7 @@
 [Unit]
 Description=Verify and install the newest Geophone images
 Wants=network-online.target
-After=network-online.target docker.service
+After=network-online.target docker.service time-sync.target
 Requires=docker.service
 # A failed run (verification, pre-check, or a rollback) is sent to NOTIFY_URL
 OnFailure=geophone-update-notify.service

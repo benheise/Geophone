@@ -2,8 +2,8 @@
 # Install Geophone with automatic updates on this machine, or put a Geophone
 # that already runs here (a Portainer stack, for example) under them.
 #
-#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/benheise/Geophone/main/deploy/install.sh)"
-#   sudo bash deploy/install.sh          # from a clone of the repository
+#   sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/benheise/Geophone/main/deploy/install.sh)" install.sh [options]
+#   sudo bash deploy/install.sh [options]          # from a clone of the repository
 #
 # What it does, asking before it installs a package or replaces a container:
 #   1. checks the machine and installs what is missing: curl, jq, Docker's
@@ -21,8 +21,9 @@
 #   5. installs the nightly update timer
 #
 # Safe to run again: it refreshes the scripts, the compose file and the units,
-# and keeps .env, the override file and the volumes. A run is a deliberate
-# act, so it installs the newest build without the wait.
+# and keeps .env, the override file and the volumes. A compose file that the
+# proxy doesn't work with here is replaced by the old one. A run is a
+# deliberate act, so it installs the newest build without the wait.
 #
 # options:
 #   --listen ADDR       IPv4 address to publish the proxy on (new installs;
@@ -31,6 +32,7 @@
 #   --soak-hours N      install a build only N hours after first seeing it (default 48)
 #   --update-time HH:MM when the nightly check runs (default 05:30)
 #   --notify URL        ntfy-style URL that hears about updates and failures
+#                       (this machine's name and the builds, not the sites)
 #   --healthcheck URL   dead-man's switch pinged after each run
 #   --no-timer          do not install the timer
 #   --repo OWNER/REPO   a fork, spelled as GitHub spells it
@@ -46,6 +48,8 @@ COSIGN_SHA256_amd64=318a99ade4156a0c4113aa983b46c0a0830fa7896a096c63121ee47b610a
 COSIGN_SHA256_arm64=bbb2ebc765f483cf9fac42da8763dddc2b55b350ee12ea0c44a520a6d6d52334
 
 REPO="" DIR=/opt/geophone YES=0 TIMER=1 LISTEN="" SOAK="" UPDATE_TIME="" NOTIFY="" HCURL="" NO_SIDECAR=0
+# bash -c takes the word after the script for $0, also when it is an option
+case "$0" in --* | -y | -h) set -- "$0" "$@" ;; esac
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) REPO=${2:?--repo needs a value}; shift 2 ;;
@@ -58,7 +62,10 @@ while [ $# -gt 0 ]; do
     --no-sidecar) NO_SIDECAR=1; shift ;;
     --no-timer) TIMER=0; shift ;;
     --yes | -y) YES=1; shift ;;
-    -h | --help) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
+    -h | --help)
+      { if [ -n "${BASH_EXECUTION_STRING:-}" ]; then printf '%s\n' "$BASH_EXECUTION_STRING"; else cat "$0"; fi; } |
+        sed -n '2,/^set -euo/p' | sed '$d; s/^# \{0,1\}//'
+      exit 0 ;;
     *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
   esac
 done
@@ -94,10 +101,19 @@ is_ipv4() { local o; [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9
 [ -z "$SOAK" ] || [[ "$SOAK" =~ ^[0-9]+$ ]] || die "--soak-hours takes a whole number of hours."
 [ -z "$UPDATE_TIME" ] || [[ "$UPDATE_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "--update-time takes HH:MM (24-hour)."
 for u in "$NOTIFY" "$HCURL"; do
-  [ -z "$u" ] || [[ "$u" =~ ^https?://[^[:space:]]+$ ]] || die "--notify and --healthcheck take an http(s) URL."
+  [ -z "$u" ] || [[ "$u" =~ ^https?://[^[:space:]$]+$ ]] || die "--notify and --healthcheck take an http(s) URL (write \$ as %24)."
 done
 ENVF=$DIR/.env
-getval() { { sed -n "s/^$1=//p" "$ENVF" 2>/dev/null || true; } | tail -1; }
+getval() { # key; reads .env as compose and update.sh do
+  local v
+  v=$({ sed -n "s/^$1=//p" "$ENVF" 2>/dev/null || true; } | tail -1); v=${v%$'\r'}
+  case "$v" in
+    \"*\"*) v=${v#\"}; v=${v%%\"*} ;;
+    \'*\'*) v=${v#\'}; v=${v%%\'*} ;;
+    *) v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"} ;;
+  esac
+  printf '%s' "$v"
+}
 putval() { # key value
   { awk -v k="$1=" 'index($0, k) != 1' "$ENVF" >"$ENVF.tmp" && printf '%s=%s\n' "$1" "$2" >>"$ENVF.tmp" &&
     chmod 600 "$ENVF.tmp" && mv "$ENVF.tmp" "$ENVF"; } || die "could not write $ENVF (disk full?)"
@@ -194,12 +210,6 @@ else
   done
   ok "taken from commit ${rev:0:12}, named by the signed image"
 fi
-install -d -m 0755 "$DIR"
-[ -e "$ENVF" ] || install -m 0600 /dev/null "$ENVF"
-install -m 0755 "$TMPD/deploy/update.sh" "$TMPD/scripts/verify-image.sh" "$DIR/"
-# What update.sh compares a new build's files with
-(cd "$TMPD" && sha256sum deploy/update.sh scripts/verify-image.sh deploy/portainer-stack.yml) >"$DIR/.installed"
-
 # The compose file is the Portainer stack with the images, port and network
 # range read from .env, so there is one definition to maintain.
 {
@@ -219,12 +229,18 @@ install -m 0755 "$TMPD/deploy/update.sh" "$TMPD/scripts/verify-image.sh" "$DIR/"
 grep -q '^    profiles: \[sidecar\]' "$TMPD/docker-compose.yml" &&
   [ "$(grep -cE '^ +[^#]*\$\{GEOPHONE_(IMAGE|SIDECAR_IMAGE|PORT|SUBNET):' "$TMPD/docker-compose.yml")" = 4 ] ||
   die "portainer-stack.yml no longer has the four lines this installer fills in."
-install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
-base=$(cd "$TMPD" && GEOPHONE_IMAGE=x docker compose -f docker-compose.yml --profile sidecar config --format json)
-ok "docker-compose.yml, update.sh, verify-image.sh"
+base=$(cd "$TMPD" && GEOPHONE_IMAGE=x docker compose -f docker-compose.yml --profile sidecar config --format json) || die "docker compose does not accept the compose file (above)."
+install -d -m 0755 "$DIR"
+[ -e "$ENVF" ] || install -m 0600 /dev/null "$ENVF"
 
 # ---- what runs here now ----
 OVERRIDE=$DIR/docker-compose.override.yml
+wait_for_run() { # until no run of update.sh, the nightly one for example, is under way
+  if [ ! -e "$DIR/.update.lock" ] || flock -n "$DIR/.update.lock" true; then return; fi
+  note "waiting for the update that is running now"
+  flock -w 1800 "$DIR/.update.lock" true || die "an update is still running in $DIR. Try again later."
+}
+wait_for_run
 if { docker inspect zap-replaced || docker inspect zap-sidecar-replaced; } >/dev/null 2>&1 &&
    ! grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null; then
   warn "an earlier run was cut short while it replaced the containers"
@@ -237,6 +253,29 @@ if docker inspect zap >/dev/null 2>&1; then
 elif [ -e "$DIR/.state" ]; then
   OLD=ours   # installed before, container removed since
 fi
+installed() { grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null; }
+# update.sh writes and removes this mark: the build here has yet to work with
+# the files as they are now. The nightly runs then try again, and fail.
+unproven() { grep -q '^UNPROVEN=.' "$DIR/.state" 2>/dev/null; }
+KEPT=$DIR/docker-compose.yml.previous   # the last one that worked, until the new one does
+if [ "$OLD" = ours ] && [ -e "$DIR/docker-compose.yml" ]; then
+  new=(-f "$TMPD/docker-compose.yml")
+  [ ! -e "$OVERRIDE" ] || new+=(-f "$OVERRIDE")
+  GEOPHONE_IMAGE=x docker compose --project-directory "$DIR" --env-file "$ENVF" "${new[@]}" config -q ||
+    die "this version's compose file does not go with $OVERRIDE and $ENVF (above). Nothing was changed."
+  # After a run of this script that was cut short, the file in use may be the
+  # one that doesn't work, and the one kept then is still the last that did
+  if [ ! -e "$KEPT" ] || ! unproven; then
+    cp -p "$DIR/docker-compose.yml" "$KEPT.new"
+    mv -f "$KEPT.new" "$KEPT"
+  fi
+  if installed && ! unproven; then echo "UNPROVEN=1" >>"$DIR/.state"; fi
+fi
+install -m 0755 "$TMPD/deploy/update.sh" "$TMPD/scripts/verify-image.sh" "$DIR/"
+install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
+# What update.sh compares a new build's files with
+(cd "$TMPD" && sha256sum "${files[@]}") >"$DIR/.installed"
+ok "docker-compose.yml, update.sh, verify-image.sh"
 OLD_SIDE=0
 if [ "$OLD" = other ] && docker inspect zap-sidecar >/dev/null 2>&1; then OLD_SIDE=1; fi
 if [ "$NO_SIDECAR" = 1 ] || { [ "$OLD" = other ] && [ "$OLD_SIDE" = 0 ]; }; then putval GEOPHONE_SIDECAR 0; fi
@@ -327,7 +366,10 @@ case "$OLD" in
     [ "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' zap)" != geophone ] || project=geophone-auto
     putval GEOPHONE_PROJECT "$project"
     rm -f "$DIR/.state"   # from an installation these containers have replaced
-    REPLACES_BUILT=$(date -d "$(docker image inspect -f '{{.Created}}' "$(docker inspect -f '{{.Image}}' zap)" 2>/dev/null)" +%s 2>/dev/null || true)
+    # Its build time, so that it isn't replaced by an older one (update.sh)
+    created=$(docker image inspect -f '{{.Created}}' "$(docker inspect -f '{{.Image}}' zap)" 2>/dev/null) || created=""
+    REPLACES_BUILT=""
+    [ -z "$created" ] || REPLACES_BUILT=$(date -d "$created" +%s 2>/dev/null) || REPLACES_BUILT=""
     export REPLACES_BUILT
     port=$(docker inspect zap | jq -r '[.[0].HostConfig.PortBindings // {} | to_entries[] | .key as $k | .value[]?
       | (if (.HostIp // "") == "" then "" elif (.HostIp | contains(":")) then "[\(.HostIp)]:" else "\(.HostIp):" end) + "\(.HostPort):\($k | sub("/tcp$"; ""))"] | .[]')
@@ -336,7 +378,7 @@ case "$OLD" in
     {
       echo "# This machine's settings, taken over from the containers that ran here"
       echo "# before. Compose reads this after docker-compose.yml; updates and the"
-      echo "# installer leave it alone. After a change: cd $DIR && docker compose up -d"
+      echo "# installer leave it alone. After a change: $DIR/update.sh --apply"
       echo "services:"
       carry zap zap
       if [ "$SIDECAR" = 1 ]; then carry zap-sidecar sidecar; fi
@@ -346,11 +388,11 @@ case "$OLD" in
         while read -r key name; do printf '  %s: {external: true, name: "%s"}\n' "$key" "$name"; done <<<"$vols"
       fi
     } >"$TMPD/override.yml"
-    install -m 0600 "$TMPD/override.yml" "$OVERRIDE"
-    (cd "$DIR" && GEOPHONE_IMAGE=x docker compose config -q) || { mv "$OVERRIDE" "$OVERRIDE.failed"; die "the settings of the running container did not carry over cleanly; see $OVERRIDE.failed. The container was not touched."; }
+    (cd "$DIR" && GEOPHONE_IMAGE=x docker compose -f docker-compose.yml -f "$TMPD/override.yml" config -q) ||
+      { install -m 0600 "$TMPD/override.yml" "$OVERRIDE.failed"; die "the settings of the running container did not carry over cleanly; see $OVERRIDE.failed. The container was not touched."; }
     ok "port $port and volumes: $(volumes_of zap | awk '{print $2}' | sort -u | paste -sd' ')"
-    ok "settings written to $OVERRIDE:"
-    sed -n '/^services:/,$p' "$OVERRIDE" | sed -E 's/^( +ZAP_API_KEY: ).*/\1(not shown)/; s/^/       /'
+    ok "settings for $OVERRIDE:"
+    sed -n '/^services:/,$p' "$TMPD/override.yml" | sed -E 's/^( +ZAP_API_KEY: ).*/\1(not shown)/; s/^/       /'
     ;;
   none)
     step "New installation"
@@ -366,7 +408,7 @@ case "$OLD" in
       {
         echo "# This machine's settings. Compose reads this after docker-compose.yml, whose"
         echo "# comments explain each one; updates and the installer leave it alone."
-        echo "# After a change: cd $DIR && docker compose up -d"
+        echo "# After a change: $DIR/update.sh --apply"
         echo "services:"
         echo "  zap:"
         echo "    environment:"
@@ -386,11 +428,38 @@ putval GEOPHONE_REPO "$REPO"
 [ -z "$HCURL" ] || putval HEALTHCHECK_URL "$HCURL"
 
 # ---- start ----
-step "Verifying the newest images and starting them (a few minutes)"
 export GEOPHONE_DIR=$DIR MIN_RELEASE_AGE_HOURS=0
+updater() { # fails when update.sh does (pipefail)
+  wait_for_run
+  "$DIR/update.sh" "$@" 2>&1 | sed 's/^/       /'
+}
+if [ "$OLD" = ours ] && installed; then
+  step "Starting the build that runs here with the new files"
+  was=$(docker inspect -f '{{.State.Health.Status}}' zap 2>/dev/null) || was=missing
+  if updater --apply; then
+    :
+  elif [ -e "$KEPT" ] && ! cmp -s "$KEPT" "$DIR/docker-compose.yml"; then
+    note "trying it with the docker-compose.yml from before"
+    cp -p "$KEPT" "$DIR/docker-compose.yml"
+    if updater --apply; then
+      rm -f "$KEPT"
+      die "it does not work with this version's docker-compose.yml. The previous one is back, and works."
+    elif [ "$was" = healthy ]; then
+      rm -f "$KEPT"
+      die "it works neither with this version's docker-compose.yml nor with the previous one, which is back. See $OVERRIDE and $ENVF, and the messages above."
+    fi
+    warn "that isn't it, and it was $was before, too; going on to the newest build"
+    install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
+  elif [ "$was" = healthy ]; then
+    die "it does not work with this machine's settings as they are now, $OVERRIDE and $ENVF (above)."
+  else
+    warn "but it was $was before, too; going on to the newest build"
+  fi
+fi
+step "Verifying the newest images and starting them (a few minutes)"
 if [ "$OLD" = other ]; then
-  # Verify and pull while the old proxy still runs, to keep the gap short
-  "$DIR/update.sh" --pull 2>&1 | sed 's/^/       /' || { mv "$OVERRIDE" "$OVERRIDE.failed"; die "the newest images did not verify. The running container was not touched."; }
+  # Verify and download while the old proxy still runs, to keep the gap short
+  updater --pull || die "the newest images were not verified and downloaded (above). The running container was not touched."
   # From here until the new ones pass, any exit puts the old containers back
   SWITCHING=1
   for c in zap-sidecar zap; do
@@ -399,13 +468,17 @@ if [ "$OLD" = other ]; then
     docker stop -t 60 "$c" >/dev/null
     docker rename "$c" "$c-replaced"
   done
+  # Only now: after a power cut, the containers under their new names tell the
+  # next run to undo this first. A run cut short before that left nothing behind
+  install -m 0600 "$TMPD/override.yml" "$OVERRIDE"
 fi
-"$DIR/update.sh" 2>&1 | sed 's/^/       /' || die "the update did not go through (above)."
+updater || die "the update did not go through (above)."
 # update.sh also ends well when it had nothing to do or another run held its lock
-grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null || die "update.sh installed nothing (above). Run this again in a few minutes."
+installed || die "update.sh installed nothing (above). Run this again in a few minutes."
+! unproven || die "Geophone $(getval GEOPHONE_VERSION) does not work here (above)."
 [ "$(docker inspect -f '{{.Config.Image}}' zap 2>/dev/null)" = "$(getval GEOPHONE_IMAGE)" ] || die "the zap container does not run the image that was just installed. See: docker ps -a"
 SWITCHING=0
-if [ "$OLD" = ours ]; then (cd "$DIR" && docker compose up -d >/dev/null 2>&1) || warn "docker compose up failed in $DIR"; fi
+rm -f "$KEPT"
 docker rm zap-replaced zap-sidecar-replaced >/dev/null 2>&1 || true
 ok "Geophone $(getval GEOPHONE_VERSION) is running"
 
@@ -415,9 +488,14 @@ if [ "$TIMER" = 1 ] && [ -d /run/systemd/system ]; then
   for f in geophone-update.service geophone-update-notify.service geophone-update.timer; do
     sed "s#/opt/geophone#$DIR#g" "$TMPD/deploy/$f" >"/etc/systemd/system/$f"
   done
+  # The empty OnCalendar= drops every time set before, OnBootSec= included. The
+  # first version of this script didn't put that back.
+  conf=/etc/systemd/system/geophone-update.timer.d/time.conf
   if [ -n "$UPDATE_TIME" ]; then
-    install -d /etc/systemd/system/geophone-update.timer.d
-    printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s\n' "$UPDATE_TIME" >/etc/systemd/system/geophone-update.timer.d/time.conf
+    install -d "${conf%/*}"
+    printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s\nOnBootSec=2min\n' "$UPDATE_TIME" >"$conf"
+  elif [ -e "$conf" ] && ! grep -q '^OnBootSec=' "$conf"; then
+    echo "OnBootSec=2min" >>"$conf"
   fi
   systemctl daemon-reload
   systemctl enable --now geophone-update.timer >/dev/null 2>&1 || die "could not enable geophone-update.timer."

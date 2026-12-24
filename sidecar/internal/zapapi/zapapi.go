@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,15 +29,43 @@ import (
 // ErrNotExist is ZAP's "does_not_exist" answer.
 var ErrNotExist = errors.New("does not exist")
 
+// ErrTooLarge means the answer exceeded the configured maximum.
+var ErrTooLarge = errors.New("response larger than SIDECAR_MAX_HAR_MB")
+
+// APIError is any other error ZAP answered with.
+type APIError struct {
+	Path    string
+	Code    string // ZAP's error code, or "HTTP 500" for an answer that has none
+	Message string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("ZAP API %s: %s (%s)", e.Path, e.Code, e.Message)
+}
+
+// Answered reports whether err is something ZAP said about the request, so
+// that asking the same again is unlikely to help. Any other error means the
+// request did not get through.
+func Answered(err error) bool {
+	var ae *APIError
+	return errors.Is(err, ErrNotExist) || errors.Is(err, ErrTooLarge) || errors.As(err, &ae)
+}
+
 type Client struct {
 	addr    string // host:port dialled for https://zap/
 	keyFile string
 	caFile  string
 	maxResp int64
 
+	// MaxString cuts each string of a fetched message (its body is one)
+	// after this many characters, and its lists (keep). 0: strings are not cut.
+	MaxString int
+
 	mu   sync.Mutex
 	key  string
 	http *http.Client
+	// keyRaw and caRaw are the files as loaded.
+	keyRaw, caRaw []byte
 }
 
 // New makes a client that dials addr (e.g. "zap:8090") for the API.
@@ -45,7 +74,8 @@ func New(addr, keyFile, caFile string, maxResponse int64) *Client {
 }
 
 // load reads the key and CA from the share directory. They change when the
-// launcher regenerates them, so a refused request reloads them.
+// launcher regenerates them, so a request that is refused looks at them again
+// (reload).
 func (c *Client) load() error {
 	key, err := os.ReadFile(c.keyFile)
 	if err != nil {
@@ -76,9 +106,25 @@ func (c *Client) load() error {
 		c.http.CloseIdleConnections()
 	}
 	c.key = strings.TrimSpace(string(key))
-	c.http = &http.Client{Transport: tr, Timeout: 120 * time.Second}
+	c.keyRaw, c.caRaw = key, pem
+	// Callers bound each request with a context; this is only a backstop.
+	c.http = &http.Client{Transport: tr, Timeout: 15 * time.Minute}
 	c.mu.Unlock()
 	return nil
+}
+
+// reload loads the key and CA again if either file has changed, and reports
+// whether it did.
+func (c *Client) reload() bool {
+	key, err1 := os.ReadFile(c.keyFile)
+	pem, err2 := os.ReadFile(c.caFile)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	c.mu.Lock()
+	same := bytes.Equal(key, c.keyRaw) && bytes.Equal(pem, c.caRaw)
+	c.mu.Unlock()
+	return !same && c.load() == nil
 }
 
 func (c *Client) client() (*http.Client, string, error) {
@@ -94,70 +140,85 @@ func (c *Client) client() (*http.Client, string, error) {
 	return h, k, nil
 }
 
-func (c *Client) do(ctx context.Context, method, path string, form url.Values) ([]byte, error) {
-	for attempt := 0; ; attempt++ {
-		h, key, err := c.client()
-		if err != nil {
-			return nil, err
-		}
-		var body io.Reader
-		u := "https://zap" + path
-		if method == http.MethodGet && len(form) > 0 {
-			u += "?" + form.Encode()
-		} else if len(form) > 0 {
-			body = strings.NewReader(form.Encode())
-		}
-		req, err := http.NewRequestWithContext(ctx, method, u, body)
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("X-ZAP-API-Key", key)
-		if body != nil {
-			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		}
-		resp, err := h.Do(req)
-		if err != nil {
-			var uerr x509.UnknownAuthorityError
-			if attempt == 0 && errors.As(err, &uerr) {
-				if c.load() == nil {
-					continue // the launcher made a new CA
-				}
-			}
-			return nil, err
-		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, c.maxResp+1))
-		resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		if int64(len(b)) > c.maxResp {
-			return nil, ErrTooLarge
-		}
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || bytes.Contains(b, []byte(`"bad_api_key"`))) && attempt == 0 {
-			if c.load() == nil {
-				continue // the key may have been regenerated
-			}
-		}
-		if bytes.HasPrefix(b, []byte(`{"code":`)) {
-			var e struct{ Code, Message string }
-			json.Unmarshal(b, &e)
-			if e.Code == "does_not_exist" {
-				return nil, ErrNotExist
-			}
-			return nil, fmt.Errorf("ZAP API %s: %s (%s)", path, e.Code, e.Message)
-		}
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("ZAP API %s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(b[:min(len(b), 200)])))
-		}
-		return b, nil
+// do sends a request and returns what k says of ZAP's answer. When it fails in
+// a way a new key or CA explains, and the launcher has written one, it is sent
+// once more. ZAP does not say that a key is wrong: it closes the connection.
+func (c *Client) do(ctx context.Context, method, path string, form url.Values, k keep) ([]byte, error) {
+	b, err := c.once(ctx, method, path, form, k)
+	if err == nil || ctx.Err() != nil {
+		return b, err
 	}
+	var ae *APIError
+	if refused := errors.As(err, &ae) && (ae.Code == "bad_api_key" || ae.Code == "HTTP 401" || ae.Code == "HTTP 403"); refused || !Answered(err) {
+		if c.reload() {
+			return c.once(ctx, method, path, form, k)
+		}
+	}
+	return b, err
 }
 
-// ErrTooLarge means the answer exceeded the configured maximum.
-var ErrTooLarge = errors.New("response larger than SIDECAR_MAX_HAR_MB")
+// send makes the request and returns the response, whose body the caller
+// closes.
+func (c *Client) send(ctx context.Context, method, path string, form url.Values) (*http.Response, error) {
+	h, key, err := c.client()
+	if err != nil {
+		return nil, err
+	}
+	var body io.Reader
+	u := "https://zap" + path
+	if method == http.MethodGet && len(form) > 0 {
+		u += "?" + form.Encode()
+	} else if len(form) > 0 {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, u, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-ZAP-API-Key", key)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	return h.Do(req)
+}
+
+func (c *Client) once(ctx context.Context, method, path string, form url.Values, k keep) ([]byte, error) {
+	resp, err := c.send(ctx, method, path, form)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.ContentLength > c.maxResp {
+		return nil, ErrTooLarge
+	}
+	b, err := readJSON(resp.Body, resp.ContentLength, c.maxResp, k)
+	if err != nil {
+		return nil, err
+	}
+	return b, answer(path, resp.StatusCode, b)
+}
+
+// answer returns the error in ZAP's answer, if it is one.
+func answer(path string, status int, b []byte) error {
+	if bytes.HasPrefix(b, []byte(`{"code":`)) {
+		var e struct{ Code, Message string }
+		if json.Unmarshal(b, &e) == nil {
+			if e.Code == "does_not_exist" {
+				return ErrNotExist
+			}
+			return &APIError{Path: path, Code: e.Code, Message: e.Message}
+		}
+	}
+	if status != http.StatusOK {
+		return &APIError{Path: path, Code: "HTTP " + strconv.Itoa(status), Message: strings.TrimSpace(string(b[:min(len(b), 200)]))}
+	}
+	return nil
+}
 
 func (c *Client) view(ctx context.Context, path string, q url.Values, out any) error {
-	b, err := c.do(ctx, http.MethodGet, path, q)
+	// Nothing the sidecar reads through a view is this long; an alert's text
+	// can quote a page.
+	b, err := c.do(ctx, http.MethodGet, path, q, keep{chars: 1 << 20})
 	if err != nil {
 		return err
 	}
@@ -179,7 +240,10 @@ func (c *Client) SessionLocation(ctx context.Context) (string, error) {
 }
 
 // LastVisibleID is the ID of the newest message in ZAP's history list
-// (which leaves out some message types, so newer IDs can exist).
+// (which leaves out some message types, so newer IDs can exist). ZAP reads
+// every message of the session, bodies included, once to count them and once
+// to find the last: seconds for a week of browsing, and more on a Raspberry
+// Pi. Ask rarely, and give it time.
 func (c *Client) LastVisibleID(ctx context.Context) (int, error) {
 	var n struct {
 		N string `json:"numberOfMessages"`
@@ -187,8 +251,7 @@ func (c *Client) LastVisibleID(ctx context.Context) (int, error) {
 	if err := c.view(ctx, "/JSON/core/view/numberOfMessages/", nil, &n); err != nil {
 		return 0, err
 	}
-	count, _ := strconv.Atoi(n.N)
-	if count == 0 {
+	if n.N == "0" {
 		return 0, nil
 	}
 	var v struct {
@@ -197,8 +260,8 @@ func (c *Client) LastVisibleID(ctx context.Context) (int, error) {
 		} `json:"messages"`
 	}
 	// Only the ID is needed, but the view returns whole messages; asking for
-	// one keeps it small.
-	if err := c.view(ctx, "/JSON/core/view/messages/", url.Values{"start": {strconv.Itoa(count - 1)}, "count": {"1"}}, &v); err != nil {
+	// one keeps it small. ZAP counts them from 1.
+	if err := c.view(ctx, "/JSON/core/view/messages/", url.Values{"start": {n.N}, "count": {"1"}}, &v); err != nil {
 		return 0, err
 	}
 	if len(v.Messages) == 0 {
@@ -207,9 +270,58 @@ func (c *Client) LastVisibleID(ctx context.Context) (int, error) {
 	return strconv.Atoi(v.Messages[0].ID)
 }
 
+const messageHAR = "/OTHER/core/other/messageHar/"
+
+// maxItems is how many elements of a list in a message are kept: headers,
+// and parameters of an address or a form.
+const maxItems = 5000
+
+// Exists reports whether ZAP has a message with this ID.
+func (c *Client) Exists(ctx context.Context, id int) (bool, error) {
+	_, err := c.beginning(ctx, id)
+	if errors.Is(err, ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+var startedRe = regexp.MustCompile(`"startedDateTime"\s*:\s*"([^"]*)"`)
+
+// MessageTime returns when a message was sent, which with its ID identifies
+// it.
+func (c *Client) MessageTime(ctx context.Context, id int) (time.Time, error) {
+	b, err := c.beginning(ctx, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	m := startedRe.FindSubmatch(b)
+	if m == nil {
+		return time.Time{}, &APIError{Path: messageHAR, Code: "no_time", Message: "the answer doesn't begin with the message's time"}
+	}
+	return har.ParseTime(string(m[1])), nil
+}
+
+// beginning returns the first kilobyte of a message as MessageHAR has it. For
+// ZAP it is one indexed lookup.
+func (c *Client) beginning(ctx context.Context, id int) ([]byte, error) {
+	resp, err := c.send(ctx, http.MethodGet, messageHAR, url.Values{"id": {strconv.Itoa(id)}})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
+	if err != nil {
+		return nil, err
+	}
+	// The connection can be used again only when the answer is read to its
+	// end, which for most messages takes less than a new one.
+	io.CopyN(io.Discard, resp.Body, 256<<10)
+	return b, answer(messageHAR, resp.StatusCode, b)
+}
+
 // MessageHAR fetches one message as a HAR entry.
 func (c *Client) MessageHAR(ctx context.Context, id int) (*har.Entry, error) {
-	b, err := c.do(ctx, http.MethodGet, "/OTHER/core/other/messageHar/", url.Values{"id": {strconv.Itoa(id)}})
+	b, err := c.do(ctx, http.MethodGet, messageHAR, url.Values{"id": {strconv.Itoa(id)}}, keep{c.MaxString, maxItems})
 	if err != nil {
 		return nil, err
 	}
@@ -273,7 +385,7 @@ func (c *Client) AddAlert(ctx context.Context, a NewAlert) (string, error) {
 		"cweId":        {strconv.Itoa(a.CWE)},
 		"wascId":       {strconv.Itoa(a.WASC)},
 	}
-	b, err := c.do(ctx, http.MethodPost, "/JSON/alert/action/addAlert/", f)
+	b, err := c.do(ctx, http.MethodPost, "/JSON/alert/action/addAlert/", f, keep{})
 	if err != nil {
 		return "", err
 	}
