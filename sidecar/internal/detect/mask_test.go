@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"regexp/syntax"
 	"runtime"
 	"strings"
 	"testing"
@@ -171,6 +172,14 @@ func TestMaskFindsAll(t *testing.T) {
 }
 
 func TestMaskByName(t *testing.T) {
+	// Go has a faster way for expressions of up to 500 instructions
+	re, err := syntax.Parse(credentialRe.String(), syntax.Perl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prog, err := syntax.Compile(re.Simplify()); err != nil || len(prog.Inst) > 500 {
+		t.Errorf("the expression has %d instructions, %v", len(prog.Inst), err)
+	}
 	var none *Mask
 	for in, want := range map[string]string{
 		"script https://a.test/x.js?v=3&sid=Zq8Rk2 and more":                   "script https://a.test/x.js?v=3&sid=[redacted] and more",

@@ -28,11 +28,11 @@ const spare = 64
 
 // credentialRe matches the names of URL parameters whose value is a
 // credential, whatever it looks like. Not every token is one: page_token is
-// not.
+// not. All names go through it, and Go takes longer for a larger one.
 var credentialRe = regexp.MustCompile(`^(?i:` +
-	`_*(?:(?:access|refresh|id|auth|oauth|bearer|session|api|csrf|xsrf|csrfmiddleware|authenticity|requestverification|reset|login` +
+	`_*(?:(?:access|refresh|id|o?auth(?:enticity)?|bearer|session|api|[cx]srf(?:middleware)?|requestverification|reset|login` +
 	`|(?:reset[_.-]?)?password(?:[_.-]?reset)?|confirm(?:ation)?|activat(?:e|ion)|invit(?:e|ation)|verif(?:y|ication)|unlock|remember|magic(?:[_.-]?link)?|sso|cart|basket|order|checkout|payment)[_.-]?)?token|jwt|bearer` +
-	`|[\w.-]*(?:password|passwd|passphrase|passcode|pwd|secret|signature)|pass|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
+	`|[\w.-]*(?:pass(?:word|wd|phrase|code)|pwd|secret|signature)|pass|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
 	`|auth(?:orization)?|credentials?|code_verifier|oob_?code|otp|token_hash|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
 
 // isCredential reports whether a parameter carries a credential by its name:
