@@ -355,11 +355,11 @@ func TestLookupsAreMadeAgain(t *testing.T) {
 	}
 
 	r.gate.admit("rated before", "x")
+	up.Store(true) // before the loop: it tries again only after a minute
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() { r.enrichLoop(ctx); close(done) }()
 	defer func() { cancel(); <-done }()
-	up.Store(true)
 	eventually(t, "versions to be rated with the new feeds", func() bool { ok, _ := r.gate.admit("rated before", "x"); return ok })
 	eventually(t, "a lookup", func() bool { see(); return asked.Load() > 0 })
 	for i := range int32(3) {
