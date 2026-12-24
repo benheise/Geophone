@@ -253,13 +253,23 @@ if docker inspect zap >/dev/null 2>&1; then
 elif [ -e "$DIR/.state" ]; then
   OLD=ours   # installed before, container removed since
 fi
-KEPT=$DIR/docker-compose.yml.previous   # until the new one has proved itself
+installed() { grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null; }
+# update.sh writes and removes this mark: the build here has yet to work with
+# the files as they are now. The nightly runs then try again, and fail.
+unproven() { grep -q '^UNPROVEN=.' "$DIR/.state" 2>/dev/null; }
+KEPT=$DIR/docker-compose.yml.previous   # the last one that worked, until the new one does
 if [ "$OLD" = ours ] && [ -e "$DIR/docker-compose.yml" ]; then
   new=(-f "$TMPD/docker-compose.yml")
   [ ! -e "$OVERRIDE" ] || new+=(-f "$OVERRIDE")
   GEOPHONE_IMAGE=x docker compose --project-directory "$DIR" --env-file "$ENVF" "${new[@]}" config -q ||
     die "this version's compose file does not go with $OVERRIDE and $ENVF (above). Nothing was changed."
-  cp -p "$DIR/docker-compose.yml" "$KEPT"
+  # After a run of this script that was cut short, the file in use may be the
+  # one that doesn't work, and the one kept then is still the last that did
+  if [ ! -e "$KEPT" ] || ! unproven; then
+    cp -p "$DIR/docker-compose.yml" "$KEPT.new"
+    mv -f "$KEPT.new" "$KEPT"
+  fi
+  if installed && ! unproven; then echo "UNPROVEN=1" >>"$DIR/.state"; fi
 fi
 install -m 0755 "$TMPD/deploy/update.sh" "$TMPD/scripts/verify-image.sh" "$DIR/"
 install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
@@ -423,19 +433,27 @@ updater() { # fails when update.sh does (pipefail)
   wait_for_run
   "$DIR/update.sh" "$@" 2>&1 | sed 's/^/       /'
 }
-if [ "$OLD" = ours ] && grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null; then
+if [ "$OLD" = ours ] && installed; then
   step "Starting the build that runs here with the new files"
   was=$(docker inspect -f '{{.State.Health.Status}}' zap 2>/dev/null) || was=missing
-  if ! updater --apply; then
-    if [ "$was" != healthy ]; then
-      warn "but it was $was before, too; going on to the newest build"
-    elif cmp -s "$KEPT" "$DIR/docker-compose.yml"; then
-      die "it does not work with this machine's settings as they are now, $OVERRIDE and $ENVF (above)."
-    else
-      mv -f "$KEPT" "$DIR/docker-compose.yml"
-      updater --apply || true
-      die "it does not work with this version's docker-compose.yml. The previous one is back (above)."
+  if updater --apply; then
+    :
+  elif [ -e "$KEPT" ] && ! cmp -s "$KEPT" "$DIR/docker-compose.yml"; then
+    note "trying it with the docker-compose.yml from before"
+    cp -p "$KEPT" "$DIR/docker-compose.yml"
+    if updater --apply; then
+      rm -f "$KEPT"
+      die "it does not work with this version's docker-compose.yml. The previous one is back, and works."
+    elif [ "$was" = healthy ]; then
+      rm -f "$KEPT"
+      die "it works neither with this version's docker-compose.yml nor with the previous one, which is back. See $OVERRIDE and $ENVF, and the messages above."
     fi
+    warn "that isn't it, and it was $was before, too; going on to the newest build"
+    install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
+  elif [ "$was" = healthy ]; then
+    die "it does not work with this machine's settings as they are now, $OVERRIDE and $ENVF (above)."
+  else
+    warn "but it was $was before, too; going on to the newest build"
   fi
 fi
 step "Verifying the newest images and starting them (a few minutes)"
@@ -453,7 +471,8 @@ if [ "$OLD" = other ]; then
 fi
 updater || die "the update did not go through (above)."
 # update.sh also ends well when it had nothing to do or another run held its lock
-grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null || die "update.sh installed nothing (above). Run this again in a few minutes."
+installed || die "update.sh installed nothing (above). Run this again in a few minutes."
+! unproven || die "Geophone $(getval GEOPHONE_VERSION) does not work here (above)."
 [ "$(docker inspect -f '{{.Config.Image}}' zap 2>/dev/null)" = "$(getval GEOPHONE_IMAGE)" ] || die "the zap container does not run the image that was just installed. See: docker ps -a"
 SWITCHING=0
 rm -f "$KEPT"
@@ -466,10 +485,14 @@ if [ "$TIMER" = 1 ] && [ -d /run/systemd/system ]; then
   for f in geophone-update.service geophone-update-notify.service geophone-update.timer; do
     sed "s#/opt/geophone#$DIR#g" "$TMPD/deploy/$f" >"/etc/systemd/system/$f"
   done
+  # The empty OnCalendar= drops every time set before, OnBootSec= included. The
+  # first version of this script didn't put that back.
+  conf=/etc/systemd/system/geophone-update.timer.d/time.conf
   if [ -n "$UPDATE_TIME" ]; then
-    install -d /etc/systemd/system/geophone-update.timer.d
-    # The empty OnCalendar= drops every time set before, OnBootSec= included
-    printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s\nOnBootSec=2min\n' "$UPDATE_TIME" >/etc/systemd/system/geophone-update.timer.d/time.conf
+    install -d "${conf%/*}"
+    printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s\nOnBootSec=2min\n' "$UPDATE_TIME" >"$conf"
+  elif [ -e "$conf" ] && ! grep -q '^OnBootSec=' "$conf"; then
+    echo "OnBootSec=2min" >>"$conf"
   fi
   systemctl daemon-reload
   systemctl enable --now geophone-update.timer >/dev/null 2>&1 || die "could not enable geophone-update.timer."

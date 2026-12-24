@@ -17,10 +17,12 @@
 #     a week, the newest build that has waited long enough is installed.
 # Before switching, it checks that this machine is online, so an outage is not
 # blamed on a new build. After switching, both containers must become healthy
-# AND a page must load through the proxy, or the previous pair is restored and
-# the new one is not tried again here. A run cut short after the switch (power
-# loss, reboot) is finished by the next run. The volumes (root CA, API key,
-# sessions, findings) are never touched, so browsers keep trusting the proxy.
+# AND a page must load through the proxy, or the previous pair is restored. If
+# that one works, the new one is to blame and is not tried again here. If it
+# doesn't either (the port is taken, the disk is full), every run tries again
+# and fails until it does. A run cut short after the switch (power loss,
+# reboot) is finished by the next run. The volumes (root CA, API key, sessions,
+# findings) are never touched, so browsers keep trusting the proxy.
 #
 # usage: update.sh                   check, and update when a build is due
 #        update.sh --check           verify the newest build and say what a run
@@ -52,11 +54,12 @@
 #   GEOPHONE_DIR            default: the folder this script is in
 # .env also holds the image references compose uses; .state holds what this
 # script needs to remember (current and previous pair, a switch in progress,
-# when each build was first seen, builds that failed here).
+# whether the current pair has yet to work, when each build was first seen,
+# builds that failed here).
 set -euo pipefail
 DIR=${GEOPHONE_DIR:-$(dirname "$(readlink -f "$0")")}
 cd "$DIR"
-[ -e docker-compose.yml ] || { echo "nothing is installed in $DIR (deploy/install.sh does that)" >&2; exit 1; }
+[ -e docker-compose.yml ] || [ -e .env ] || { echo "nothing is installed in $DIR (deploy/install.sh does that)" >&2; exit 1; }
 umask 077
 
 mode=${1:-update}
@@ -137,6 +140,7 @@ on_exit() {
 }
 trap on_exit EXIT
 [ "$mode" != update ] || : >.failed
+[ -e docker-compose.yml ] || { err "docker-compose.yml is missing in $DIR; run the installer again to get it back"; exit 1; }
 for t in docker cosign curl jq; do
   command -v "$t" >/dev/null 2>&1 || { err "$t is not installed (or not on root's PATH)"; exit 1; }
 done
@@ -162,8 +166,14 @@ health() { # container; prints one word
   s=$(docker inspect -f '{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null) || s=missing
   echo "$s"
 }
-runs() { # container image: does this container exist with this image?
-  [ "$(docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null)" = "$2" ]
+started() { # container image: has Docker started this container, with this image?
+  local image status code error
+  read -r image status code error < <(docker inspect -f '{{.Config.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' "$1" 2>/dev/null) || return 1
+  [ "$image" = "$2" ] || return 1
+  # An image whose program can't be run (126 or 127) is at fault itself. Other
+  # errors are Docker's: the port is taken, or this machine has lost the address.
+  case "$code" in 126 | 127) return 0 ;; esac
+  [ -z "$error" ] && [ "$status" != created ]
 }
 restarts() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0; }
 wait_healthy() { # container seconds; prints the final state
@@ -176,7 +186,7 @@ wait_healthy() { # container seconds; prints the final state
   while [ "$SECONDS" -lt "$end" ]; do
     s=$(health "$1")
     case "$s" in
-      healthy) break ;;
+      healthy | created) break ;;   # created: its program can't be run (see started)
       unhealthy) [ "$bad" != 0 ] || bad=$SECONDS; [ $((SECONDS - bad)) -lt 90 ] || break ;;
       starting) bad=0 ;;
       restarting) [ $(($(restarts "$1") - before)) -lt 10 ] || { s="restarting over and over"; break; } ;;
@@ -218,7 +228,7 @@ page_loads_within() { # seconds; prints why not
   page_loads
 }
 # Prints why the pair doesn't work, or nothing. Fails when that says nothing
-# about the images, because compose did not start them.
+# about the images, because Docker did not start them.
 why_unhealthy() { # pair
   local z s c want state
   read -r z s _ <<<"$1"
@@ -226,8 +236,8 @@ why_unhealthy() { # pair
     if [ "$c" = zap ]; then want=$z; else want=$s; fi
     [ "$want" != - ] || continue
     # A switch that never happened leaves healthy containers of the old pair
-    if ! runs "$c" "$want"; then
-      echo "docker compose did not start the $c container with the new image"; return 1
+    if ! started "$c" "$want"; then
+      echo "docker compose did not start the $c container"; return 1
     fi
     if [ "$c" = zap ]; then state=$(wait_healthy zap 420); else state=$(wait_healthy zap-sidecar 240); fi
     if [ "$state" != healthy ]; then echo "the $c container is $state"; return 0; fi
@@ -248,10 +258,14 @@ drop_sidecar() {
   docker rm -f zap-sidecar >/dev/null 2>&1 || true
 }
 # Compose reads docker-compose.yml, the override file and .env. A mistake in
-# one of them must show before anything is stopped.
+# one of them must show before anything is stopped. What compose says about it
+# can quote a setting, such as the sites in ZAP_PASSTHROUGH, so that goes to
+# this service's log only (see err).
 compose_ok() {
-  GEOPHONE_IMAGE=x docker compose config -q 2>"$TMP/config" ||
-    { err "docker compose can't use the files in $DIR; nothing changed: $(tail -n 1 "$TMP/config")"; return 1; }
+  GEOPHONE_IMAGE=x docker compose config -q 2>"$TMP/config" && return 0
+  sed 's/^/   /' "$TMP/config" >&2
+  err "docker compose can't use docker-compose.yml, docker-compose.override.yml or .env in $DIR; nothing changed. The log says why"
+  return 1
 }
 activate() { # pair: point compose at it and start it; fails if compose does
   local z s v out up try
@@ -264,13 +278,17 @@ activate() { # pair: point compose at it and start it; fails if compose does
   # Whether the new containers work is judged by the checks that follow. Only
   # their absence is dealt with here: a run cut short in the middle of an "up"
   # can leave half-replaced containers that the next "up" trips over, and
-  # "down" clears them (it leaves the volumes alone).
+  # "down" clears them (it leaves the volumes alone). But not while a proxy
+  # still runs: Docker may have refused the new one before it touched that.
   for try in 1 2 3; do
     up=0
-    out=$(docker compose --progress quiet up -d 2>&1) || { up=1; err "docker compose up failed (attempt $try): $(tail -n 2 <<<"$out")"; }
-    if runs zap "$z" && { [ "$s" = - ] || runs zap-sidecar "$s"; }; then break; fi
-    [ "$try" = 3 ] || docker compose --progress quiet down || true
+    out=$(docker compose --progress quiet up -d 2>&1) || up=1
+    if started zap "$z" && { [ "$s" = - ] || started zap-sidecar "$s"; }; then break; fi
+    [ "$try" != 3 ] || break
+    echo "docker compose did not start the containers (attempt $try): $(tail -n 2 <<<"$out")" >&2
+    [ "$(docker inspect -f '{{.State.Running}}' zap 2>/dev/null)" = true ] || docker compose --progress quiet down || true
   done
+  [ "$up" = 0 ] || err "docker compose up failed: $(tail -n 2 <<<"$out")"
   return "$up"
 }
 pull() { # image...
@@ -290,13 +308,33 @@ remove_images() { # pair, keeping any image named in the other arguments
 # .state has a line "SKIP=zap-image sidecar-image" for each build not to be
 # installed again, and "SEEN=zap-image sidecar-image epoch" for each one that
 # waits, in the order this machine first saw them.
-skipped() { grep -qxF "SKIP=$1" .state 2>/dev/null; }   # "zap-image sidecar-image"
+lines() { sed -n "s/^$1=//p" .state 2>/dev/null || true; }   # SKIP or SEEN
+same_build() { # pair pair: with its sidecar or without, it is the same build
+  local z1 s1 z2 s2
+  read -r z1 s1 _ <<<"$1"; read -r z2 s2 _ <<<"$2"
+  [ "$z1" = "$z2" ] && { [ "$s1" = "$s2" ] || [ "$s1" = - ] || [ "$s2" = - ]; }
+}
+skipped() { # pair
+  local skip
+  while read -r skip; do ! same_build "$1" "$skip" || return 0; done < <(lines SKIP)
+  return 1
+}
 skip() { edit .state 'index($0, k) != 1' "SKIP=$(images_of "$1")" "SKIP=$(images_of "$1")"; passed "$1"; }   # pair
-first_seen() { { sed -n 's/^SEEN=//p' .state 2>/dev/null || true; } | awk -v z="$1" '$1 == z { at = $3 } END { print at }'; }   # zap-image
+first_seen() { # zap-image sidecar-image; prints when both had been seen here
+  lines SEEN | awk -v z="$1" -v s="$2" '$1 == z && (s == "-" || $2 == s) && !at { at = $3 } END { print at }'
+}
+seen_after() { # pair: the builds first seen after it (all of them, if it isn't listed)
+  local seen after=()
+  while read -r seen; do
+    after+=("$seen")
+    ! same_build "$1" "$seen" || after=()
+  done < <(lines SEEN)
+  [ ${#after[@]} = 0 ] || printf '%s\n' "${after[@]}"
+}
 passed() { # pair: neither it nor the builds seen before it wait any longer
-  edit .state 'index($0, "SEEN=") != 1 { print; next }
-               { line[++n] = $0 } index($0, k) == 1 { n = 0 }
-               END { for (i = 1; i <= n; i++) print line[i] }' "SEEN=${1%% *} "
+  local left
+  left=$(seen_after "$1" | sed 's/^/SEEN=/')
+  edit .state 'index($0, k) != 1' "SEEN=" ${left:+"$left"}
 }
 # The timer starts up to 30 minutes late, so an almost full hour counts as full
 hours_since() { echo $((($(date +%s) - $1 + 3000) / 3600)); }   # epoch
@@ -310,25 +348,37 @@ overdue() {
     ! skipped "$z $s" || continue
     first=${first:-$at}
     [ "$(hours_since "$at")" -lt "$MIN_AGE" ] || due="$z $s"
-  done < <(sed -n 's/^SEEN=//p' .state 2>/dev/null)
+  done < <(seen_after "$cur")   # the first version of this script kept the line of the build it installed
   [ -n "$due" ] && [ "$(hours_since "$first")" -ge 168 ] && echo "$due"
 }
 
+# Start a pair that was installed here before. Sets "why" if it doesn't work,
+# or leaves that empty, and fails when compose does. Until neither happens,
+# .state says UNPROVEN, and the runs that follow try it again.
+restart() { # pair
+  local rc=0
+  putval .state UNPROVEN 1
+  activate "$1" || rc=1
+  why=$(why_unhealthy "$1") || true
+  [ -n "$why" ] || [ "$rc" = 1 ] || putval .state UNPROVEN
+  return "$rc"
+}
 # Judge the pair that was just activated, and go back if it fails. In .state,
 # PENDING_FROM names the pair before it ("none" for a first install), and
-# PENDING_BLAME says whether a failure is the new build's fault (1 or 0), or
-# that it did fail and the way back has begun ("back").
+# PENDING_BLAME says whether a failure is the new build's fault (1 or 0); with
+# "back" in front of that, it did fail, and the way back has begun.
 settle() {
   local new prev blame reason older
   new=$(getval .state PENDING_TO); prev=$(getval .state PENDING_FROM); blame=$(getval .state PENDING_BLAME)
   [ "$prev" != none ] || prev=""
   older=$(getval .state PREVIOUS)
-  if [ "$blame" != back ]; then
+  if [[ "$blame" != back* ]]; then
     reason=$(why_unhealthy "$new") || blame=0
     if [ -z "$reason" ]; then
       putval .state CURRENT "$new"
+      putval .state UNPROVEN
       # Where only the sidecar came back, the pair to go back to stays the same
-      if [ -n "$prev" ] && [ "${prev%% *}" != "${new%% *}" ]; then
+      if [ -n "$prev" ] && ! same_build "$prev" "$new"; then
         putval .state PREVIOUS "$prev"
         # It stays for a rollback without a download; the one before it goes
         # shellcheck disable=SC2046  # two words wanted
@@ -345,16 +395,23 @@ settle() {
       err "this machine is offline, so the build is not to blame"
       blame=0
     fi
-    if [ "$blame" = 1 ]; then skip "$new"; elif [ "$mode" = update ]; then err "it will be tried again"; fi
-    putval .state PENDING_BLAME back
+    blame=back$blame
+    putval .state PENDING_BLAME "$blame"
   fi
   if [ -n "$prev" ]; then
     err "going back to $(version_of "$prev")"
-    activate "$prev" || true
-    reason=$(why_unhealthy "$prev") || true
-    err "$(version_of "$prev") after going back: ${reason:-healthy, pages load}"
+    restart "$prev" || true
+    err "$(version_of "$prev") after going back: ${why:-healthy, pages load}"
     # shellcheck disable=SC2046  # two words wanted
     remove_images "$new" $(images_of "$prev") $(images_of "${older:-- -}")
+  fi
+  # The build is to blame only if the one before it works in its place. A disk
+  # that is full or a port that is taken stops both, and one that is installed
+  # first has none before it.
+  if [ "$blame" = back1 ] && [ -n "$prev" ] && [ -z "$why" ]; then
+    skip "$new"
+  elif [ "$mode" = update ]; then
+    err "$(version_of "$new") will be tried again"
   fi
   putval .state PENDING_TO; putval .state PENDING_FROM; putval .state PENDING_BLAME
   return 1
@@ -371,7 +428,8 @@ switch_to() { # new pair, blame (1/0)
 # ---- a switch that was cut short: finish it first ----
 pending=$(getval .state PENDING_TO)
 if [ -n "$pending" ] && [[ "$mode" != --check && "$mode" != --pull ]]; then
-  if [ "$(getval .state PENDING_BLAME)" = back ]; then
+  compose_ok || exit 1
+  if [[ "$(getval .state PENDING_BLAME)" = back* ]]; then
     say "$(version_of "$pending") failed here, and going back from it was cut short; doing that now"
   else
     say "the last switch, to $(version_of "$pending"), was cut short before its checks; checking it now"
@@ -393,7 +451,7 @@ fi
 
 if [ "$mode" = --rollback ]; then
   prev=$(getval .state PREVIOUS)
-  if [ -z "$prev" ] || [ "${prev%% *}" = "${cur%% *}" ]; then err "there is no previous build to go back to"; exit 1; fi
+  if [ -z "$prev" ] || same_build "$prev" "$cur"; then err "there is no previous build to go back to"; exit 1; fi
   [ "$SIDECAR" = 1 ] || prev=$(alone "$prev")
   compose_ok || exit 1
   say "rolling back: $(version_of "$cur") -> $(version_of "$prev")"
@@ -406,20 +464,35 @@ fi
 if [ "$mode" = --apply ]; then
   [ -n "$cur" ] || { err "nothing is installed here yet"; exit 1; }
   compose_ok || exit 1
-  activate "$cur" || { err "the settings were not applied"; exit 1; }
-  reason=$(why_unhealthy "$cur") || true
-  if [ -n "$reason" ]; then
+  restart "$cur" || { err "the settings were not applied"; exit 1; }
+  if [ -n "$why" ]; then
     show_logs
-    err "with the settings as they are now, $reason"
-    [[ "$reason" == *"loads no page"* ]] && ! online || exit 1
+    err "with the settings as they are now, $why"
+    [[ "$why" == *"loads no page"* ]] && ! online || exit 1
     err "but this machine is offline, so that says nothing about the settings"
   fi
   say "running $(version_of "$cur") with the settings as they are now"
+  if [ "$SIDECAR" = 1 ] && [ "$cur" = "$(alone "$cur")" ]; then
+    say "but without the sidecar, which is turned on (GEOPHONE_SIDECAR=1) and not installed: run $DIR/update.sh for that"
+  fi
   exit 0
 fi
 
 # ---- the newest build ----
-nothing_to_do() { [ "$mode" != update ] || ping_hc; exit 0; }
+nothing_to_do() {
+  if [ -n "$cur" ] && [ -n "$(getval .state UNPROVEN)" ]; then
+    say "$(version_of "$cur") did not work when it was last started here, so a run starts it again"
+    if [ "$mode" = update ]; then
+      compose_ok || exit 1
+      restart "$cur" || why=${why:-docker compose fails, although the containers from before still run}
+      if [ -n "$why" ]; then show_logs; err "started $(version_of "$cur") again: $why"; exit 1; fi
+      say "it works now"
+      notify "Geophone on $(hostname) works again: $(version_of "$cur")"
+    fi
+  fi
+  [ "$mode" != update ] || ping_hc
+  exit 0
+}
 digest_of() { # image name; prints image@digest for its tag "latest"
   local d
   d=$(docker buildx imagetools inspect "$1:latest" --format '{{json .Manifest}}' | jq -r .digest) || d=""
@@ -489,8 +562,8 @@ warn_if_stale() {
 }
 
 now=$(date +%s)
-cur_zap="" cur_built=""
-[ -z "$cur" ] || read -r cur_zap _ cur_built _ <<<"$cur"
+cur_built=""
+[ -z "$cur" ] || read -r _ _ cur_built _ <<<"$cur"
 # On a takeover the installer passes the build time of the image it replaces
 cur_built=${cur_built:-${REPLACES_BUILT:-}}
 zap=$(digest_of "$IMAGE")
@@ -517,7 +590,7 @@ if skipped "$zap $side"; then
   say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
   nothing_to_do
 fi
-since=$(first_seen "$zap")
+since=$(first_seen "$zap" "$side")
 if [ -z "$since" ]; then
   verify "$zap" "$side" || exit 1
   since=$now
@@ -529,7 +602,7 @@ if [ -n "$cur_built" ] && [ "$built" -lt "$cur_built" ] && [ "${ALLOW_DOWNGRADE:
   # Every build is signed, so an old one put back under "latest" would verify
   err "refusing to go back from what runs here, $(version_of "$cur"), to the older $(version_of "$new") (ALLOW_DOWNGRADE=1 overrides)"
   exit 1
-elif [ "$zap" != "$cur_zap" ] && [ "$(hours_since "$since")" -lt "$MIN_AGE" ]; then   # the same ZAP image: only the sidecar was turned on
+elif [ "$zap -" != "$(images_of "$cur")" ] && [ "$(hours_since "$since")" -lt "$MIN_AGE" ]; then   # equal: only the sidecar was turned on
   say "it was first seen here $(hours_since "$since") h ago and will be installed $MIN_AGE h after that (MIN_RELEASE_AGE_HOURS). Running: $(version_of "$cur")"
   older=$(overdue) || nothing_to_do
   read -r zap side <<<"$older"

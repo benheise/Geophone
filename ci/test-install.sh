@@ -23,6 +23,8 @@ export T=$t PAGE_WAIT_SECONDS=1 CHECK_URLS=https://page.test/ PATH="$t/bin:$PATH
 #   upfails      a pattern: "docker compose up" fails while it is in the
 #                compose file
 #   signal       the next "up" sends this signal to the installer (pid)
+#   powercut     exists: the installer and update.sh are killed when that first
+#                looks at the compose files
 #   log          what was done
 cat >"$t/bin/docker" <<'E'
 #!/usr/bin/env bash
@@ -62,6 +64,7 @@ case "$*" in
       *"{{.Image}}"*) jq -r .Image "$f" ;;
       *working_dir*) jq -r '.Config.Labels["com.docker.compose.project.working_dir"]' "$f" ;;
       *compose.project*) jq -r '.Config.Labels["com.docker.compose.project"]' "$f" ;;
+      *"{{.State.Running}}"*) jq '.State.Status == "running"' "$f" ;;
       *RestartCount*) k=$(($(cat "$S/restarts" 2>/dev/null || echo 0) + 1)); echo $k | tee "$S/restarts" ;;
       *State*) st=$(jq -r .State.Status "$f"); if [ "$st" != running ]; then echo "$st"; elif broken "$last"; then echo restarting; else echo healthy; fi ;;
       *) jq -s . "$f" ;;
@@ -70,7 +73,9 @@ case "$*" in
   "start "*) has "$last" && change "$last" '.State.Status = "running"' && log "start $last" ;;
   "rename "*) has "$2" && ! has "$3" && change "$2" ".Name = \"/$3\"" && mv "$(file "$2")" "$(file "$3")" && log "rename $2 $3" ;;
   "rm "*) rc=1; for n in "${args[@]:1}"; do if has "$n"; then rm "$(file "$n")"; log "rm $n"; rc=0; fi; done; exit $rc ;;
-  compose*" config "* | *" config") exec "$REAL_DOCKER" "$@" ;;
+  compose*" config "* | *" config")
+    if [ -e "$S/powercut" ] && [ "$*" = "compose config -q" ]; then rm "$S/powercut"; kill -KILL "$PPID" "$(cat "$S/pid")"; exit; fi
+    exec "$REAL_DOCKER" "$@" ;;
   compose*" logs "*) ;;
   compose*" up "*)
     if [ -e "$S/upfails" ] && grep -q "$(cat "$S/upfails")" docker-compose.yml; then echo "Error response from daemon: cannot do that" >&2; exit 1; fi
@@ -191,6 +196,61 @@ what="run again with a new compose file and a new build"
 expect 0 "is running" "${install[@]}" --dir "$DIR" --no-sidecar
 is zap '.HostConfig.PidsLimit == 300 and (.Config.Image | endswith("21"))' "both are in use"
 [ ! -e "$S/c/zap-sidecar.json" ] || fail "$what: --no-sidecar leaves the sidecar running"
+
+world "run again, and cut short with a compose file that the proxy doesn't work with"
+expect 0 "is running" "${install[@]}" --dir "$DIR" --listen 192.168.1.3
+sed -i 's/pids_limit: 256/pids_limit: 300/' "$t/src/deploy/portainer-stack.yml"
+echo '.HostConfig.PidsLimit == 300' >"$S/broken"; touch "$S/powercut"
+note="before it is in use" expect 137 "Starting the build" "${install[@]}" --dir "$DIR"
+is zap '.HostConfig.PidsLimit == 256' "the proxy still runs with the old file"
+what="the nightly run after that"
+expect 1 "again: the zap container is restarting" "$DIR/update.sh"
+what="the installer, cut short again while the containers start"; echo KILL >"$S/signal"
+expect 137 "Starting the build" "${install[@]}" --dir "$DIR"
+until flock -n "$DIR/.update.lock" true; do nap; done   # update.sh outlives the installer here
+what="the installer, once more"
+expect 1 "The previous one is back, and works" "${install[@]}" --dir "$DIR"
+is zap '.HostConfig.PidsLimit == 256' "the proxy runs with the last file that worked"
+what="and the night after that"
+expect 0 "up to date" "$DIR/update.sh"
+
+world "run again with a proxy that doesn't work"
+expect 0 "is running" "${install[@]}" --dir "$DIR" --listen 192.168.1.3
+echo '.Config.Image | endswith("11")' >"$S/broken"
+note="no other build" expect 1 "restarting over and over" "${install[@]}" --dir "$DIR"
+! grep -q "is running" "$S/out" || fail "$what: it says that it runs"
+echo "2 50" >"$S/latest"
+note="a build that fixes it" expect 0 "is running" "${install[@]}" --dir "$DIR"
+sed -i 's/pids_limit: 256/pids_limit: 300/' "$t/src/deploy/portainer-stack.yml"
+echo '.Config.Image | endswith("21")' >"$S/broken"; echo "3 40" >"$S/latest"
+note="with a new compose file, too" expect 0 "is running" "${install[@]}" --dir "$DIR"
+is zap '.HostConfig.PidsLimit == 300 and (.Config.Image | endswith("31"))' "both are in use"
+sed -i 's/ZAP_PASSTHROUGH: ""/ZAP_PASSTHROUGH: "oops"/' "$DIR/docker-compose.override.yml"
+sed -i 's/pids_limit: 300/pids_limit: 400/' "$t/src/deploy/portainer-stack.yml"
+echo '.Config.Env | any(. == "ZAP_PASSTHROUGH=oops")' >"$S/broken"
+what="run again with a new compose file and a setting that the proxy doesn't work with"
+expect 1 "works neither with" "${install[@]}" --dir "$DIR"
+is zap '.HostConfig.PidsLimit == 300' "the compose file from before is back"
+
+world "the timer"
+cat >"$t/timer.sh" <<'E'
+# With folders for systemd that only this process sees
+set -e
+mount -t tmpfs none /run; mkdir -p /run/systemd/system; mount -t tmpfs none /etc/systemd/system
+printf '#!/bin/sh\nexit 0\n' >"$S/systemctl"; chmod +x "$S/systemctl"; mkdir "$S/bin"; mv "$S/systemctl" "$S/bin/"; export PATH="$S/bin:$PATH"
+conf=/etc/systemd/system/geophone-update.timer.d/time.conf
+show() { echo "$1: $(paste -sd' ' "$conf")"; }
+"$@" --update-time 04:00; show "with --update-time"
+printf '[Timer]\nOnCalendar=\nOnCalendar=*-*-* 04:00\n' >"$conf"
+"$@"; show "from the first version"
+"$@"; show "and again"
+E
+install=(bash "$t/src/deploy/install.sh" --yes)
+expect 0 "is running" unshare -m bash "$t/timer.sh" "${install[@]}" --dir "$DIR" --listen 192.168.1.3
+for when in "with --update-time" "from the first version" "and again"; do
+  grep -qxF "$when: [Timer] OnCalendar= OnCalendar=*-*-* 04:00 OnBootSec=2min" "$S/out" || fail "$what: no run after a boot, $when"
+done
+install+=(--no-timer)
 
 world "the one-line form, with an option right after it"
 expect 0 "taken from commit 000000100000" bash -c "$(cat "$t/src/deploy/install.sh")" --no-sidecar --dir "$DIR" --no-timer --yes --listen all

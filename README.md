@@ -143,7 +143,7 @@ Taking over keeps the root CA, API key, sessions, findings, port and settings: t
 
 - **A newer build** takes the place of one that still waits, and starts its own 48 hours. If builds keep coming like that for a week, the newest one that has waited long enough is installed.
 - **Before switching**, this machine must be online, so an outage isn't blamed on a build. If it is, but the running proxy loads no page, the update goes ahead: it may be the fix.
-- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored, and the failed one is not tried again on this machine (unless the machine turns out to be offline, or Docker could not start it).
+- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored. If that one works, the new build is to blame and is not tried again on this machine. If it doesn't either (the port is taken, the disk is full), or the machine turns out to be offline, the build is not to blame: every run tries again, and fails until the proxy works.
 - **A run cut short** after the switch (power loss, reboot) is finished by the next one, which comes within about half an hour of the next boot.
 - **Older builds** under `latest` are refused, although their signatures verify.
 - **A newest build over 21 days old** gets a warning: the weekly pipeline has stopped.
@@ -158,7 +158,7 @@ systemctl list-timers geophone-update.timer              # next run
 journalctl -u geophone-update                            # what the runs did
 ```
 
-Change this machine's settings in `docker-compose.override.yml`, then run `update.sh --apply`. The updater's own settings are in `.env`; the top of `update.sh` lists them. The journal of a failed run includes the last lines of the containers' logs, which can name sites you visited; it stays on the machine. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
+Change this machine's settings in `docker-compose.override.yml`, then run `update.sh --apply`. The updater's own settings are in `.env`; the top of `update.sh` lists them. (After turning the sidecar on there, run `update.sh` without an option: it has to be downloaded.) The journal of a failed run includes the last lines of the containers' logs, which can name sites you visited; it stays on the machine. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
 
 To stop: `sudo systemctl disable --now geophone-update.timer`. The containers keep running.
 

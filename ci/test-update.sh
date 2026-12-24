@@ -9,45 +9,63 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 
 # The world. Builds have one-letter names; a build's digest is its letter in
 # hexadecimal. Files in $t say how things stand:
-#   latest    the newest build: "name age-hours commit [sidecar-commit [sidecar-age]]";
-#             builds holds the same for all that were newest once
-#   broken    builds that fail after a switch: "name unhealthy|crashing|nopage"
+#   builds    what the registry has: "name built commit sidecar-built sidecar-commit"
+#   latest    the name of the newest one
+#   side      exists: names the sidecar image's build, if not the newest one
+#   broken    builds that fail after a switch: "name crashing|nopage|norun"
+#             (norun: the image's program can't be run)
 #   unsigned  builds that don't verify, by name
 #   states    what the health of a container is at the next looks, before
 #             it settles, one "state restart-count" to a line
 #   offline   exists: no page loads, with or without the proxy
-#   upfails   exists: "docker compose up" fails
+#   upfails   exists: "docker compose up" fails before it creates a container
+#   porttaken exists: Docker creates the containers, but can't start them
+#   badconfig exists: what compose says about a mistake in its files
 #   die       exists: update.sh is killed after the next "up"; if it holds
 #             anything, after the one that follows
-#   log       what was done: up, pull, rm, verify, ping
+#   log       what was done: up, down, pull, rm, verify, ping
 #   notified  the notifications
+#   running   the containers' images; started how Docker fared with them
 cat >"$t/bin/docker" <<'S'
 #!/usr/bin/env bash
 name() { [ -z "$1" ] || printf "\\x${1: -2}"; }   # of a digest or reference
 running() { name "$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")"; }
 is() { grep -qx "$(running) $1" "$T/broken" 2>/dev/null; }
 case "$*" in
-  "inspect -f {{.Config.Image}} zap") sed -n 's/^z //p' "$T/running" ;;
-  "inspect -f {{.Config.Image}} zap-sidecar") sed -n 's/^s //p' "$T/running" ;;
+  "inspect -f {{.Config.Image}} "*)
+    c=z; [ "${*: -1}" = zap ] || c=s
+    i=$(sed -n "s/^$c //p" "$T/running" 2>/dev/null); [ -n "$i" ] || exit 1
+    echo "$i $(cat "$T/started")" ;;
+  "inspect -f {{.State.Running}} zap") if [ -s "$T/running" ] && grep -q running "$T/started"; then echo true; else echo false; fi ;;
   "inspect -f {{.RestartCount}}"*) cat "$T/restarts" ;;
   inspect*) # health
-    st=healthy k=$(cat "$T/restarts"); ! is crashing || { st=restarting; k=$((k + 1)); }; ! is unhealthy || st=exited
+    [ -s "$T/running" ] || exit 1
+    st=healthy k=$(cat "$T/restarts"); ! is crashing || { st=restarting; k=$((k + 1)); }
+    ! grep -q created "$T/started" || st=created
     if [ -s "$T/states" ]; then read -r st k <"$T/states"; sed -i 1d "$T/states"; fi
     echo "$k" >"$T/restarts"; echo "$st" ;;
   "port zap") echo "8090/tcp -> 0.0.0.0:8090" ;;
   "exec zap zap-launcher ca") echo CA ;;
-  compose*config*) [ ! -e "$T/badconfig" ] || { echo "yaml: line 3: mistake" >&2; exit 1; } ;;
+  compose*config*) [ ! -e "$T/badconfig" ] || { cat "$T/badconfig" >&2; exit 1; } ;;
   compose*logs*) echo "zap  | egress guard: visited.example: certificate verification failed" ;;
   compose*up*)
     [ ! -e "$T/upfails" ] || { echo "Error response from daemon: no such directory" >&2; exit 1; }
     { sed -n 's/^GEOPHONE_IMAGE=/z /p; s/^GEOPHONE_SIDECAR_IMAGE=/s /p' "$T/dir/.env"; } >"$T/running"
     echo "up $(running)" >>"$T/log"
+    echo "running 0 " >"$T/started"
+    ! is norun || echo 'created 127 exec: "/usr/bin/zap-launcher": no such file or directory' >"$T/started"
+    [ ! -e "$T/porttaken" ] || echo "created 128 failed to bind host port 0.0.0.0:8090/tcp: address already in use" >"$T/started"
+    if grep -q created "$T/started"; then cut -d' ' -f3- "$T/started" >&2; exit 1; fi
     if [ -s "$T/die" ]; then rm "$T/die"; touch "$T/die"; elif [ -e "$T/die" ]; then rm "$T/die"; kill -KILL "$(cat "$T/pid")"; fi ;;
-  "buildx imagetools inspect"*Manifest*) read -r n _ <"$T/latest"; printf '{"digest":"sha256:%064x"}' "'$n" ;;
+  compose*down*) echo down >>"$T/log"; : >"$T/running" ;;
+  "buildx imagetools inspect"*Manifest*)
+    read -r n _ <"$T/latest"
+    case "$4" in *-sidecar:latest) [ ! -e "$T/side" ] || n=$(cat "$T/side") ;; esac
+    printf '{"digest":"sha256:%064x"}' "'$n" ;;
   "buildx imagetools inspect"*)
-    read -r _ age rev srev sage < <(grep "^$(name "$4") " "$T/builds" | tail -1)
-    case "$4" in *-sidecar@*) rev=${srev:-$rev} age=${sage:-$((age - 1))} ;; esac   # built after ZAP, as in CI
-    printf '{"created":"%s","config":{"Labels":{"org.opencontainers.image.revision":"%040d"}}}' "$(date -u -d "-$age hours" +%FT%TZ)" "$rev" |
+    read -r _ at rev sat srev < <(grep "^$(name "$4") " "$T/builds" | tail -1)
+    case "$4" in *-sidecar@*) at=$sat rev=$srev ;; esac
+    printf '{"created":"%s","config":{"Labels":{"org.opencontainers.image.revision":"%040d"}}}' "$(date -u -d "@$at" +%FT%TZ)" "$rev" |
       jq '{"linux/amd64": ., "linux/arm64": .}' ;;
   pull*) echo "pull $(name "${*: -1}")" >>"$T/log" ;;
   "image rm "*) echo "rm $(name "$3")" >>"$T/log" ;;
@@ -90,7 +108,7 @@ expect() { # what, wanted exit code, wanted output (regex), wanted running build
   : >"$t/log"
   # The pid file is for the stand-in that kills update.sh; exec keeps the pid
   # shellcheck disable=SC2016
-  { bash -c 'echo $$ >"$T/pid"; exec "$0" "$@"' "$root/deploy/update.sh" "$@" >"$t/out" 2>&1 || got=$?; } 2>/dev/null
+  { timeout 60 bash -c 'echo $$ >"$T/pid"; exec "$0" "$@"' "$root/deploy/update.sh" "$@" >"$t/out" 2>&1 || got=$?; } 2>/dev/null
   now=$(sed -n 's/^GEOPHONE_IMAGE=//p' "$t/dir/.env")
   [ -z "$now" ] || now=$(printf "\\x${now: -2}")
   if [ "$got" != "$rc" ] || { [ -n "$re" ] && ! grep -Eq "$re" "$t/out"; } || [ "$now" != "$run" ]; then fail "$what (exit $got, running '$now')"; fi
@@ -98,7 +116,12 @@ expect() { # what, wanted exit code, wanted output (regex), wanted running build
 }
 did() { grep -qx "$1" "$t/log" || fail "$2: no \"$1\" in: $(paste -sd, "$t/log")"; }
 didnt() { ! grep -qx "$1" "$t/log" || fail "$2: \"$1\" in: $(paste -sd, "$t/log")"; }
-latest() { echo "$*" >"$t/latest"; echo "$*" >>"$t/builds"; }
+ago() { echo $(($(date +%s) - $1 * 3600)); }   # hours
+built() { # name age-hours commit [sidecar-commit [sidecar-age]]; CI builds the sidecar after ZAP
+  echo "$1 $(ago "$2") $3 $(ago "${5:-$(($2 - 1))}") ${4:-$3}" >>"$t/builds"
+}
+latest() { built "$@"; echo "$1" >"$t/latest"; }
+pair() { printf 'ghcr.io/benheise/geophone@sha256:%064x ghcr.io/benheise/geophone-sidecar@sha256:%064x\n' "'$1" "'$1"; }   # build
 hours_pass() { awk -v s="$(awk "BEGIN {print int($1 * 3600)}")" '/^SEEN=/ { $3 -= s } 1' "$t/dir/.state" >"$t/s" && cp "$t/s" "$t/dir/.state"; }
 
 # ---- waiting ----
@@ -125,11 +148,15 @@ latest b 60 2;    echo b >"$t/unsigned"; sed -i '/^SEEN=/d' "$t/dir/.state"
 grep -q "failed: ghcr.io/.* did not verify" "$t/notified" || fail "the notification: $(cat "$t/notified")"
 rm "$t/unsigned"; touch "$t/offline"
                   expect "no update while this machine is offline" 1 "a network problem" a
-rm "$t/offline";  touch "$t/badconfig"
-                  expect "a mistake in the compose files shows before anything stops" 1 "line 3: mistake" a
+rm "$t/offline";  echo 'invalid interpolation format: visited.example,${other' >"$t/badconfig"
+                  expect "a mistake in the compose files shows before anything stops" 1 "invalid interpolation format" a
                   didnt "up b" "nothing is started"
+: >"$t/notified"; expect "the notification says so" 0 "" a --notify-failure
+grep -q "docker compose can't use" "$t/notified" || fail "the notification: $(cat "$t/notified")"
+! grep -q visited.example "$t/notified" || fail "it quotes the settings"
 rm "$t/badconfig"; touch "$t/upfails"
                   expect "a switch that never happened is not a success" 1 "did not start the zap container" a
+                  didnt "down" "the proxy that still runs is left alone"
 rm "$t/upfails"
 # The proxy before the switch; then a slow start, and a sidecar that has
 # restarted often by the time ZAP is ready for it
@@ -222,4 +249,82 @@ hours_pass 170;   rm "$t/broken"; latest t 1 21
 
 rm "$t/dir/.state"
 REPLACES_BUILT=$(date +%s) expect "a takeover does not go back to an older image" 1 "refusing to go back" q
+
+# ---- failures that are not the build's ----
+fresh() { # build age-hours commit: a machine where it was just installed
+  rm -f "$t/dir/.state" "$t/broken" "$t/side"; latest "$@"
+  MIN_RELEASE_AGE_HOURS=0 expect "a new machine with $1" 0 "healthy on" "$1"
+}
+is_skipped() { grep -qxF "SKIP=$(pair "$1")" "$t/dir/.state"; }
+sidecar_is() { [ "$(sed -n 's/^s //p' "$t/running")" = "$(pair "$1" | cut -d' ' -f2)" ] || fail "$2: another sidecar runs"; }
+export MIN_RELEASE_AGE_HOURS=0
+fresh A 100 30
+latest B 90 31;   touch "$t/porttaken"
+                  expect "the port is taken at the switch, and still on the way back" 1 "will be tried again" A
+                  expect "and the night after" 1 "will be tried again" A; did "ping fail" "that is no success"
+rm "$t/porttaken"; expect "once it is free, the build is installed" 0 "healthy on" B
+                  expect "and that's that" 0 "up to date" B; didnt "up B" "a proxy that works is not started again"
+touch "$t/porttaken"
+                  expect "--apply while the port is taken" 1 "not applied" B --apply
+                  expect "a night without a new build tells that the proxy is down" 1 "again: docker compose did not start the zap" B
+                  did "ping fail" "that is no success, either"
+                  expect "--check says so" 0 "did not work when it was last started" B --check; didnt "up B" "but changes nothing"
+rm "$t/porttaken"; : >"$t/notified"
+                  expect "and the next night brings it back" 0 "it works now" B; did "ping" "that is a success"
+grep -q "works again" "$t/notified" || fail "nobody is told"
+                  expect "once" 0 "up to date" B; didnt "up B" "a proxy that works again is left alone"
+latest C 80 32;   echo "C norun" >"$t/broken"
+                  expect "an image whose program can't be run" 1 "the zap container is created" B; is_skipped C || fail "is to blame for that"
+latest D 70 33;   printf '%s\n' "D crashing" "B crashing" >"$t/broken"; echo "healthy 0" >"$t/states"
+                  expect "a build that fails, and so does the one before it" 1 "D* will be tried again" B; ! is_skipped D || fail "it is not to blame"
+rm "$t/broken";   expect "it is installed when that is over" 0 "healthy on" D
+rm "$t/dir/.state"; echo "D crashing" >"$t/broken"
+                  expect "a first installation that fails" 1 "will be tried again" D
+rm "$t/broken";   expect "succeeds later" 0 "healthy on" D
+
+# ---- mistakes in the files ----
+latest E 60 34;   touch "$t/die"
+                  expect "another run killed after the switch" 137 "updating" E
+echo "yaml: line 3: mistake" >"$t/badconfig"
+                  expect "it isn't finished with files that compose can't read" 1 "nothing changed" E; didnt "up E" "nothing is started"
+rm "$t/badconfig"; expect "but after that" 0 "cut short" E
+echo "yaml: line 3: mistake" >"$t/badconfig"
+                  expect "--rollback reads them first" 1 "nothing changed" E --rollback; didnt "up D" "nothing is started"
+! is_skipped E || fail "it marked the build that stays as bad"
+                  expect "--apply, too" 1 "nothing changed" E --apply; didnt "up E" "nothing is started"
+rm "$t/badconfig"; mv "$t/dir/docker-compose.yml" "$t/moved"; : >"$t/notified"
+                  expect "docker-compose.yml is gone" 1 "docker-compose.yml is missing" E; did "ping fail" "that is no success"
+                  expect "and that is news" 0 "" E --notify-failure
+grep -q "docker-compose.yml is missing" "$t/notified" || fail "the notification: $(cat "$t/notified")"
+mv "$t/moved" "$t/dir/docker-compose.yml"; mkdir "$t/empty"
+GEOPHONE_DIR=$t/empty expect "a folder without an installation" 1 "nothing is installed" E
+[ -z "$(ls -A "$t/empty")" ] || fail "it leaves files there"
+
+# ---- the two images of a build ----
+export MIN_RELEASE_AGE_HOURS=48
+fresh F 60 35;    built S 59 35; echo S >"$t/side"
+                  expect "a sidecar image that is new here waits, although ZAP's runs already" 0 "first seen here 0 h ago" F
+                  did "verify S" "it is verified when first seen"; didnt "up F" "and not started"
+hours_pass 48;    expect "and is installed after its wait" 0 "healthy on" F; sidecar_is S "after the update"
+                  expect "--rollback goes back to the one before" 0 "rolling back" F --rollback; sidecar_is F "after the rollback"
+rm "$t/side";     latest G 50 36; expect "a build waits" 0 "first seen here 0 h ago" F
+hours_pass 48;    built T 49 36; echo T >"$t/side"
+                  expect "a sidecar image swapped in on the last day has its own wait" 0 "first seen here 0 h ago" F
+rm "$t/side"
+GEOPHONE_SIDECAR=0 expect "without the sidecar, only ZAP's image counts" 0 "healthy on" G
+                  expect "--apply doesn't install a sidecar that is turned on, and says so" 0 "without the sidecar" G --apply
+latest H 40 37;   MIN_RELEASE_AGE_HOURS=0 expect "the next build brings it back" 0 "healthy on" H
+                  expect "after a rollback" 0 "rolling back" G --rollback
+GEOPHONE_SIDECAR=0 expect "the build stays off when the sidecar is turned off" 0 "you rolled back from it" G
+
+# ---- what the first version of update.sh left in .state, and old builds ----
+seen() { echo "SEEN=$(pair "$1") $(ago "$2")" >>"$t/dir/.state"; }   # build hours-ago
+fresh I 400 40;   seen I 160   # it kept the line of the build it had installed
+latest J 1 41;    expect "a build waits" 0 "first seen here 0 h ago" I
+hours_pass 24;    latest K 1 42; expect "its successor, too" 0 "first seen here 0 h ago" I
+hours_pass 24.5;  latest L 1 43; expect "and nothing is overdue by the wait of the build that runs" 0 "first seen here 0 h ago" I
+fresh M 300 44;   seen N 200; echo "SKIP=$(pair N)" >>"$t/dir/.state"; built N 210 45
+latest O 1 46;    expect "nor is a build that failed" 0 "first seen here 0 h ago" M
+fresh P 100 47;   seen Q 200; seen R 60; built Q 90 48; built R 900 49
+latest U 1 50;    expect "nor one that is older than what runs" 0 "first seen here 0 h ago" P
 echo "test-update.sh: $n runs passed"
