@@ -49,14 +49,16 @@ func rawOrigin(t *testing.T, reply string) string {
 	return "http://" + ln.Addr().String()
 }
 
-func captureStderr(t *testing.T, f func()) string {
+func captureStderr(t *testing.T, f func()) string { return capture(t, &os.Stderr, f) }
+
+func capture(t *testing.T, file **os.File, f func()) string {
 	t.Helper()
-	old := os.Stderr
+	old := *file
 	r, w, _ := os.Pipe()
-	os.Stderr = w
+	*file = w
 	f()
 	w.Close()
-	os.Stderr = old
+	*file = old
 	b, _ := io.ReadAll(r)
 	return string(b)
 }

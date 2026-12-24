@@ -78,10 +78,16 @@ func fakeZAP(dir string, args []string) {
 	props, err := os.ReadFile(arg("-configfile"))
 	must(err)
 	must(os.WriteFile(filepath.Join(dir, "props"), props, 0o600))
+	for _, set := range strings.Split(string(props), "\n") { // as ZAP does
+		if name, value, is := strings.Cut(set, "="); is {
+			fmt.Printf("5 [main] INFO  org.parosproxy.paros.common.AbstractParam - Setting config %s = %s was null\n", name, value)
+		}
+	}
 	for exists("hold") {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if exists("exit") {
+		fmt.Print("no line's end")
 		os.Exit(3)
 	}
 
@@ -281,9 +287,18 @@ func TestRunPassesOnZAPsExitCode(t *testing.T) {
 	fake := world(t)
 	touch(t, fake, "exit")
 	var code int
-	out := captureStderr(t, func() { code = start(t)() })
+	var log string
+	out := captureStderr(t, func() {
+		log = capture(t, &os.Stdout, func() { code = start(t)() })
+	})
 	if code != 3 || !strings.Contains(out, "ZAP exited (exit 3)") {
 		t.Errorf("exit code %d\n%s", code, out)
+	}
+	if !strings.HasSuffix(log, "no line's end") {
+		t.Errorf("ZAP's last words are missing:\n%s", log)
+	}
+	if key := strings.TrimSpace(contents(Home, "api-key")); key == "" || strings.Contains(log, key) || !strings.Contains(log, " api.key = (hidden) was null\n") {
+		t.Errorf("the API key is in the log:\n%s", log)
 	}
 	if left := optionFiles(); len(left) != 0 {
 		t.Errorf("options file left behind: %v", left)

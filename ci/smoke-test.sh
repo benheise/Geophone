@@ -123,6 +123,7 @@ check "JVM sized for the container (heap 70%, direct memory capped)" bash -c 'gr
 
 key=$(docker exec "$main" /usr/bin/zap-launcher api-key)
 check "generated API key is 64 hex characters" bash -c '[[ $1 =~ ^[0-9a-f]{64}$ ]]' _ "$key"
+check "and not in the container's log, though ZAP logs its options" bash -c '! grep -qF "$1" <<<"$2" && grep -q "api.key = (hidden)" <<<"$2"' _ "$key" "$logs"
 
 modes=$(docker run --rm -u 65532 --entrypoint /bin/sh -v "$vol:/h" "$helper" -c 'stat -c "%a %u %n" /h /h/api-key /h/ca/zap-root-ca.pem /h/ca/zap-root-ca.crt' 2>&1)
 check "volume, key and CA private key are 0700/0600 and owned by 65532" bash -c 'grep -q "^700 65532 /h$" <<<"$1" && grep -q "^600 65532 /h/api-key$" <<<"$1" && grep -q "^600 65532 /h/ca/zap-root-ca.pem$" <<<"$1"' _ "$modes"

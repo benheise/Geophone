@@ -41,7 +41,10 @@ applying, so every waiver is revisited.
   frame from the browser. ZAP restarts with its session intact.
 - **The API key** crosses the network only inside TLS (`https://zap/`). It
   is a master key: it reads every captured request and can reconfigure ZAP,
-  including its upstream proxy and root CA.
+  including its upstream proxy and root CA. Builds before 2026-12-25 have it
+  in the container's log, where ZAP writes its options at every start. If
+  others could read that log (Portainer users, a log collector), replace the
+  key: stop ZAP, delete `api-key` from its volume, and start it again.
 - **The volume** at `/home/zap` holds the root CA's private key and the
   recorded sessions (the newest `ZAP_SESSION_KEEP`), decrypted. Anyone who can
   read it, a backup or a Portainer admin included, can impersonate any site
