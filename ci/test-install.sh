@@ -22,7 +22,8 @@ export T=$t PAGE_WAIT_SECONDS=1 CHECK_URLS=https://page.test/ PATH="$t/bin:$PATH
 #   broken       a jq condition on a container: such a one keeps restarting
 #   upfails      a pattern: "docker compose up" fails while it is in the
 #                compose file
-#   signal       the next "up" sends this signal to the installer (pid)
+#   signal       "HUP up": the next "up" sends this signal to the installer
+#                (pid); "pull" and "stop" can, too
 #   powercut     exists: the installer and update.sh are killed when that first
 #                looks at the compose files
 #   log          what was done
@@ -33,6 +34,12 @@ file() { echo "$S/c/$1.json"; }
 has() { [ -e "$(file "$1")" ]; }
 log() { echo "$*" >>"$S/log"; }
 change() { jq "$2" "$(file "$1")" >"$S/tmp" && mv "$S/tmp" "$(file "$1")"; }
+hit() { # up, pull or stop: does a signal come now?
+  local sig cmd
+  [ -e "$S/signal" ] && read -r sig cmd <"$S/signal" && [ "$cmd" = "$1" ] || return 0
+  rm "$S/signal"; kill "-$sig" "$(cat "$S/pid")"
+  [ "$sig" != KILL ] || kill -KILL "$PPID" 2>/dev/null
+}
 broken() { [ -e "$S/broken" ] && jq -e "$(cat "$S/broken")" "$(file "$1")" >/dev/null; }
 args=("$@"); last=${args[-1]}
 case "$*" in
@@ -50,7 +57,8 @@ case "$*" in
     esac ;;
   "image inspect "*) f=$S/img/${last#sha256:}.json; [ -e "$f" ] || exit 1
     case "$*" in *Created*) jq -r .Created "$f" ;; *) jq -s . "$f" ;; esac ;;
-  "image rm "* | "pull "*) log "$1 $last" ;;
+  "image rm "*) log "$1 $last" ;;
+  "pull "*) log "$1 $last"; hit pull ;;
   "network inspect "*) cat "$S/net/$last" 2>/dev/null ;;
   "network rm "*) rm -f "$S/net/$last" ;;
   "network create --subnet "*) ! grep -qsxF "$4 " "$S"/net/* && echo "$4 " >"$S/net/$5" ;;
@@ -69,7 +77,7 @@ case "$*" in
       *State*) st=$(jq -r .State.Status "$f"); if [ "$st" != running ]; then echo "$st"; elif broken "$last"; then echo restarting; else echo healthy; fi ;;
       *) jq -s . "$f" ;;
     esac ;;
-  "stop "*) has "$last" && change "$last" '.State.Status = "exited"' && log "stop $last" ;;
+  "stop "*) has "$last" && change "$last" '.State.Status = "exited"' && log "stop $last"; hit stop ;;
   "start "*) has "$last" && change "$last" '.State.Status = "running"' && log "start $last" ;;
   "rename "*) has "$2" && ! has "$3" && change "$2" ".Name = \"/$3\"" && mv "$(file "$2")" "$(file "$3")" && log "rename $2 $3" ;;
   "rm "*) rc=1; for n in "${args[@]:1}"; do if has "$n"; then rm "$(file "$n")"; log "rm $n"; rc=0; fi; done; exit $rc ;;
@@ -94,7 +102,7 @@ case "$*" in
         echo "Error response from daemon: Conflict. The container name \"/$name\" is already in use" >&2; exit 1; fi
       mv "$S/new" "$(file "$name")"; log "up $name"
     done
-    if [ -e "$S/signal" ]; then sig=$(cat "$S/signal"); rm "$S/signal"; kill "-$sig" "$(cat "$S/pid")"; [ "$sig" != KILL ] || kill -KILL "$PPID"; fi ;;
+    hit up ;;
   compose*" down"*) for f in "$S"/c/*.json; do
       if [ "$(jq -r '.Config.Labels["com.docker.compose.project.working_dir"]' "$f")" = "$PWD" ]; then rm "$f"; log "down $(basename "$f" .json)"; fi; done ;;
   *) echo "stand-in docker: $*" >&2; exit 97 ;;
@@ -205,7 +213,7 @@ note="before it is in use" expect 137 "Starting the build" "${install[@]}" --dir
 is zap '.HostConfig.PidsLimit == 256' "the proxy still runs with the old file"
 what="the nightly run after that"
 expect 1 "again: the zap container is restarting" "$DIR/update.sh"
-what="the installer, cut short again while the containers start"; echo KILL >"$S/signal"
+what="the installer, cut short again while the containers start"; echo KILL up >"$S/signal"
 expect 137 "Starting the build" "${install[@]}" --dir "$DIR"
 until flock -n "$DIR/.update.lock" true; do nap; done   # update.sh outlives the installer here
 what="the installer, once more"
@@ -284,13 +292,22 @@ world "a takeover from a container whose image is gone"; portainer; rm "$S/img/o
 expect 0 "is running" "${install[@]}" --dir "$DIR"
 world "a takeover from a newer build"; portainer; echo "1 9999" >"$S/latest"
 expect 1 "refusing to go back" "${install[@]}" --dir "$DIR"; untouched
-world "a takeover cut off by a lost connection"; portainer; echo HUP >"$S/signal"
+world "a takeover cut off by a lost connection"; portainer; echo HUP up >"$S/signal"
 expect 129 "putting the previous containers back" "${install[@]}" --dir "$DIR"; back
-world "a takeover cut off by a power cut"; portainer; echo KILL >"$S/signal"
-expect 137 "Verifying" "${install[@]}" --dir "$DIR"
-what="and run again"
-expect 0 "is running" "${install[@]}" --dir "$DIR"
-is zap '.Mounts | any(.Name == "zap_zap-data")' "the data is still in use"
+for when in up stop; do   # while the new containers start, or the old ones stop
+  world "a takeover cut off by a power cut (docker $when)"; portainer; echo "KILL $when" >"$S/signal"
+  expect 137 "Verifying" "${install[@]}" --dir "$DIR"
+  what="and run again"
+  expect 0 "is running" "${install[@]}" --dir "$DIR"
+  is zap '.Mounts | any(.Name == "zap_zap-data")' "the data is still in use"
+done
+for sig in KILL HUP; do
+  world "a takeover cut off during the download ($sig)"; portainer; echo "$sig pull" >"$S/signal"
+  expect $((128 + $(kill -l "$sig"))) "Verifying" "${install[@]}" --dir "$DIR"; untouched
+  what="and run again"
+  expect 0 "is running" "${install[@]}" --dir "$DIR"
+  is zap '.Mounts | any(.Name == "zap_zap-data")' "the data is still in use"
+done
 
 # The lines install.sh fills in
 stack=$root/deploy/portainer-stack.yml

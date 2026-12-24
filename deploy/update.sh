@@ -14,15 +14,18 @@
 #     leaves time to notice an unexpected or bad build before it lands. (Not
 #     the build time: a build can wait days for its release approval.) A newer
 #     build takes the place of one that still waits. When that has gone on for
-#     a week, the newest build that has waited long enough is installed.
+#     a week, or the newest build has only one of its images, the newest one
+#     that has waited long enough is installed.
 # Before switching, it checks that this machine is online, so an outage is not
 # blamed on a new build. After switching, both containers must become healthy
 # AND a page must load through the proxy, or the previous pair is restored. If
 # that one works, the new one is to blame and is not tried again here. If it
 # doesn't either (the port is taken, the disk is full), every run tries again
-# and fails until it does. A run cut short after the switch (power loss,
-# reboot) is finished by the next run. The volumes (root CA, API key, sessions,
-# findings) are never touched, so browsers keep trusting the proxy.
+# and fails until it does. So it does when Docker could not start the proxy
+# after a reboot, but not when someone stopped it. A run cut short after the
+# switch (power loss, reboot) is finished by the next run. The volumes (root CA,
+# API key, sessions, findings) are never touched, so browsers keep trusting the
+# proxy.
 #
 # usage: update.sh                   check, and update when a build is due
 #        update.sh --check           verify the newest build and say what a run
@@ -131,12 +134,15 @@ if ! flock -n 9; then
   if [ "$mode" = update ]; then exit 0; else exit 1; fi
 fi
 TMP=$(mktemp -d)
+complete=""   # set where a run ends well
 # shellcheck disable=SC2329  # called by the EXIT trap
 on_exit() {
-  local rc=$?
+  local rc=$?   # after a signal, the status of whatever came last: 0, often enough
   rm -rf "$TMP"
   [ "$mode" = update ] || return 0
-  if [ "$rc" = 0 ]; then rm -f .failed; else ping_hc /fail; fi
+  if [ -n "$complete" ]; then rm -f .failed; return 0; fi
+  [ "$rc" != 0 ] || echo "the run was stopped before it was done" >>.failed || true
+  ping_hc /fail
 }
 trap on_exit EXIT
 [ "$mode" != update ] || : >.failed
@@ -166,15 +172,21 @@ health() { # container; prints one word
   s=$(docker inspect -f '{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null) || s=missing
   echo "$s"
 }
-started() { # container image: has Docker started this container, with this image?
+started() { # container [image]: has Docker started it? Fails with 2 if there is no such container (with this image)
   local image status code error
-  read -r image status code error < <(docker inspect -f '{{.Config.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' "$1" 2>/dev/null) || return 1
-  [ "$image" = "$2" ] || return 1
+  read -r image status code error < <(docker inspect -f '{{.Config.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' "$1" 2>/dev/null) || return 2
+  [ "$image" = "${2:-$image}" ] || return 2
   # An image whose program can't be run (126 or 127) is at fault itself. Other
   # errors are Docker's: the port is taken, or this machine has lost the address.
   case "$code" in 126 | 127) return 0 ;; esac
   [ -z "$error" ] && [ "$status" != created ]
 }
+refused() { # container: is it down because Docker could not start it? (Nobody stopped it.)
+  local rc=0
+  started "$1" || rc=$?
+  [ "$rc" = 1 ]
+}
+running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 restarts() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0; }
 wait_healthy() { # container seconds; prints the final state
   # A container may fail a few times before it works: on a first install, the
@@ -268,7 +280,7 @@ compose_ok() {
   return 1
 }
 activate() { # pair: point compose at it and start it; fails if compose does
-  local z s v out up try
+  local z s v out up try cause
   read -r z s _ v <<<"$1"
   putval .env GEOPHONE_IMAGE "$z"
   putval .env GEOPHONE_VERSION "$v"
@@ -277,19 +289,29 @@ activate() { # pair: point compose at it and start it; fails if compose does
   fi
   # Whether the new containers work is judged by the checks that follow. Only
   # their absence is dealt with here: a run cut short in the middle of an "up"
-  # can leave half-replaced containers that the next "up" trips over, and
-  # "down" clears them (it leaves the volumes alone). But not while a proxy
-  # still runs: Docker may have refused the new one before it touched that.
+  # can leave half-replaced containers, which the next "up" trips over or
+  # starts under their temporary names. "down" clears them all (it leaves the
+  # volumes alone), and "rm" the sidecar's while ZAP runs. A container that runs
+  # under its own name is left alone: Docker may have refused the new one before
+  # it touched that.
   for try in 1 2 3; do
     up=0
     out=$(docker compose --progress quiet up -d 2>&1) || up=1
     if started zap "$z" && { [ "$s" = - ] || started zap-sidecar "$s"; }; then break; fi
     [ "$try" != 3 ] || break
     echo "docker compose did not start the containers (attempt $try): $(tail -n 2 <<<"$out")" >&2
-    [ "$(docker inspect -f '{{.State.Running}}' zap 2>/dev/null)" = true ] || docker compose --progress quiet down || true
+    if ! running zap; then
+      docker compose --progress quiet down || true
+    elif [ "$s" != - ] && ! running zap-sidecar; then
+      docker compose --progress quiet rm --stop --force sidecar || true
+    fi
   done
-  [ "$up" = 0 ] || err "docker compose up failed: $(tail -n 2 <<<"$out")"
-  return "$up"
+  [ "$up" = 0 ] && return 0
+  # Its words can quote a setting, host names included (see err)
+  tail -n 2 <<<"$out" | sed 's/^/   /' >&2
+  cause=$(grep -oiE 'port is already allocated|address already in use|cannot assign requested address|no space left on device' <<<"$out" | head -1) || cause=""
+  err "docker compose up failed${cause:+: $cause}. The log says more"
+  return 1
 }
 pull() { # image...
   local i
@@ -338,10 +360,10 @@ passed() { # pair: neither it nor the builds seen before it wait any longer
 }
 # The timer starts up to 30 minutes late, so an almost full hour counts as full
 hours_since() { echo $((($(date +%s) - $1 + 3000) / 3600)); }   # epoch
-# Every build has its own wait, so builds that keep coming faster than that
-# would never be installed. A week after the first of them was seen, the newest
-# one that has waited is due. Prints it: "zap-image sidecar-image".
-overdue() {
+# The newest build that has waited long enough, of those first seen here after
+# the one that runs, if the first of them was seen at least so many hours ago.
+# Prints "zap-image sidecar-image".
+waited() { # hours
   local z s at first="" due=""
   while read -r z s at; do
     if [ "$SIDECAR" = 0 ]; then s=-; elif [ "$s" = - ]; then continue; fi
@@ -349,7 +371,7 @@ overdue() {
     first=${first:-$at}
     [ "$(hours_since "$at")" -lt "$MIN_AGE" ] || due="$z $s"
   done < <(seen_after "$cur")   # the first version of this script kept the line of the build it installed
-  [ -n "$due" ] && [ "$(hours_since "$first")" -ge 168 ] && echo "$due"
+  [ -n "$due" ] && [ "$(hours_since "$first")" -ge "$1" ] && echo "$due"
 }
 
 # Start a pair that was installed here before. Sets "why" if it doesn't work,
@@ -365,18 +387,20 @@ restart() { # pair
 }
 # Judge the pair that was just activated, and go back if it fails. In .state,
 # PENDING_FROM names the pair before it ("none" for a first install), and
-# PENDING_BLAME says whether a failure is the new build's fault (1 or 0); with
-# "back" in front of that, it did fail, and the way back has begun.
+# PENDING_BLAME says whether a failure is the new build's fault: 1 or 0, or
+# "rollback" if it isn't and the pair before is not to be installed again once
+# this one works. With "back" in front, it did fail, and the way back has begun.
 settle() {
   local new prev blame reason older
   new=$(getval .state PENDING_TO); prev=$(getval .state PENDING_FROM); blame=$(getval .state PENDING_BLAME)
   [ "$prev" != none ] || prev=""
   older=$(getval .state PREVIOUS)
   if [[ "$blame" != back* ]]; then
-    reason=$(why_unhealthy "$new") || blame=0
+    reason=$(why_unhealthy "$new") || [ "$blame" != 1 ] || blame=0
     if [ -z "$reason" ]; then
       putval .state CURRENT "$new"
       putval .state UNPROVEN
+      [ "$blame" != rollback ] || [ -z "$prev" ] || skip "$prev"
       # Where only the sidecar came back, the pair to go back to stays the same
       if [ -n "$prev" ] && ! same_build "$prev" "$new"; then
         putval .state PREVIOUS "$prev"
@@ -410,13 +434,13 @@ settle() {
   # first has none before it.
   if [ "$blame" = back1 ] && [ -n "$prev" ] && [ -z "$why" ]; then
     skip "$new"
-  elif [ "$mode" = update ]; then
+  elif [ "$mode" = update ] && [ "$blame" != backrollback ]; then
     err "$(version_of "$new") will be tried again"
   fi
   putval .state PENDING_TO; putval .state PENDING_FROM; putval .state PENDING_BLAME
   return 1
 }
-switch_to() { # new pair, blame (1/0)
+switch_to() { # new pair, blame (1, 0 or rollback)
   # From here until settle() has finished, .state says where to go back to
   putval .state PENDING_BLAME "$2"
   putval .state PENDING_FROM "$(getval .state CURRENT | grep . || echo none)"
@@ -455,8 +479,7 @@ if [ "$mode" = --rollback ]; then
   [ "$SIDECAR" = 1 ] || prev=$(alone "$prev")
   compose_ok || exit 1
   say "rolling back: $(version_of "$cur") -> $(version_of "$prev")"
-  skip "$cur"
-  switch_to "$prev" 0 || exit 1
+  switch_to "$prev" rollback || exit 1
   say "$(version_of "$cur") will not be installed again here; the next newer build will"
   exit 0
 fi
@@ -478,19 +501,35 @@ if [ "$mode" = --apply ]; then
   exit 0
 fi
 
+# ---- a proxy that is down: start it, whatever comes of the rest ----
+# The registry may not answer, and the newest build may not verify, or wait
+down=""
+if [ -z "$cur" ]; then
+  :
+elif [ -n "$(getval .state UNPROVEN)" ]; then
+  down="did not work when it was last started here"
+elif refused zap || { [ "$cur" != "$(alone "$cur")" ] && refused zap-sidecar; }; then
+  down="is down: Docker could not start it"
+fi
+[ -z "$down" ] || say "$(version_of "$cur") $down, so a run starts it again"
+broken=""   # why it still doesn't work
+if [ -n "$down" ] && [ "$mode" = update ]; then
+  compose_ok || exit 1
+  restart "$cur" || why=${why:-docker compose fails, although the containers from before still run}
+  broken=$why
+  if [ -n "$broken" ]; then
+    show_logs
+    err "started $(version_of "$cur") again: $broken"
+  else
+    say "it works now"
+    notify "Geophone on $(hostname) works again: $(version_of "$cur")"
+  fi
+fi
+
 # ---- the newest build ----
 nothing_to_do() {
-  if [ -n "$cur" ] && [ -n "$(getval .state UNPROVEN)" ]; then
-    say "$(version_of "$cur") did not work when it was last started here, so a run starts it again"
-    if [ "$mode" = update ]; then
-      compose_ok || exit 1
-      restart "$cur" || why=${why:-docker compose fails, although the containers from before still run}
-      if [ -n "$why" ]; then show_logs; err "started $(version_of "$cur") again: $why"; exit 1; fi
-      say "it works now"
-      notify "Geophone on $(hostname) works again: $(version_of "$cur")"
-    fi
-  fi
-  [ "$mode" != update ] || ping_hc
+  [ -z "$broken" ] || exit 1
+  if [ "$mode" = update ]; then ping_hc; complete=1; fi
   exit 0
 }
 digest_of() { # image name; prints image@digest for its tag "latest"
@@ -546,16 +585,19 @@ read_build() { # zap-image sidecar-image
     # One CI run builds both on the same runner, minutes apart. A bigger gap
     # means this run fell between the two tags moving.
     gap=$((sbuilt - built)); gap=${gap#-}
-    if [ "$rev" != "$srev" ] || [ "$gap" -gt 10800 ]; then return 2; fi
+    if [ "$rev" != "$srev" ] || [ "$gap" -gt 10800 ]; then
+      [ "$built" -le "$sbuilt" ] || built=$sbuilt   # the last time both were
+      return 2
+    fi
   fi
   new="$1 $2 $built $zapver-$(date -u -d "@$built" +%Y%m%d)-${rev:0:7}"
 }
 # Images are rebuilt every week. A much older newest build means the pipeline
 # has stopped, and "up to date" would hide it.
-warn_if_stale() {
+warn_if_stale() { # [which]
   local msg last age_d=$(((now - built) / 86400))
   if [ "$MAX_AGE_D" -eq 0 ] || [ "$age_d" -le "$MAX_AGE_D" ]; then return 0; fi
-  msg="The newest Geophone build ($(version_of "$new")) is $age_d days old. Images are rebuilt weekly, so the pipeline has stopped and this proxy is not getting fixes. Check https://github.com/$REPO/actions"
+  msg="The newest Geophone build ${1:-($(version_of "$new"))} is $age_d days old. Images are rebuilt weekly, so the pipeline has stopped and this proxy is not getting fixes. Check https://github.com/$REPO/actions"
   err "warning: $msg"
   last=$(getval .state STALE_NOTIFIED)
   if [ "$mode" = update ] && [ $((now - ${last:-0})) -ge 604800 ]; then notify "$msg"; putval .state STALE_NOTIFIED "$now"; fi
@@ -575,39 +617,56 @@ if [ "$zap $side" = "$(images_of "$cur")" ]; then
   say "up to date: $(version_of "$cur")"
   nothing_to_do
 fi
+take_waited() { # hours, why: go on with the build that waited prints, if it is newer than what runs
+  local due
+  due=$(waited "$1") || nothing_to_do
+  read -r zap side <<<"$due"
+  { read_build "$zap" "$side" && [ "$built" -gt "${cur_built:-0}" ]; } || nothing_to_do
+  say "but $2: $(version_of "$new")"
+}
 rc=0
 read_build "$zap" "$side" || rc=$?
 if [ "$rc" = 2 ]; then
   msg="the two latest images are not from the same build (a publish is under way?)"
   [ "$mode" != --pull ] || { err "$msg; nothing downloaded. Try again in a few minutes"; exit 1; }
   say "$msg; trying again next time"
-  nothing_to_do
-fi
-[ "$rc" = 0 ] || exit 1
-say "newest build: $(version_of "$new"), built $(date -u -d "@$built" '+%F %H:%M UTC')"
-if skipped "$zap $side"; then
-  warn_if_stale
-  say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
-  nothing_to_do
-fi
-since=$(first_seen "$zap" "$side")
-if [ -z "$since" ]; then
-  verify "$zap" "$side" || exit 1
-  since=$now
-  if [ "$mode" = update ]; then edit .state 1 "" "SEEN=$zap $side $now"; fi
-fi
-warn_if_stale
-
-if [ -n "$cur_built" ] && [ "$built" -lt "$cur_built" ] && [ "${ALLOW_DOWNGRADE:-0}" != 1 ]; then
-  # Every build is signed, so an old one put back under "latest" would verify
-  err "refusing to go back from what runs here, $(version_of "$cur"), to the older $(version_of "$new") (ALLOW_DOWNGRADE=1 overrides)"
+  # Or it stopped halfway. That must not hold up the build before it for good,
+  # nor hide that no fixes arrive
+  warn_if_stale "with both images"
+  take_waited 0 "the newest one with both has waited long enough"
+elif [ "$rc" != 0 ]; then
   exit 1
-elif [ "$zap -" != "$(images_of "$cur")" ] && [ "$(hours_since "$since")" -lt "$MIN_AGE" ]; then   # equal: only the sidecar was turned on
-  say "it was first seen here $(hours_since "$since") h ago and will be installed $MIN_AGE h after that (MIN_RELEASE_AGE_HOURS). Running: $(version_of "$cur")"
-  older=$(overdue) || nothing_to_do
-  read -r zap side <<<"$older"
-  { read_build "$zap" "$side" && [ "$built" -gt "${cur_built:-0}" ]; } || nothing_to_do
-  say "but new builds have come for a week without a pause, so this takes the newest one that has waited: $(version_of "$new")"
+else
+  say "newest build: $(version_of "$new"), built $(date -u -d "@$built" '+%F %H:%M UTC')"
+  if skipped "$zap $side"; then
+    warn_if_stale
+    say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
+    nothing_to_do
+  fi
+  if [ "$built" -gt "$now" ]; then
+    # A Pi has no clock of its own while it is off. The wait would begin in the
+    # past, and be over as soon as the clock is set
+    err "this machine's clock is behind: it says $(date -u -d "@$now" '+%F %H:%M UTC'). Not going on before it is set"
+    exit 1
+  fi
+  since=$(first_seen "$zap" "$side")
+  if [ -z "$since" ]; then
+    verify "$zap" "$side" || exit 1
+    since=$now
+    if [ "$mode" = update ]; then edit .state 1 "" "SEEN=$zap $side $now"; fi
+  fi
+  warn_if_stale
+
+  if [ -n "$cur_built" ] && [ "$built" -lt "$cur_built" ] && [ "${ALLOW_DOWNGRADE:-0}" != 1 ]; then
+    # Every build is signed, so an old one put back under "latest" would verify
+    err "refusing to go back from what runs here, $(version_of "$cur"), to the older $(version_of "$new") (ALLOW_DOWNGRADE=1 overrides)"
+    exit 1
+  elif [ "$zap -" != "$(images_of "$cur")" ] && [ "$(hours_since "$since")" -lt "$MIN_AGE" ]; then   # equal: only the sidecar was turned on
+    say "it was first seen here $(hours_since "$since") h ago and will be installed $MIN_AGE h after that (MIN_RELEASE_AGE_HOURS). Running: $(version_of "$cur")"
+    # Builds that keep coming faster than the wait would never be installed. A
+    # week after the first of them was seen, the newest that has waited is due
+    take_waited 168 "new builds have come for a week without a pause, so this takes the newest one that has waited"
+  fi
 fi
 verify "$zap" "$side" || exit 1
 say "verified: $(version_of "$new")"
@@ -661,3 +720,4 @@ if [ -n "$changed" ]; then
 fi
 notify "$msg"
 ping_hc
+complete=1

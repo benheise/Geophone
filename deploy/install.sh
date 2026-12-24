@@ -388,11 +388,11 @@ case "$OLD" in
         while read -r key name; do printf '  %s: {external: true, name: "%s"}\n' "$key" "$name"; done <<<"$vols"
       fi
     } >"$TMPD/override.yml"
-    install -m 0600 "$TMPD/override.yml" "$OVERRIDE"
-    (cd "$DIR" && GEOPHONE_IMAGE=x docker compose config -q) || { mv "$OVERRIDE" "$OVERRIDE.failed"; die "the settings of the running container did not carry over cleanly; see $OVERRIDE.failed. The container was not touched."; }
+    (cd "$DIR" && GEOPHONE_IMAGE=x docker compose -f docker-compose.yml -f "$TMPD/override.yml" config -q) ||
+      { install -m 0600 "$TMPD/override.yml" "$OVERRIDE.failed"; die "the settings of the running container did not carry over cleanly; see $OVERRIDE.failed. The container was not touched."; }
     ok "port $port and volumes: $(volumes_of zap | awk '{print $2}' | sort -u | paste -sd' ')"
-    ok "settings written to $OVERRIDE:"
-    sed -n '/^services:/,$p' "$OVERRIDE" | sed -E 's/^( +ZAP_API_KEY: ).*/\1(not shown)/; s/^/       /'
+    ok "settings for $OVERRIDE:"
+    sed -n '/^services:/,$p' "$TMPD/override.yml" | sed -E 's/^( +ZAP_API_KEY: ).*/\1(not shown)/; s/^/       /'
     ;;
   none)
     step "New installation"
@@ -459,7 +459,7 @@ fi
 step "Verifying the newest images and starting them (a few minutes)"
 if [ "$OLD" = other ]; then
   # Verify and download while the old proxy still runs, to keep the gap short
-  updater --pull || { mv "$OVERRIDE" "$OVERRIDE.failed"; die "the newest images were not verified and downloaded (above). The running container was not touched."; }
+  updater --pull || die "the newest images were not verified and downloaded (above). The running container was not touched."
   # From here until the new ones pass, any exit puts the old containers back
   SWITCHING=1
   for c in zap-sidecar zap; do
@@ -468,6 +468,9 @@ if [ "$OLD" = other ]; then
     docker stop -t 60 "$c" >/dev/null
     docker rename "$c" "$c-replaced"
   done
+  # Only now: after a power cut, the containers under their new names tell the
+  # next run to undo this first. A run cut short before that left nothing behind
+  install -m 0600 "$TMPD/override.yml" "$OVERRIDE"
 fi
 updater || die "the update did not go through (above)."
 # update.sh also ends well when it had nothing to do or another run held its lock
