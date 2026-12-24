@@ -32,15 +32,19 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 #   die       exists: update.sh is killed after the next "up", or during the
 #             next "docker restart", which leaves the containers stopped. If it
 #             holds anything, after the "up" that follows
+#   dieup     exists: it is killed as it calls "up", before that does anything
 #   diecp     exists: it is killed after the next "docker cp" into the volume
+#   diestate  exists: it is killed after the next change of .state
 #   term      exists: update.sh is told to stop during the next "up"
 #   log       what was done: up, down, pull, rm, verify, ping, cp, restart, stop
 #   notified  the notifications
 #   running   the containers' images; started how Docker fared with them, and
 #             sidecar-started, if it exists, with the sidecar
-#   volume    what ZAP's volume has of the keys. An "up" without one makes them,
-#             and every start writes the certificate that ZAP uses into it. As
+#   volume    what ZAP's volume has of the keys. Every start makes those that are
+#             missing, and writes the certificate that ZAP uses into it. As
 #             compose does, an "up" leaves alone what runs already
+#   badkeys   exists: ZAP could not start with them, and tries over and over
+#   rootsca   exists: nor can it write to the folder of its root CA
 #   own-ca    exists: the root CA that ZAP uses in place of the one in there
 #   env       the variables of ZAP's container
 #   lock      exists: until the proxy is looked at while no update.sh has the lock
@@ -48,7 +52,7 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 #   cplater   exists: so it does after the next "up"
 #   cphangs   exists: "docker cp" stops after the first bytes of a file
 #   theirs    exists: chown and chmod may not change anything
-#   full      exists: the disk is
+#   full      exists: the disk is, for df and sync
 #   says      exists: what the health checks answer, as a line of JSON
 #   justnow   exists: the line comes back as soon as someone asks for a page
 #             without the proxy
@@ -63,10 +67,15 @@ name() { [ -z "$1" ] || printf "\\x${1: -2}"; }   # of a digest or reference
 running() { name "$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")"; }
 started() { if [ "$1" = s ] && [ -e "$T/sidecar-started" ]; then cat "$T/sidecar-started"; else cat "$T/started"; fi; }
 is() { grep -qx "$(running) $1" "$T/broken" 2>/dev/null; }
-start() {
-  if [ -e "$T/own-ca" ]; then cat "$T/own-ca"; else cat "$T/volume/ca/zap-root-ca.pem"; fi 2>/dev/null |
-    sed '/END CERT/q' >"$T/crt"
-  if [ -s "$T/crt" ]; then mkdir -p "$T/volume/ca"; mv "$T/crt" "$T/volume/ca/zap-root-ca.crt"; else rm "$T/crt"; fi
+start() { # as ZAP's launcher does
+  local v=$T/volume ca=$T/volume/ca/zap-root-ca.pem own=""
+  ! grep -qs ^ZAP_API_KEY "$T/env" || own=1
+  [ -e "$v/api-key" ] || [ -n "$own" ] || "$T/keys" api-key
+  if [ -e "$T/own-ca" ]; then ca=$T/own-ca; elif [ ! -e "$ca" ]; then "$T/keys" ca; fi
+  rm -f "$T/badkeys"
+  { openssl x509 <"$ca" >"$T/crt" && { [ -e "$T/own-ca" ] || openssl pkey -noout <"$ca"; } &&
+      { [ -n "$own" ] || grep -qE '^ *[A-Za-z0-9._~-]{16,} *$' "$v/api-key"; } &&
+      [ ! -e "$T/rootsca" ] && mkdir -p "$v/ca" && cp "$T/crt" "$v/ca/zap-root-ca.crt"; } 2>/dev/null || touch "$T/badkeys"
 }
 [ "$1" != version ] || [ ! -e "$T/dockerdies" ] || { mv "$T/dockerdies" "$T/nodocker"; exit 0; }
 [ ! -e "$T/nodocker" ] || [ "$1" = buildx ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -89,7 +98,11 @@ case "$*" in
     cat "$T/volume/ca/zap-root-ca.crt" ;;
   "cp - zap:/home/zap")
     [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }
-    tee "$T/tar" | tar -x --no-same-owner -C "$T/volume"
+    cat >"$T/tar"
+    # A folder that isn't in there is made by Docker, for root
+    if tar -tf "$T/tar" | grep -qx ca/; then rm -f "$T/rootsca"
+    elif tar -tf "$T/tar" | grep -q ^ca/ && [ ! -e "$T/volume/ca" ]; then touch "$T/rootsca"; fi
+    tar -x --no-same-owner -C "$T/volume" -f "$T/tar"
     [ ! -e "$T/diecp" ] || { rm "$T/diecp"; kill -KILL "$(cat "$T/pid")"; } ;;
   "cp zap"*:/home/zap/*" -")
     [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }
@@ -102,22 +115,23 @@ case "$*" in
   "stop "*) shift; echo "stop $*" >>"$T/log"; echo "exited 0 " >"$T/started" ;;
   inspect*) # health
     [ -s "$T/running" ] || { echo; exit 1; }
-    [ ! -e "$T/keyslater" ] || { rm "$T/keyslater"; "$T/keys"; start; }
-    st=healthy k=$(cat "$T/restarts"); ! is crashing || { st=restarting; k=$((k + 1)); }
+    [ ! -e "$T/keyslater" ] || { rm "$T/keyslater"; start; }
+    st=healthy k=$(cat "$T/restarts")
+    if is crashing || [ -e "$T/badkeys" ]; then st=restarting; k=$((k + 1)); fi
     ! grep -qE 'created|exited' "$T/started" || st=$(cut -d' ' -f1 "$T/started")
     if [ -s "$T/states" ]; then read -r st k <"$T/states"; sed -i 1d "$T/states"; fi
     echo "$k" >"$T/restarts"; echo "$st" ;;
   "port zap") echo "8090/tcp -> 0.0.0.0:8090" ;;
   compose*config*) [ ! -e "$T/badconfig" ] || { cat "$T/badconfig" >&2; exit 1; } ;;
-  compose*logs*) printf 'zap  | %s\n' "egress guard: visited.example: certificate verification failed" "5 [main] INFO  AbstractParam - Setting config api.key = the-key was null" ;;
+  compose*logs*) printf 'zap  | %s\n' "egress guard: visited.example: certificate verification failed" "5 [main] INFO  AbstractParam - Setting config api.key = the-key was the-key-before" ;;
   compose*up*)
+    [ ! -e "$T/dieup" ] || { rm "$T/dieup"; kill -KILL "$(cat "$T/pid")"; exit; }
     [ ! -e "$T/upfails" ] || { echo "Error response from daemon: $(cat "$T/upfails")" >&2; exit 1; }
     before=$(grep '^s ' "$T/running" 2>/dev/null) zap=$(grep '^z ' "$T/running" 2>/dev/null)
     { sed -n 's/^GEOPHONE_IMAGE=/z /p; s/^GEOPHONE_SIDECAR_IMAGE=/s /p' "$T/dir/.env"; } >"$T/running"
     if [ -e "$T/half" ]; then sed -i '/^s /d' "$T/running"; [ ! -s "$T/half" ] || echo "$before" >>"$T/running"; fi
     echo "up $(running)" >>"$T/log"
     [ ! -e "$T/lost" ] || rm -r "$T/lost" "$T/volume"
-    [ -e "$T/volume" ] || "$T/keys"
     [ "$zap" = "$(grep '^z ' "$T/running")" ] && grep -q running "$T/started" || start
     [ ! -e "$T/cplater" ] || mv "$T/cplater" "$T/cpfails"
     [ ! -e "$T/term" ] || { rm "$T/term"; kill -TERM "$(cat "$T/pid")"; }
@@ -159,10 +173,13 @@ esac
 S
 cat >"$t/keys" <<'S'
 #!/usr/bin/env bash
+# New ones, or only: api-key | ca
+mkdir -p "$T/volume"
+[ "${1:-api-key}" != api-key ] || date +a-key-made-at-%s-%N >"$T/volume/api-key"
+[ "${1:-ca}" = ca ] || exit 0
 mkdir -p "$T/volume/ca"
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$(date +%s-%N)" -keyout "$T/key" -out "$T/cert" 2>/dev/null
 cat "$T/cert" "$T/key" >"$T/volume/ca/zap-root-ca.pem"
-date +a-key-made-at-%s-%N >"$T/volume/api-key"
 S
 cat >"$t/bin/timeout" <<'S'
 #!/usr/bin/env bash
@@ -178,6 +195,15 @@ cp "$t/bin/chmod" "$t/bin/chown"
 cat >"$t/bin/df" <<'S'
 #!/bin/sh
 if [ -e "$T/full" ]; then printf 'Avail\n    0\n'; else PATH=/usr/bin:/bin exec df "$@"; fi
+S
+cat >"$t/bin/sync" <<'S'
+#!/bin/sh
+if [ -e "$T/full" ]; then exit 1; else PATH=/usr/bin:/bin exec sync "$@"; fi
+S
+cat >"$t/bin/mv" <<'S'
+#!/usr/bin/env bash
+PATH=/usr/bin:/bin mv "$@" || exit
+[ ! -e "$T/diestate" ] || [ "${*: -1}" != .state ] || { rm "$T/diestate"; kill -KILL "$(cat "$T/pid")"; }
 S
 printf '#!/bin/sh\n' >"$t/bin/cosign"
 printf '#!/bin/sh\n' >"$t/bin/sleep"

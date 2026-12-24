@@ -265,7 +265,7 @@ note="a restart would be the end of it" expect 1 "not touched. Put a copy of the
 cmp -s "$S/compose.yml" "$DIR/docker-compose.yml" || fail "$what: the compose file from before is not back"
 ! grep -q '^up' "$S/log" 2>/dev/null || fail "$what: it is started again"
 what="the night after that"
-expect 1 "is damaged" "$DIR/update.sh"; grep -q "works: healthy" "$S/out" || fail "$what: the proxy isn't looked at"
+expect 1 "has a damaged ca" "$DIR/update.sh"; grep -q "works: healthy" "$S/out" || fail "$what: the proxy isn't looked at"
 what="a copy is put back"
 expect 0 "the proxy works with them" "$DIR/update.sh" --restore "$(ls "$DIR/backup")"
 what="and then the installer"

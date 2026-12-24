@@ -47,7 +47,7 @@
 #                                    and .env, and check that they work
 #        update.sh --restore NAME    put a copy of the root CA and the API key
 #                                    back, after the volume was lost. Without
-#                                    a name, it lists them
+#                                    a name, it lists them, and changes nothing
 #        update.sh --notify-failure  tell NOTIFY_URL why the last run failed
 #                                    (OnFailure= hook)
 #
@@ -310,10 +310,10 @@ why_unhealthy() { # pair
   state=$(page_loads_within "${PAGE_WAIT_SECONDS:-90}") || echo "the proxy is healthy but $state"
 }
 # What the containers say, for this service's log only (see err). Older builds
-# have ZAP's API key in theirs
+# have ZAP's API key in theirs, and the one from before it
 show_logs() {
   { says zap; says zap-sidecar; docker compose logs --no-color --tail 8 2>/dev/null; } | printable |
-    sed -E 's/^/   /; s/( api\.key = )[^ ]+/\1(hidden)/' >&2 || true
+    sed -E 's/^/   /; s/( api\.key = ).*/\1(hidden)/' >&2 || true
 }
 
 # ---- a pair of images ----
@@ -438,12 +438,17 @@ waited() { # hours
 # or leaves that empty, and fails when compose does. Until neither happens,
 # .state says UNPROVEN, and the runs that follow try it again.
 restart() { # pair
-  local rc=0
-  # After a --restore that was cut short, they may still run with the keys from
-  # before, and compose leaves alone what runs
-  [ "$(getval .state UNPROVEN)" != restore ] || docker stop zap zap-sidecar >/dev/null 2>&1 || true
-  putval .state UNPROVEN 1
+  local c rc=0 old=""
+  if [ "$(getval .state UNPROVEN)" = restore ]; then
+    # That was cut short. What still runs may do so with the keys from before,
+    # and compose leaves it alone. But nothing is stopped before all is written:
+    # with a full disk, this script ends at the first file
+    for c in zap zap-sidecar; do ! running "$c" || old="$old $c"; done
+  else
+    putval .state UNPROVEN 1
+  fi
   activate "$1" || rc=1
+  for c in $old; do ! running "$c" || docker restart "$c" >/dev/null || rc=1; done
   why=$(why_unhealthy "$1") || true
   [ -n "$why" ] || [ "$rc" = 1 ] || putval .state UNPROVEN
   return "$rc"
@@ -518,8 +523,8 @@ switch_to() { # new pair, blame (1, 0 or rollback)
 # was ever in use here has one copy, in a folder named after the time it was
 # made. None is deleted: after a loss, the newest has the wrong root CA.
 saved=""     # the copy of those in use now
-unsaved=""   # why there is none, although there should be
-damaged=""   # set if that is because those in the volume are no good any more
+unsaved=""   # set if there should be one, and is none
+damaged=""   # the files in the volume that ZAP won't start with again, or not with the same root CA
 
 # The container reads what the whole internet sends it, so a file in its volume
 # can be anything. As a stream that is cut off, it leaves its name, its size and
@@ -543,92 +548,99 @@ is_whole() { # file text: is it what ZAP needs to start?
         END { exit !(whole["-----END CERTIFICATE-----"] && whole["-----END PRIVATE KEY-----"]) }' <<<"$2" && belong "$2" ;;
   esac
 }
-belong() { # text of a root CA: are its certificate and its key a pair, and neither damaged?
+belong() { # text of a root CA: are its certificate and its key a pair, and neither damaged? Sets "sure" if that is certain
   local cert key says
+  sure=""
   command -v openssl >/dev/null 2>&1 || return 0
   cert=$(printf '%s\n' "$1" | openssl x509 -noout -pubkey 2>/dev/null) || return 1
   key=$(printf '%s\n' "$1" | openssl pkey -check -pubout 2>/dev/null) || return 1
-  [ -n "$cert" ] && [[ "$key" == *"$cert"* ]] || return 1
-  # One that isn't self-signed can't be checked further
-  says=$(printf '%s\n' "$1" | openssl x509 2>/dev/null >"$TMP/cert" && openssl verify -check_ss_sig -CAfile "$TMP/cert" "$TMP/cert" 2>&1) || true
+  # OpenSSL 1.1 says that a key is invalid, but doesn't fail
+  [ -n "$cert" ] && [[ "$key" == *"$cert"* && "$key" != *invalid* ]] || return 1
+  says=$(printf '%s\n' "$1" | openssl x509 2>/dev/null >"$TMP/cert" && openssl verify -check_ss_sig -no_check_time -CAfile "$TMP/cert" "$TMP/cert" 2>&1) || true
+  # Only a self-signed one can be checked. A damaged name can make it look like another
+  [[ "$says" != *": OK" ]] || sure=1
   [[ "$says" != *"signature failure"* ]]
 }
-good() { # copy: is all that it has what ZAP needs?
-  local f
-  for f in ca/zap-root-ca.pem api-key; do
-    [ ! -e "$1/$f" ] || is_whole "$f" "$(text_of "$1/$f")" || return 1
-  done
+has() { [ -e "$1/$2" ] && is_whole "$2" "$(text_of "$1/$2")"; }   # copy file: one that ZAP can start with?
+usable() { # copy: without its root CA, one that had it is of no use
+  if [ -e "$1/ca/zap-root-ca.pem" ]; then has "$1" ca/zap-root-ca.pem; else has "$1" api-key; fi
 }
 own() { # container file: does it use one of the user's, and not the one in the volume?
   local set=ZAP_CA_FILE; [ "$2" != api-key ] || set='ZAP_API_KEY(_FILE)?'
   grep -qE "^$set=." <<<"$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$1" 2>/dev/null)"
 }
 no_copy() { # why
-  unsaved=$1
+  unsaved=1
   err "warning: no copy of the root CA and the API key in $DIR/backup: $1"
 }
 copy_keys() { # in a run that changes nothing, only see whether they can be copied
-  local from=zap new=backup/.new f text pem="" key="" ca known d what="the root CA and the API key"
+  local from=zap f text now pem="" key=""
   saved="" unsaved="" damaged=""
   docker inspect zap >/dev/null 2>&1 || from="$from-replaced"   # by install.sh, during a takeover
   docker inspect "$from" >/dev/null 2>&1 || return 0
   if [ -n "$changes" ] && [ -d backup ]; then
     # Copies that were brought back from another machine can be anyone's. The
     # timer's run may not change that, only say so
-    { rm -rf "$new"; chown -R "$(id -u):$(id -g)" backup; chmod -R go= backup; } 2>/dev/null || true
+    { rm -rf backup/.new; chown -R "$(id -u):$(id -g)" backup; chmod -R go= backup; } 2>/dev/null || true
     if [ -n "$(find backup ! -type l \( ! -user "$(id -u)" -o -perm /077 \) -print -quit 2>/dev/null)" ]; then
       no_copy "there are some that others can read. To change that: sudo chown -R root: $DIR/backup; sudo chmod -R go= $DIR/backup"
       return 0
     fi
   fi
+  now=$(ca_in_use "$from")
   for f in ca/zap-root-ca.pem api-key; do
     ! own "$from" "$f" || continue
     text=$(out_of "$from" "$f")
     if [ "$(cat "$TMP/rc")" = 124 ]; then no_copy "docker cp doesn't come to an end"; return 0; fi
     if [ -z "$text" ] && [ -s "$TMP/cp" ]; then
-      ! grep -qiE 'no such|could not find' "$TMP/cp" || continue
-      printable <"$TMP/cp" | sed 's/^/   /' >&2
-      no_copy "docker cp fails. The log says why"; return 0
-    fi
-    if ! is_whole "$f" "$text"; then
-      damaged=1
-      no_copy "the file $f in ZAP's volume is damaged, and ZAP won't start with it again. \"$DIR/update.sh --restore\" can put an older copy back"
+      if ! grep -qiE 'no such|could not find' "$TMP/cp"; then
+        printable <"$TMP/cp" | sed 's/^/   /' >&2
+        no_copy "docker cp fails. The log says why"; return 0
+      fi
+      [ "$f" != api-key ] || continue   # ZAP's launcher makes a new one when it starts
+      # So it does with the root CA. Is that what is going on, for the first time?
+      [ -n "$now" ] || [[ "$(health "$from")" = *healthy ]] || return 0
+      if [ -z "$now" ] && [ -n "$(root_ca)" ]; then no_copy "docker cp finds none in ZAP's volume, although ZAP has one"; return 0; fi
+      damaged=$f
+      err "warning: the file $f is gone from ZAP's volume. ZAP makes a new root CA when it starts again, unless \"$DIR/update.sh --restore\" puts a copy back"
       return 0
     fi
-    if [ "$f" = api-key ]; then key=$text; else pem=$text; fi
+    # Where the root CA itself doesn't say, the certificate that ZAP started with does
+    if ! is_whole "$f" "$text" ||
+       { [ "$f" != api-key ] && [ -z "$sure" ] && [ -n "$now" ] && [ "$now" != "$(fingerprint <<<"$text")" ]; }; then
+      damaged="${damaged:+$damaged and }$f"
+    elif [ "$f" = api-key ]; then key=$text; else pem=$text; fi
   done
-  if [ -z "$pem" ] && ! own "$from" ca/zap-root-ca.pem; then
-    # Is ZAP starting for the first time, and about to make it?
-    if [ -n "$(ca_in_use)" ]; then
-      damaged=1
-      no_copy "the file ca/zap-root-ca.pem is gone from ZAP's volume. ZAP makes a new root CA when it starts again, unless \"$DIR/update.sh --restore\" puts a copy back"
-    elif [ "$(health "$from")" = healthy ]; then
-      no_copy "docker cp finds none in ZAP's volume, although ZAP works"
-    fi
-    return 0
-  fi
-  if [ -z "$changes" ] || [ -z "$pem$key" ]; then return 0; fi   # "": both are the user's own
-  if [ -n "$pem" ]; then
+  [[ "$damaged" != ca/* ]] || key=""   # that alone is not worth a copy, a root CA is
+  if [ -n "$changes" ] && [ -n "$pem$key" ]; then store "$pem" "$key"; fi   # "": both are the user's own
+  [ -z "$damaged" ] ||
+    err "warning: ZAP's volume has a damaged $damaged, and ZAP won't start again with that. \"$DIR/update.sh --restore\" can put an older copy back"
+}
+store() { # texts of a root CA and an API key; one may be empty
+  local new=backup/.new ca known d what="the root CA and the API key"
+  if [ -n "$1" ]; then
     # Another one than last time, or, if nobody knows that, than the copies have?
-    ca=$(fingerprint <<<"$pem")
+    ca=$(fingerprint <<<"$1")
     known=$(getval .state CA)
     if [ "$known" != "$ca" ]; then
       [ -n "$known" ] || known=$(for d in backup/*/; do ca_of "$d"; done)
-      putval .state CA "$ca"
       [ -z "$known" ] || grep -qxF "$ca" <<<"$known" || new_ca "$ca"
+      putval .state CA "$ca"
     fi
   fi
   for d in backup/*/; do
-    if [ "$pem" = "$(text_of "$d/ca/zap-root-ca.pem")" ] && [ "$key" = "$(text_of "$d/api-key")" ]; then saved=${d%/}; return 0; fi
+    # Next to an API key that is damaged, any copy of the root CA will do
+    if [ "$1" = "$(text_of "$d/ca/zap-root-ca.pem")" ] && { [ -n "$damaged" ] || [ "$2" = "$(text_of "$d/api-key")" ]; }; then saved=${d%/}; fi
   done
+  [ -z "$saved" ] || return 0
   d=backup/$(date +%F-%H%M%S)
   { mkdir -p "$new" &&
-      { [ -z "$key" ] || printf '%s\n' "$key" >"$new/api-key"; } &&
-      { [ -z "$pem" ] || { mkdir "$new/ca" && printf '%s\n' "$pem" >"$new/ca/zap-root-ca.pem"; }; } &&
+      { [ -z "$2" ] || printf '%s\n' "$2" >"$new/api-key"; } &&
+      { [ -z "$1" ] || { mkdir "$new/ca" && printf '%s\n' "$1" >"$new/ca/zap-root-ca.pem"; }; } &&
       sync -f "$new" && mv -T "$new" "$d"; } || { rm -rf "$new" || true; no_copy "can't write there"; return 0; }
   saved=$d
-  [ -n "$key" ] || what="the root CA"
-  [ -n "$pem" ] || what="the API key"
+  [ -n "$2" ] || what="the root CA"
+  [ -n "$1" ] || what="the API key"
   say "copied $what to $DIR/$d"
 }
 new_ca() { # its fingerprint: say so, and let nobody miss it
@@ -648,26 +660,35 @@ fingerprint() { # reads a PEM file: its certificate's SHA-256, the beginning of 
   cert=$(awk '/BEGIN CERT/ { p = 1; next } /END CERT/ { exit } p')
   [ -z "$cert" ] || { base64 -di <<<"$cert" 2>/dev/null || true; } | sha256sum | cut -c1-20 | tr a-f A-F | sed 's/../&:/g; s/:$//'
 }
-ca_in_use() { out_of zap ca/zap-root-ca.crt | fingerprint; }   # ZAP's launcher writes that file when it starts
+ca_in_use() { out_of "${1:-zap}" ca/zap-root-ca.crt | fingerprint; }   # container; ZAP's launcher writes that file when it starts
 ca_of() { [ ! -e "$1/ca/zap-root-ca.pem" ] || fingerprint <"$1/ca/zap-root-ca.pem"; }   # copy
 copies() { # a line for each: its name and root CA
-  local d ca now
+  local d ca now what
   now=$(ca_in_use)
   for d in backup/*/; do
     [ -d "$d" ] || continue
     d=${d%/}; ca=$(ca_of "$d")
-    if [ ! -e "$d/ca/zap-root-ca.pem" ] && [ ! -e "$d/api-key" ]; then ca="no copy in it"
-    elif ! good "$d"; then ca="damaged"
-    elif [ -z "$ca" ]; then ca="API key only"
-    elif [ "$ca" = "$now" ]; then ca="root CA $ca..., in use now"
-    else ca="root CA $ca..."; fi
-    echo "${d##*/}   $ca"
+    if [ ! -e "$d/ca/zap-root-ca.pem" ] && [ ! -e "$d/api-key" ]; then what="no copy in it"
+    elif ! usable "$d"; then what="damaged"
+    elif [ -z "$ca" ]; then what="API key only"
+    else
+      what="root CA $ca..."
+      [ ! -e "$d/api-key" ] || has "$d" api-key || what="$what (its API key is damaged)"
+      [ "$ca" != "$now" ] || what="$what, in use now"
+    fi
+    echo "${d##*/}   $what"
   done
 }
 use_keys() { # copy: put it into the volume, and restart. Sets "why" if the proxy doesn't work with it, and "works" to words for it
-  local f pair files=() run=(zap)
+  local pair files=() run=(zap)
   why="" works=works
-  for f in ca/zap-root-ca.pem api-key; do [ ! -e "$1/$f" ] || files+=("$f"); done
+  # With the folder: Docker would make one that ZAP can't write to
+  [ ! -e "$1/ca/zap-root-ca.pem" ] || files+=(ca ca/zap-root-ca.pem)
+  if has "$1" api-key; then files+=(api-key)
+  elif [[ "$damaged" == *api-key ]]; then   # nor would ZAP start with that one, and only a new one can take its place
+    od -An -N 32 -tx1 /dev/urandom | tr -d ' \n' >"$TMP/api-key"
+    files+=(-C "$TMP" api-key)
+  fi
   # If this is cut short, the next run has to restart ZAP: that may still run
   # with the keys from before, or stay off (Docker takes a restart for a stop
   # until it is up again)
@@ -675,9 +696,10 @@ use_keys() { # copy: put it into the volume, and restart. Sets "why" if the prox
   [ ! -e "$1/ca/zap-root-ca.pem" ] || putval .state CA "$(ca_of "$1")"
   # 65532 is the user in the image. The container's own files are read-only;
   # those in its volume are not
-  tar -C "$1" --owner=65532 --group=65532 --mode=go= -c "${files[@]}" | docker cp - zap:/home/zap >/dev/null ||
+  tar -C "$1" --owner=65532 --group=65532 --mode=go= --no-recursion -c "${files[@]}" | docker cp - zap:/home/zap >/dev/null ||
     { why="docker cp fails"; return; }
-  pair=$(awake "$cur")
+  damaged=""
+  pair=$(awake "$(state_of zap | cut -d' ' -f1) $(state_of zap-sidecar | cut -d' ' -f1)")   # a switch may have been cut short
   [ "$pair" = "$(alone "$pair")" ] || run+=(zap-sidecar)
   docker restart "${run[@]}" >/dev/null || { why="docker restart fails"; return; }
   why=$(why_unhealthy "$pair") || true
@@ -691,20 +713,26 @@ use_keys() { # copy: put it into the volume, and restart. Sets "why" if the prox
 }
 
 changes=1   # does this run change anything here?
-case "$mode" in --status | --check | --pull) changes="" ;; esac
+name=${2:-}; name=${name%/}; name=backup/${name##*/}   # the copy to restore
+case "$mode" in
+  --status | --check | --pull) changes="" ;;
+  --restore) [ "$name" != backup/ ] && usable "$name" || changes="" ;;
+esac
 [ "$mode" = --status ] || save_keys
 # Before the download, and before install.sh stops the containers it replaces
-if [ "$mode" = --pull ] && [ -n "$unsaved" ]; then err "without that copy, a run would install nothing; nothing downloaded"; exit 1; fi
+if [ "$mode" = --pull ] && [ -n "$unsaved$damaged" ]; then err "a run would install nothing before that is put right; nothing downloaded"; exit 1; fi
 pending=$(getval .state PENDING_TO)
-# ZAP goes on with what it read when it started, so what needs a restart waits
-if [ -n "$damaged" ] && [ -n "$changes" ] && [ "$mode" != --restore ] && [ "$(health zap)" = healthy ] &&
+# ZAP goes on with what it read when it started, also when the health check
+# says that those files are gone. So what needs a restart waits
+if [ -n "$damaged" ] && [ -n "$changes" ] && [ "$mode" != --restore ] && [[ "$(health zap)" = *healthy ]] &&
    { [ "$mode" != update ] || [ -n "$pending$(getval .state UNPROVEN)" ]; }; then
-  err "nothing changed: that would restart ZAP, which works until then"
+  err "nothing changed: this would restart ZAP, which still runs with what it read when it started"
   exit 3   # install.sh knows by that that nothing was touched
 fi
 
 # ---- a switch that was cut short: finish it first ----
-if [ -n "$pending" ] && [ -n "$changes" ]; then
+# But not with keys that ZAP won't start with: those are replaced before that
+if [ -n "$pending" ] && [ -n "$changes" ] && { [ "$mode" != --restore ] || [ -z "$damaged" ]; }; then
   compose_ok || exit 1
   blame=$(getval .state PENDING_BLAME)
   if [[ "$blame" = back* ]]; then
@@ -764,20 +792,19 @@ if [ "$mode" = --apply ]; then
 fi
 
 if [ "$mode" = --restore ]; then
-  name=${2:-}; name=${name%/}; name=${name##*/}
-  what="the root CA and the API key" them=them
-  [ -e "backup/$name/api-key" ] || what="the root CA" them=it
-  [ -e "backup/$name/ca/zap-root-ca.pem" ] || what="the API key" them=it
-  if [ -z "$name" ] || { [ ! -e "backup/$name/ca/zap-root-ca.pem" ] && [ ! -e "backup/$name/api-key" ]; }; then
-    [ -z "$name" ] || err "there is no copy \"$name\""
+  if [ -z "$changes" ]; then
+    if [ -e "$name/ca/zap-root-ca.pem" ] || [ -e "$name/api-key" ]; then err "the copy \"${name##*/}\" is damaged; nothing changed"; exit 1; fi
+    [ "$name" = backup/ ] || err "there is no copy \"${name##*/}\""
     say "copies of the root CA and the API key in $DIR/backup:"
     copies
     say "to put one back: $DIR/update.sh --restore NAME"
-    [ -z "$name" ] || exit 1
+    [ "$name" = backup/ ] || exit 1
     exit 0
   fi
-  [ -n "$cur" ] || { err "nothing is installed here yet"; exit 1; }
-  good "backup/$name" || { err "the copy \"$name\" is damaged; nothing changed"; exit 1; }
+  [ -n "$cur$pending" ] || { err "nothing is installed here yet"; exit 1; }
+  what="the root CA and the API key" them=them
+  has "$name" api-key || what="the root CA" them=it
+  [ -e "$name/ca/zap-root-ca.pem" ] || what="the API key" them=it
   if ! docker inspect zap >/dev/null 2>&1; then
     # Docker doesn't remove a volume that a container has, so where one was
     # lost, the containers often are, too
@@ -786,22 +813,28 @@ if [ "$mode" = --restore ]; then
     restart "$cur" || exit 1
     save_keys
   fi
-  if [ "$saved" = "backup/$name" ] && [ "$(ca_in_use)" = "$(ca_of "$saved")" ]; then say "those are the ones in use"; exit 0; fi
-  [ -z "$unsaved" ] || [ -n "$damaged" ] || { err "not replacing the ones in use without a copy of them"; exit 1; }
-  before=${saved#backup/}
-  [ -n "$before" ] || before=$(copies | sed -n 's/ .*in use now$//p' | grep -vxF "$name" | tail -n 1) || before=""
-  say "putting $what of $name back"
-  use_keys "backup/$name"
+  if [ "$saved" = "$name" ] && [ "$(ca_in_use)" = "$(ca_of "$name")" ] && [ -z "$damaged" ] && [ "$(getval .state UNPROVEN)" != restore ]; then
+    say "those are the ones in use"; exit 0
+  fi
+  [ -z "$unsaved" ] || { err "not replacing the ones in use without a copy of them"; exit 1; }
+  if [ "$what" = "the API key" ] && [[ "$damaged" = ca/* ]]; then err "ZAP needs a root CA, too, and that copy has none; nothing changed"; exit 1; fi
+  before=$saved
+  [ -n "$before" ] || before=$(copies | sed -n 's/ .*in use now$//p' | grep -vxF "${name##*/}" | tail -n 1 | sed 's/^/backup\//') || before=""
+  [ "$before" != "$name" ] || before=""
+  say "putting $what of ${name##*/} back"
+  has "$name" api-key || [[ "$damaged" != *api-key ]] || say "ZAP gets a new API key, because the one that it has is damaged. \"docker exec zap zap-launcher api-key\" shows it"
+  use_keys "$name"
   if [ -z "$why" ]; then
     putval .state NEW_CA
     say "the proxy $works with $them"
     [ "$what" = "the API key" ] || say "browsers that trusted this root CA do again"
+    [ -z "$(getval .state PENDING_TO)" ] || say "an update to $(version_of "$pending") was cut short here; the next run finishes it"
     exit 0
   fi
   show_logs
   err "the proxy doesn't work with $them: $why"
   if [ -n "$before" ]; then
-    use_keys "backup/$before"
+    use_keys "$before"
     err "putting the ones from before back: ${why:-done, and the proxy $works}"
   fi
   exit 1
@@ -891,14 +924,14 @@ if [ "$mode" = update ] && [ -n "$cur" ]; then
     putval .state BROKEN 1
   elif [ -n "$pair" ]; then
     say "$(version_of "$cur") works: healthy, and pages load through it"
-    [ -n "$saved$unsaved" ] || save_keys   # it may have made them only now
+    [ -n "$saved$unsaved$damaged" ] || save_keys   # it may have made them only now
     if [ -n "$was_broken" ] && notify "Geophone on $(hostname) works again: $(version_of "$cur")"; then putval .state BROKEN; fi
   fi
 fi
 
 # ---- the newest build ----
 nothing_to_do() {
-  [ -z "$broken$unsaved" ] || exit 1
+  [ -z "$broken$unsaved$damaged" ] || exit 1
   if [ "$mode" = update ]; then ping_hc; complete=1; fi
   exit 0
 }
@@ -1048,7 +1081,7 @@ verify "$zap" "$side" || exit 1
 say "verified: $(version_of "$new")"
 compose_ok || exit 1
 if [ "$mode" = --check ]; then
-  [ -z "$unsaved" ] || { err "a run now would not update without that copy"; exit 1; }
+  [ -z "$unsaved$damaged" ] || { err "a run now would not update before that is put right"; exit 1; }
   say "a run now would update: $(version_of "$cur") -> $(version_of "$new")"; exit 0
 fi
 if [ "$mode" = --pull ]; then
@@ -1061,8 +1094,8 @@ blame=1
 if [ -n "$network" ]; then
   err "not updating before that is over"
   exit 1
-elif [ -n "$unsaved" ]; then
-  err "not updating without that copy"
+elif [ -n "$unsaved$damaged" ]; then
+  err "not updating before that is put right"
   exit 1
 elif [ -n "$broken" ]; then
   err "warning: updating in case the new build fixes it"
@@ -1088,6 +1121,6 @@ if [ -n "$changed" ]; then
   say "note: this build's$changed differ from the installed ones; run the installer again to get them"
 fi
 notify "$msg" || true
-[ -z "$unsaved" ] || exit 1
+[ -z "$unsaved$damaged" ] || exit 1
 ping_hc
 complete=1

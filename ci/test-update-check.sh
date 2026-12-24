@@ -14,7 +14,7 @@ fresh a 100 1
 echo "a nopage" >"$t/broken"
                   expect "a proxy that loads no page any more" 1 "does not work: the proxy is healthy but loads no page, although this machine" a
                   did "ping fail" "that is none"; didnt "up a" "but nothing is started"; says "up to date"
-                  says "^   healthy: queue 0$"; says "visited.example"; says "tried https://page.test/"; says "api.key = \(hidden\) was null$"
+                  says "^   healthy: queue 0$"; says "visited.example"; says "tried https://page.test/"; says "api.key = \(hidden\)$"
 : >"$t/notified"; expect "the notification says so" 0 "" a --notify-failure; told "nightly Geophone run on .* failed: .* does not work: the proxy is healthy"
 ! grep -qE 'visited.example|page.test' "$t/notified" || fail "it names a site from the proxy's log, or from the settings"
 touch "$t/noregistry"
