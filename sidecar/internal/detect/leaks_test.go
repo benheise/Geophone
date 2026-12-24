@@ -212,7 +212,8 @@ const (
 	getC     = "GET https://t.tracker.example/c?"
 )
 
-func in64(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+func in64(s string) string   { return base64.StdEncoding.EncodeToString([]byte(s)) }
+func bare64(s string) string { return base64.RawStdEncoding.EncodeToString([]byte(s)) }
 
 // A page's own session cookie or token is found in what it sends to another
 // site, in whatever way that is written.
@@ -251,12 +252,17 @@ func TestLeaksOfWhatAPageUses(test *testing.T) {
 		"after other letters":      {toC + in64("Schlüßel t="+token), inToken + " (body, Medium)"}, // one of which is cut by the first 16 characters
 		"after what isn't base64":  {"GET https://t.tracker.example/v1/x-" + strings.TrimRight(in64("t="+token), "=") + "/1.gif" + fromShop, inToken + " (address, Medium)"},
 		"in a list of lists":       {toC + in64(`[["`+token+`"]]`), inToken + " (body, Medium)"},
+		"as btoa writes letters":   {toC + in64("{\"user\":\"J\xf6rg\",\"t\":\""+token+"\"}"), inToken + " (body, Medium)"},
+		"after an escape":          {toC + `{"log":"sent:\n` + in64(`{"t":"`+token+`"}`) + `"}`, inToken + " (body, Medium)"},
+		"after another in base64":  {"GET https://t.tracker.example/" + bare64("theme=dark;lang=en") + "/" + bare64(`{"t":"`+token+`"}`) + fromShop, inToken + " (address, Medium)"},
+		"after one as long":        {"GET https://t.tracker.example/" + bare64("theme=dark;lang=eng") + "/" + bare64("t="+token) + fromShop, inToken + " (address, Medium)"},
 		"in a header":              {"GET https://api.maps.example/v1" + fromShop + "\nAuthorization: Bearer " + token, inToken + " (Authorization header, Low)"},
 		"in another header":        {"GET https://api.maps.example/v1" + fromShop + "\nX-Token: " + token, inToken + " (X-Token header, Low)"},
 		"in one for any site":      {"GET https://api.maps.example/v1" + fromShop + "\nAccept-Language: " + token, inToken + " (Accept-Language header, Medium)"},
 		"in the name of the host":  {"GET https://x." + small + ".evil.example/1.gif" + fromShop, inToken + " (host name, Medium)"},
 		"in that of a customer":    {"GET https://" + small + ".workers.dev/1.gif" + fromShop, inToken + " (host name, Medium)"},
 		"for a WebSocket":          {"GET https://live.maps.example/v1" + fromShop + "\nSec-WebSocket-Protocol: chat, " + token, inToken + " (Sec-Websocket-Protocol header, Medium)"},
+		"and in base64":            {"POST https://api.maps.example/v1" + fromShop + "\nX-Token: " + token + "\n\n" + in64("t="+token), inToken + " (body, Medium)"},
 		"in a header and the body": {"POST https://api.maps.example/v1" + fromShop + "\nX-Token: " + token + "\n\n" + token, inToken + " (body, Medium)"},
 		"a token and a cookie":     {toC + token + " " + raw, inToken + " (body, Medium)|" + inCookie + " (body, Medium)"},
 		"no page known":            {getC + "s=" + token + "\nSec-Fetch-Site: cross-site", inToken + " (address, Low)"},
@@ -288,17 +294,38 @@ func TestLeaksOfWhatAPageUses(test *testing.T) {
 		t.Errorf("two pages have the keys %q and %q", other.Key, f.Key)
 	}
 	// Hosts are what findings are counted by, so that they stay apart.
-	hosts := map[string]bool{}
-	for _, host := range []string{"x." + small, "y." + small, "x." + small, "y"} {
+	for host, shown := range map[string]string{"x." + small: "x.[redacted]", "y." + small: "y.[redacted]", "y": "y"} {
 		m := request(test, "GET https://"+host+".evil.example/"+small+fromShop)
 		f = collect(t.d, m)[inToken]
-		if f.Scrub(m.Mask()); !regexp.MustCompile(`^https://(?:[xy]\.redacted-[0-9a-f]{12}|y)\.evil\.example:443$`).MatchString(f.Host) {
-			t.Errorf("host %q", f.Host)
+		for range 2 {
+			f.Scrub(m.Mask())
+			if by, page := f.Unscrubbed(); f.Host != "https://"+shown+".evil.example:443" || by != "https://"+host+".evil.example:443" || page != "shop.test" {
+				t.Errorf("host %q, counted by %q and %q", f.Host, by, page)
+			}
 		}
-		hosts[f.Host] = true
 	}
-	if len(hosts) != 3 {
-		t.Errorf("hosts %v", hosts)
+	unknown := request(test, "GET https://"+small+".workers.dev/1.gif\nSec-Fetch-Site: cross-site")
+	f = collect(t.d, unknown)[inToken]
+	f.Scrub(unknown.Mask())
+	if _, page := f.Unscrubbed(); f.Source != "unknown pages that send to [redacted].workers.dev" || page != "unknown pages that send to "+small+".workers.dev" {
+		t.Errorf("counted by %q, which is shown as %q", page, f.Source)
+	}
+	// Such a host is asked for more by its own pages, and there are findings
+	// that are made without the request.
+	for text, hidden := range map[string]bool{
+		"GET https://x." + small + ".evil.example/1.gif" + fromShop:                                      true,
+		"GET https://x." + small + ".evil.example/\nSec-Fetch-Site: none":                                true,
+		"GET https://x." + small + ".evil.example/a.css\nReferer: https://x." + small + ".evil.example/": true,
+		"GET https://x.evil.example/" + small + fromShop:                                                 false,
+		"GET https://x." + small + ".shop.test/" + small + "\nSec-Fetch-Site: none":                      false, // whose it is
+	} {
+		m := request(test, text)
+		t.d.Inspect(context.Background(), m, func(Finding) {})
+		f := Finding{Host: m.Host(), URL: m.Address()}
+		f.Scrub(m.HostMask())
+		if (m.HostMask() != nil) != hidden || strings.Contains(f.Host+f.URL, small) == hidden {
+			t.Errorf("%s: %+v", text, f)
+		}
 	}
 
 	// At Amazon, each API of an application has a site's name of its own.
@@ -308,6 +335,31 @@ func TestLeaksOfWhatAPageUses(test *testing.T) {
 	}
 	if got := t.after(api, toC+token); got != inToken+" (body, Medium)" {
 		t.Errorf("an API's token at a tracker: %q", got)
+	}
+}
+
+// What is read as base64, and as how many texts.
+func TestInBase64(t *testing.T) {
+	const text, object = "theme=dark;lang=en", `{"a":"a longer text"}`
+	for in, want := range map[string][]string{
+		in64(text):                               {text},
+		"x" + in64(object):                       {object},
+		"/v1/x-" + bare64(text) + "/":            {text},
+		bare64(text) + "/" + bare64(object):      {text, object},
+		in64(object) + " " + in64(text):          {object, text},
+		in64(object + in64(object)):              {object},
+		in64("{\"\x01\x02 a longer text"):        nil, // begins like JSON, as an image can
+		"/an-ordinary/path-with/many-words/2026": nil,
+		in64("a short"):                          nil,
+	} {
+		got := inBase64(in)
+		ok := len(got) == len(want)
+		for i := 0; ok && i < len(want); i++ {
+			ok = strings.HasPrefix(got[i].text, want[i]) && strings.Contains(in, got[i].base64)
+		}
+		if !ok {
+			t.Errorf("%s: %q, want %q", in, got, want)
+		}
 	}
 }
 
@@ -503,6 +555,10 @@ func TestLeaksLeavesOrdinaryTrafficAlone(test *testing.T) {
 			"GET https://shop-default-rtdb.europe-west1.firebasedatabase.app/users/1.json?auth=" + firebase + page,
 			"GET https://us-central1-shop.cloudfunctions.net/orders" + page + "\nAuthorization: Bearer " + firebase,
 		},
+		"a function in another region": {
+			"GET https://api.shop.test/me" + page + "\nAuthorization: Bearer " + firebase,
+			"GET https://northamerica-northeast1-shop.cloudfunctions.net/orders" + page + "\nAuthorization: Bearer " + firebase,
+		},
 		"AWS AppSync": {
 			"POST https://a1b2.appsync-api.us-east-1.amazonaws.com/graphql" + page + "\nAuthorization: " + cognito,
 			"GET https://a1b2.appsync-realtime-api.us-east-1.amazonaws.com/graphql?payload=e30%3D&header=" + url.QueryEscape(in64(`{"host":"a1b2.appsync-api.us-east-1.amazonaws.com","Authorization":"`+cognito+`"}`)) + page,
@@ -561,8 +617,9 @@ func TestLeaksLeavesOrdinaryTrafficAlone(test *testing.T) {
 			toC + "url=https://shop.test/a&sid=" + a + "&token=" + b,
 			getC + "dl=https%3A%2F%2Fshop.test%2Freset&sid=" + b + "&token=" + a + page,
 			getC + "dl=https://shop.test/reset&token=" + a + page,
-			getC + "img=https%3A%2F%2Fshop.test%2Fi.png%3Fsig%3D" + a + "%26api_key%3D" + b + "%26csrf_token%3D" + a + "%26_token%3D" + b + page,
-			getC + "dl=" + url.QueryEscape("https://shop.test/presets/"+uuid+"?from=https://shop.test/passwords/"+a) + page,
+			getC + "img=https%3A%2F%2Fshop.test%2Fi.png%3Fsig%3D" + a + "%26api_key%3D" + b + "%26csrf_token%3D" + a + "%26_token%3D" + b + "%26form%5B_token%5D%3D" + a + page,
+			getC + "dl=" + url.QueryEscape("https://shop.test/presets/"+uuid) + page,
+			getC + "dl=" + url.QueryEscape("https://shop.test/userPresets/"+a) + page,
 			getC + "dl=" + url.QueryEscape("https://evilshop.test/reset?token="+a+"&x=https://shop.test.example/reset/"+b) + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/verify-email/thank-you-for-registering-2026/part-2-of-the-guide") + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/products/"+a+"?code="+b) + page,
@@ -570,12 +627,13 @@ func TestLeaksLeavesOrdinaryTrafficAlone(test *testing.T) {
 			getC + "dl=" + url.QueryEscape("https://shop.test/confirmed/orders/of/"+uuid) + page,
 			getC + "dl=" + url.QueryEscape("https://shop.test/"+uuid+"/"+a+"/reset/1234567890-1234567890-1234567890") + page,
 		},
+		"a cart": {getC + "dl=" + url.QueryEscape("https://shop.test/cart?order_token="+a+"&checkoutToken="+b+"&cart[basket-token]="+code) + page},
 		"addresses to come back to": {
 			"GET https://login.idp.example/authorize?redirect_uri=https%3A%2F%2Fshop.test%2Fcb%3Ftoken%3D" + a + "&next=//shop.test/x?token=" + b + page,
 			"POST https://api.pay.example/v1/intents" + page + "\n\nreturn_url=https%3A%2F%2Fshop.test%2Forder%3Ftoken%3D" + a + "&urls%5Bcancel%5D=https%3A%2F%2Fshop.test%2Forder%3Ftoken%3D" + a,
 			"POST https://api.pay.example/v1/intents" + page + "\n\n" + `{"order":"{\"returnUrl\": \"https:\/\/shop.test\/order?token=` + a + `\", \"n\":1}"}`,
 			"POST https://api.pay.example/v1/intents" + page + "\n\n" + `{"redirectUrls": {"successUrl": "https://shop.test/order?token=` + a + `"}}`,
-			"POST https://acs.pay.example/3ds" + page + "\n\nTermUrl=" + reset + "&RelayState=" + reset + "&accept_url=" + reset + "&declineurl=" + reset + "&exception_url=" + reset + "&url_ok=" + reset + "&url_ko=" + reset + "&confirmationUrl=" + reset,
+			"POST https://acs.pay.example/3ds" + page + "\n\nTermUrl=" + reset + "&RelayState=" + reset + "&accept_url=" + reset + "&declineurl=" + reset + "&exception_url=" + reset + "&url_ok=" + reset + "&url_ko=" + reset + "&confirmationUrl=" + reset + "&fallback_url=" + reset + "&landingBackUrl=" + reset + "&sendBack=" + reset,
 		},
 		"a cookie with what every request has": {
 			"GET https://evil.example/" + opened + "\n< Set-Cookie: a_session=Gecko/20100101 Firefox/140.0\n< Set-Cookie: b_session=45je4bt0v9100z8a3",
@@ -593,6 +651,25 @@ func TestLeaksLeavesOrdinaryTrafficAlone(test *testing.T) {
 			if got := t.sees(r); got != "" {
 				t.Errorf("%s, request %d: %q", name, i+1, got)
 			}
+		}
+	}
+}
+
+// A token is for the project at Google that has issued it, and not for others
+// whose names have something in common with what stands in it.
+func TestLeaksToOtherProjects(test *testing.T) {
+	t := leaksIn(test)
+	for _, c := range []struct{ iss, aud, host string }{
+		{"https://abcd.supabase.example/auth/v1", "authenticated", "us-central1-authenticated.cloudfunctions.net"},
+		{"https://abcd.supabase.example/auth/v1", "authenticated", "authenticated.firebaseio.com"},
+		{"https://login.idp.example/realms/x", "account", "us-central1-evil-account.cloudfunctions.net"},
+		{"https://securetoken.google.com/shop", "shop", "us-central1-evil-shop.cloudfunctions.net"},
+		{"https://securetoken.google.com/shop", "shop", "evil-shop.firebaseio.com"},
+		{"https://securetoken.google.com/", "shop", "us-central1-.cloudfunctions.net"},
+	} {
+		token := t.hidden(jwtFor(test, map[string]any{"iss": c.iss, "aud": c.aud}))
+		if got := t.after("GET https://api.shop.test/me"+fromShop+"\nAuthorization: Bearer "+token, "POST https://"+c.host+"/c"+fromShop+"\n\nt="+token); got != inToken+" (body, Medium)" {
+			t.Errorf("a token of %s at %s: %q", c.iss, c.host, got)
 		}
 	}
 }
@@ -635,12 +712,14 @@ func TestLeaksOfAPagesAddress(test *testing.T) {
 	}
 
 	uuid := t.hidden("3f2b8c1e-9d4a-4f6b-8e2d-7c1a5b9e0f3d")
+	rails := t.hidden(in64(`{"_rails":{"data":[1,"AbCdEfGhIj"],"exp":"2026-12-24T14:00:00.000Z","pur":"User\npassword_reset\n900"}}`) + "--" + strings.ToLower(randAlnum(test, 64)))
 	for address, risk := range map[string]string{
 		"?token=" + token + "==": "Medium", "?user[access_token]=" + token: "Medium", "?resetToken=" + token: "Medium", "?rt_token=" + token: "Medium", "?mode=resetPassword&oobCode=" + token: "Medium",
 		"?type=recovery&token_hash=" + token: "Medium", "?reset_code=" + token: "Medium", "?__clerk_ticket=" + token: "Medium", "reset?code=" + token: "Medium", "invite/accept?code=" + token: "Medium",
 		"reset/" + token: "Medium", "password/reset/" + token + "?email=a%40b": "Medium", "accounts/reset/MjQ/c5j2k3-" + token + "/": "Medium", "users/confirm-email/" + token: "Medium",
 		"user/resetPassword/" + token: "Medium", "passwordReset/" + token: "Medium", "account/emailVerification/" + token: "Medium", "password/" + token: "Medium", "invitations/" + token: "Medium",
 		"forgotpassword/" + token: "Medium", "emailverification/" + token: "Medium", "acceptinvite/" + token: "Medium",
+		"passwords/" + rails + "/edit": "Medium", "updatepassword/" + token: "Medium", "reactivate/" + token: "Medium", "pwdreset/" + token: "Medium", "signupconfirm/" + token: "Medium", "groupinvite/" + token: "Medium",
 		// These can be the numbers of things
 		"invitations/" + uuid: "Low", "checkout/confirmation/" + uuid: "Low", "verification-requests/" + uuid + "/files": "Low",
 		"accounts/password/reset/key/MjQ-c5j-" + token + "/": "Medium", "app#/reset/" + token + "?x=1": "Medium", "reset/" + token + "#top": "Medium",
@@ -717,6 +796,7 @@ func TestLeaksOfPasswords(test *testing.T) {
 			"confirmed":                 "password_confirmation=" + form,
 			"short name":                "user=a&pass=" + form,
 			"in an address":             "dl=" + url.QueryEscape(page) + "&x=1",
+			"in brackets in one":        "dl=" + url.QueryEscape("https://shop.test/?user[password]="+form+"&b=2") + "&x=1",
 			"in one within one":         "r=" + url.QueryEscape("https://a.example/?u="+url.QueryEscape(page)+"&z=1") + "&x=1",
 			"in JSON":                   `{"fields": {"login": "a", "password" : ` + js + `}}`,
 			"in JSON with the page":     `{"url":` + quote(page) + `,"x":1}`,
@@ -735,6 +815,11 @@ func TestLeaksOfPasswords(test *testing.T) {
 			"an event with its element": `{"target":{"tag":"input","type":"password"},"value":` + js + `}`,
 			"an event in JSON":          `{"d":` + quote(`{"type":"password","value":`+js+`}`) + `}`,
 			"camel case":                `{"userPass":` + js + `}`,
+			"in quotes":                 "a=1 password=" + js,
+			"entered twice":             "user%5BplainPassword%5D%5Bfirst%5D=" + form + "&user%5BplainPassword%5D%5Bsecond%5D=" + form,
+			"twice, in JSON":            `{"plainPassword":{"first":` + js + `}}`,
+			"twice, as an event":        `{"name":"user[plainPassword][first]","value":` + js + `}`,
+			"in a list of a form":       "password[]=" + form,
 		} {
 			for where, text := range map[string]string{"body": toC + c, "address": getC + "x=" + url.QueryEscape(c) + "&v=1" + fromShop} {
 				if got := t.after(text); got != inFields+" ("+where+", Medium)" {
@@ -745,6 +830,7 @@ func TestLeaksOfPasswords(test *testing.T) {
 		for name, text := range map[string]string{
 			"in parts":              toC + "--b\r\nContent-Disposition: form-data; name=\"pwd\"\r\n\r\n" + secret + "\r\n--b--",
 			"in parts with a type":  toC + "--b\r\nContent-Disposition: form-data; name=\"user[password]\"\r\nContent-Type: text/plain\r\n\r\n" + secret + "\r\n--b--",
+			"in parts, twice":       toC + "--b\r\nContent-Disposition: form-data; name=\"user[plainPassword][first]\"\r\n\r\n" + secret + "\r\n--b--",
 			"in the form's address": getC + "a=1&password=" + form + "&b=1" + fromShop,
 			"in the page's address": getC + "a=1&u=" + page + fromShop,
 			"in an element":         toC + quote(`<input type="password" name="p" value="`+html.EscapeString(secret)+`">`),
@@ -752,6 +838,13 @@ func TestLeaksOfPasswords(test *testing.T) {
 			if got := t.after(text); !strings.HasPrefix(got, inFields+" (") || strings.Contains(got, "|") {
 				t.Errorf("%q %s: %q", secret, name, got)
 			}
+		}
+	}
+
+	// One in words, where a ticket's kind could be, too
+	for _, phrase := range []string{"pass=correct+horse+battery+staple", `{"pass":"correct horse battery staple"}`} {
+		if got := t.after(toC + phrase); got != inFields+" (body, Medium)" {
+			t.Errorf("%s: %q", phrase, got)
 		}
 	}
 
@@ -770,7 +863,8 @@ func TestLeaksOfPasswordsByAddress(test *testing.T) {
 		"partner.example/oauth2/x": "", "auth.partner.example/": "", "partner.example/api/v1/authn": "", "partner.example/idp/idx/identify": "", "sso.partner.example/": "", "partner.example/password/change": "",
 		"partner.example/token": "", "partner.example/api/token/": "", "partner.example/sessions": "", "partner.example/v1/session": "", "partner.example/token/pair": "", "partner.example/session/create": "",
 		"partner.example/api/users": "Low", "partner.example/v1/accounts": "Low", "partner.example/graphql": "Low", "partner.example/customers/1": "Low", "customer.partner.example/x": "Low",
-		"r.recorder.example/rec/bundle": "Medium", "r.recorder.example/sessions/v2/track": "Medium", "r.recorder.example/token/1/event": "Medium", "partner.example/lessons": "Medium", "partner.example/authors": "Medium", "obsessions.example/": "Medium", "partner.example/catalog/in": "Medium",
+		"partner.example/sessions.json": "Low", "partner.example/session.php": "Low", "partner.example/v1/sessions/email": "Low", "partner.example/v1/session/start": "Low",
+		"r.recorder.example/rec/bundle": "Medium", "r.recorder.example/token/1/event": "Medium", "partner.example/lessons": "Medium", "partner.example/authors": "Medium", "obsessions.example/": "Medium", "partner.example/catalog/in": "Medium",
 		"partner.example/designing": "Medium", "partner.example/blogin": "Medium", "passwort.example/": "Medium", "accountant.example/": "Medium",
 	} {
 		want := ""
@@ -790,7 +884,7 @@ func TestLeaksOfWordsAboutPasswords(test *testing.T) {
 		`{"password":"Your password","pwd":"Passwort","a":{"password":"required","newPassword":"********","password":"[Filtered]","password":"true"},"password_hint":"the usual one","type":"password"}`,
 		`{"password":"•••••••"}`, `{"password":"########"}`, `{"password":"[hidden by us]"}`, `{"password":"{{password1}}"}`, `{"password":"<removed 1>"}`, `{"password":"%PASSWORD1%"}`, `{"password":"***REDACTED1***"}`,
 		`{"errors":{"password":["La contraseña debe tener 8 caracteres"]}}`, `{"errors":{"password":["Das ist zu kurz", "Es fehlt 1 Ziffer"]}}`, `{"labels":{"password":"Hasło","pwd":"Contraseña nueva"}}`,
-		`{"event":"select","pass":"Annual Gold 2026"}`, "event=select&pass=Day+3", `{"password":"Пароль","pwd":"パスワード"}`, `{"password":"CONTRASEÑA"}`, "password=Nouveau+mot+de+passe+sécurisé",
+		`{"event":"select","pass":"Annual Gold 2026"}`, "event=select&pass=Day+3", "pass=weekend+with+camping", `{"pass":"Two days with a tent"}`, `{"password":"Пароль","pwd":"パスワード"}`, `{"password":"CONTRASEÑA"}`, "password=Nouveau+mot+de+passe+sécurisé",
 		`{"errors":{"password":"Must be at least 8 characters"}}`, `{"password":"must contain 1 digit"}`, `{"password":"Please enter 8 or more"}`, `{"password":"The 2 entries don't match"}`, `{"password":"This field is required 1"}`,
 		`{"password":"valid","passwd":"weak","pwd":"Changed"}`, `{"password":"/account/reset-1"}`, `{"password":"https://shop.test/p1"}`, `{"password":"abc"}`, `{"password":""}`, `{"password":null}`, `{"password":true}`,
 		"forgot_password=page1234&reset_password=page1234&showPassword=page1234&has_password=page1234&is-password=page1234&password_reset=page1234", "bypass=page1234&compass=page1234&COMPASS=page1234&passenger=page1234&passport=C01X00T47",
@@ -907,7 +1001,17 @@ func TestLeaksMemory(test *testing.T) {
 	if got := t.sees("POST https://t.tracker.example/c\nOrigin: https://quiet.example\n\n" + first + " " + token); got != inToken+" (body, Medium)|"+inCookie+" (body, Medium)" {
 		t.Errorf("after many that were given out: %q", got)
 	}
-	// So does a token that is in use.
+	// So do tokens that other sites' pages send there.
+	t.after(used...)
+	for _, from := range []string{"\nOrigin: https://hostile.example", "\nSec-Fetch-Site: cross-site"} {
+		for range maxOfSite {
+			t.sees("GET https://api.quiet.example/" + from + "\nAuthorization: Bearer 7d" + randAlnum(test, 40))
+		}
+		if got := t.sees("POST https://t.tracker.example/c\nOrigin: https://quiet.example\n\n" + first + " " + token); got != inToken+" (body, Medium)|"+inCookie+" (body, Medium)" {
+			t.Errorf("after many of others (%s): %q", from, got)
+		}
+	}
+	// A token that is in use stays, too.
 	t.d = newLeaks(test)
 	use := "GET https://api.quiet.example/\nOrigin: https://quiet.example\nAuthorization: Bearer " + first
 	t.sees(use)
@@ -923,6 +1027,32 @@ func TestLeaksMemory(test *testing.T) {
 	}
 	if n := len(t.d.keys.all); n != maxOfSite || tails != n {
 		t.Errorf("%d credentials are kept, and found by %d ends", n, tails)
+	}
+}
+
+// Any site can have cookies that are like parts of most pages. That doesn't
+// keep others from being found.
+func TestLeaksAmongLookalikes(test *testing.T) {
+	t := leaksIn(test)
+	secret, token := t.secret(42), t.secret(40)
+	for s := range maxKnown / maxOfSite {
+		var set strings.Builder
+		for i := range maxOfSite {
+			fmt.Fprintf(&set, "\n< Set-Cookie: s%d_session=7b%s%s", i, randAlnum(test, 40), strings.Repeat("%20", 24))
+		}
+		t.sees(fmt.Sprintf("GET https://h%d.example/x.gif\nReferer: https://h%d.example/frame\nSec-Fetch-Site: same-origin%s", s, s, set.String()))
+	}
+	t.sees("GET https://shop.test/"+opened+"\n< Set-Cookie: my_session="+secret, "GET https://api.shop.test/"+fromShop+"\nAuthorization: Bearer "+token)
+	var page strings.Builder
+	for i := 0; page.Len() < 100<<10; i++ {
+		fmt.Fprintf(&page, "\n%s<div class=\"c%d\"><span>text %d</span></div>", strings.Repeat(" ", 4+2*(i%12)), i, i)
+	}
+	if got := t.sees(toC + page.String() + secret); got != inCookie+" (body, Medium)" {
+		t.Errorf("a cookie after %d KB of HTML: %q", page.Len()>>10, got)
+	}
+	// Nor does a token that a request has many times: findings have its address.
+	if got := t.sees("POST https://t.tracker.example/c?d=" + url.QueryEscape(in64(`{"t":"`+token+`"}`)) + fromShop + "\n\n" + strings.Repeat(token+" ", 20000)); got != inToken+" (address, Medium)" {
+		t.Errorf("a token that is there many times: %q", got)
 	}
 }
 
@@ -1029,13 +1159,13 @@ func TestLeaksHostile(t *testing.T) {
 	if len(d.keys.all) != maxKnown {
 		t.Fatalf("%d credentials", len(d.keys.all))
 	}
-	size := fewer(maxScan)
+	size := fewer(maxScan) - 1000 // with room for what comes after it
 	fill := func(s string) string { return strings.Repeat(s, size/len(s)) }
 	var tokens strings.Builder
 	for i := uint64(1); tokens.Len() < size; i++ {
 		fmt.Fprintf(&tokens, "&token=7a%016xzq", i*0x9E3779B97F4A7C15)
 	}
-	const known = "a1b2c3d4e5f6a7b8c9d0"
+	const known = "a1b2c3d4e5f6a7b8c9d0" // it is at the end of each text
 	// All of them take about a second at most. What this is to catch, work
 	// that grows with the square of the text, takes a minute.
 	const limit = 30 * time.Second
@@ -1069,6 +1199,7 @@ func TestLeaksHostile(t *testing.T) {
 		"a known one":            fill(known + `","`),
 		"many":                   "https://shop.test/?" + tokens.String(),
 	} {
+		text += " " + known
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			for where, r := range map[string]string{
@@ -1082,9 +1213,12 @@ func TestLeaksHostile(t *testing.T) {
 				d := newLeaks(t)
 				d.Inspect(context.Background(), request(t, "GET https://api.shop.test/"+fromShop+"\nAuthorization: "+known), func(Finding) {})
 				start := time.Now()
-				n := 0
+				n, found := 0, false
 				m := request(t, r)
-				d.Inspect(context.Background(), m, func(f Finding) { f.Shorten(); f.Scrub(m.Mask()); n++ })
+				d.Inspect(context.Background(), m, func(f Finding) { f.Shorten(); f.Scrub(m.Mask()); n++; found = found || f.Name == inToken })
+				if !found && where != "answer" && where != "base64" { // the last is longer than what is read of a body
+					t.Errorf("%s: the token at its end isn't found", where)
+				}
 				if took := time.Since(start); took > limit || n > maxLeaks+1 {
 					t.Errorf("%s: %s, %d findings", where, took, n)
 				} else {

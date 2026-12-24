@@ -121,8 +121,8 @@ type (
 )
 
 func dedupeKey(f detect.Finding) (k findingKey) {
-	host := f.Host
-	if f.Source != "" { // sent by a page, to whichever of a site's hosts
+	host, source := f.Unscrubbed()
+	if source != "" { // sent by a page, to whichever of a site's hosts
 		host = domainOf(host)
 	}
 	h := sha256.Sum256([]byte(f.Detector + "\x00" + host + "\x00" + f.Name + "\x00" + f.Key))
@@ -136,13 +136,16 @@ func groupOf(parts ...string) (g group) {
 	return g
 }
 
-// domainOf returns the registrable domain of a scheme://host:port key.
+// domainOf returns the registrable domain of a scheme://host:port key, also of
+// one that was scrubbed: https://[redacted].evil.example:443.
 func domainOf(host string) string {
 	if _, rest, ok := strings.Cut(host, "://"); ok {
 		host = rest
 	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
+	} else if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		host = host[:i]
 	}
 	return detect.SiteOf(host)
 }
@@ -368,14 +371,17 @@ func (s *Sink) record(f detect.Finding) {
 	if s.seen[k] {
 		return
 	}
-	site, domain, whose := f.Host, domainOf(f.Host), "this site"
-	if f.Source != "" {
-		site, domain, whose = f.Source, f.Source, f.Source
+	site, source := f.Unscrubbed()
+	domain := domainOf(site)
+	name, domainName, whose := f.Host, domainOf(f.Host), "this site" // to be read
+	if source != "" {
+		site, domain = source, source
+		name, domainName, whose = f.Source, f.Source, f.Source
 	}
 	host, dom := groupOf(site, f.Detector), groupOf(domain)
 	limit := func(key, what string, n int, setting string) {
-		log.Printf("findings: %s reached %d %s in this session; further ones are counted, not recorded", detect.CleanText(site), n, what)
-		f = detect.Finding{Detector: f.Detector, Source: f.Source, MessageID: f.MessageID, MessageTime: f.MessageTime, URL: f.URL, Host: f.Host, Key: key + f.Source, Risk: detect.Info, Confidence: detect.ConfHigh,
+		log.Printf("findings: %s reached %d %s in this session; further ones are counted, not recorded", name, n, what)
+		f = detect.Finding{Detector: f.Detector, MessageID: f.MessageID, MessageTime: f.MessageTime, URL: f.URL, Host: f.Host, Key: key + ":" + site, Risk: detect.Info, Confidence: detect.ConfHigh,
 			Name:        "Finding Limit Reached",
 			Description: fmt.Sprintf("%d %s were recorded in this session, the limit%s. Further ones are not recorded or raised until the session rotates. A site that produces this many distinct findings may be doing so deliberately.", n, what, setting)}
 		k = dedupeKey(f)
@@ -395,7 +401,7 @@ func (s *Sink) record(f detect.Finding) {
 	case h == s.perHostMax:
 		limit("limit", "findings of the "+f.Detector+" detector for "+whose, h, " (SIDECAR_MAX_FINDINGS_PER_HOST)")
 	case d == s.perDomainMax:
-		limit("domain-limit", "findings for "+domain+" and its subdomains", d, "")
+		limit("domain-limit", "findings for "+domainName+" and its subdomains", d, "")
 	}
 	s.perHost[host]++
 	s.perDomain[dom]++

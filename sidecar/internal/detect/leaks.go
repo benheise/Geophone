@@ -48,6 +48,15 @@ func (d *LeaksDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	page, cross := pageOf(m, site)
 	if cross {
 		d.look(&sent{Message: m, page: page, site: site, seen: map[string]bool{}, emit: emit})
+	} else {
+		// A page can have sent a token as part of a host's name, and that
+		// host's own pages ask it for more. Nobody has a domain for each token.
+		host := strings.ToLower(m.URL.Hostname())
+		d.keys.finder()(normal(strings.TrimSuffix(host, SiteOf(host))), func(c *credential, _ int) {
+			if !c.at(site, host) {
+				m.Hide(c.value)
+			}
+		})
 	}
 	// Afterwards: a token is for the site that it is first seen to go to.
 	d.keys.learn(m, page, site, cross)
@@ -163,25 +172,27 @@ func (r *sent) places() []*place {
 	if r.URL.RawQuery != "" {
 		address += "?" + r.URL.RawQuery
 	}
-	list := []*place{
-		{name: "address", text: decode(address), address: true},
-		{name: "host name", text: decode(r.URL.Hostname())},
-		{name: "Referer header", text: decode(r.ReqHeader.Get("Referer"))},
-		{name: "body", text: decode(body), form: form.MatchString(body)},
+	var list []*place
+	add := func(p *place) {
+		list = append(list, p)
+		for _, e := range inBase64(p.text.text) {
+			list = append(list, &place{name: p.name, text: decode(e.text), base64: e.base64, allowed: p.allowed})
+		}
 	}
+	// The address first: findings have it. And those last that can be meant for
+	// the other site.
+	add(&place{name: "address", text: decode(address), address: true})
+	add(&place{name: "host name", text: decode(r.URL.Hostname())})
+	add(&place{name: "Referer header", text: decode(r.ReqHeader.Get("Referer"))})
+	add(&place{name: "body", text: decode(body), form: form.MatchString(body)})
 	for _, name := range slices.Sorted(maps.Keys(r.ReqHeader)) {
 		if browsersHeader.MatchString(name) {
 			continue
 		}
 		for _, v := range r.ReqHeader[name] {
 			if len(v) >= minToken {
-				list = append(list, &place{name: name + " header", text: decode(v), allowed: !freeHeader.MatchString(name)})
+				add(&place{name: name + " header", text: decode(v), allowed: !freeHeader.MatchString(name)})
 			}
-		}
-	}
-	for _, p := range list {
-		for _, e := range inBase64(p.text.text) {
-			list = append(list, &place{name: p.name, text: decode(e.text), base64: e.base64, allowed: p.allowed})
 		}
 	}
 	return list
@@ -210,28 +221,46 @@ func inBase64(text string) []encoded {
 	var list []encoded
 	is64 := func(c byte) bool { return isAlnum(rune(c)) || strings.IndexByte(notAlnum64, c) >= 0 }
 	for end := 0; end < len(text) && len(list) < maxTokens; {
-		from := end
-		for from < len(text) && !is64(text[from]) {
-			from++
+		begin := end
+		for begin < len(text) && !is64(text[begin]) {
+			begin++
 		}
-		end = from
+		end = begin
 		for end < len(text) && is64(text[end]) {
 			end++
 		}
-		// It can begin after a "/" or a "-", which don't have to belong to it.
-		for from+minToken <= end {
-			if isText(fromBase64(text[from : from+minToken])) {
+		// One can begin after a "/" or a "-", which don't have to belong to it,
+		// and more can follow. Those whose groups of four characters are in line
+		// are read together.
+		var found [4]bool
+		for from := begin; from+minToken <= end; from++ {
+			begins := from == begin || strings.IndexByte(notAlnum64, text[from-1]) >= 0
+			if i := (from - begin) % 4; !found[i] && (begins && isText(fromBase64(text[from:from+minToken])) || startsJSON(text[from:end])) {
+				found[i] = true
 				list = append(list, encoded{fromBase64(text[from:end]), text[from:end]})
-				break
 			}
-			i := strings.IndexAny(text[from:end], notAlnum64)
-			if i < 0 {
-				break
-			}
-			from += i + 1
 		}
 	}
 	return list
+}
+
+// json64 matches how an object, a list or an address begins in base64.
+var json64 = regexp.MustCompile(`^(?:ey[A-DI-L]|ew[k-r0-3]|Wy[A-DI-L]|Ww[k-r0-3]|W[13][s-v]|aHR0c[DH])`)
+
+// startsJSON reports whether base64 begins with JSON or an address. That can
+// be told after any other character, such as the "n" of a "\n".
+func startsJSON(s string) bool {
+	if s[0] != 'e' && s[0] != 'W' && s[0] != 'a' || !json64.MatchString(s) {
+		return false
+	}
+	// Images can have that somewhere, too, and each text takes time. JavaScript's
+	// btoa writes one byte for each character.
+	s = fromBase64(s[:min(len(s), 2*minToken)])
+	each := make([]rune, len(s))
+	for i := range len(s) {
+		each[i] = rune(s[i])
+	}
+	return isText(s) || isText(string(each))
 }
 
 // isText reports whether the beginning of a text looks like one: it has no
@@ -254,9 +283,10 @@ func (d *LeaksDetector) look(r *sent) {
 	own := normal(strings.Join(r.ReqHeader.Values("Cookie"), "; "))
 	opens := opensPage(r.Message)
 	leaked := map[*credential]bool{}
+	find := d.keys.finder()
 	for _, p := range r.places() {
 		plain := p.text.plain(false).text
-		d.keys.in(plain, func(c *credential, at int) {
+		find(plain, func(c *credential, at int) {
 			r.hide(p, c.value)
 			is, ok := leaked[c]
 			if !ok {
@@ -447,11 +477,10 @@ var (
 		`|(?:page|next|prev|previous|continu\w*|sync|cursor|scroll|list|pagination|order|checkout|payment|cart|basket)[_.-]?token$`)
 
 	// linkToken matches further names of what a link from a mail opens an
-	// account with, and linkWord what the path of such a link has in it, where
-	// a word begins: "presets" has another meaning.
+	// account with, and linkWord what the path of such a link has in it. But
+	// "presets" has another meaning.
 	linkToken = regexp.MustCompile(`(?i)(?:token|(?:reset|verification|confirmation|activation|invite|invitation)[_-]?code|clerk_ticket)$`)
-	linkWord  = regexp.MustCompile(`(?:^|[^A-Za-z]|(?i:forgot|lost|new|change|set|create|e?mail|account|user|member|team|accept))(?i:reset|password(?:[^s]|$)|recover|confirm|verif|activat|invit|unlock|magic[_-]?(?:link|login))` +
-		`|[a-z](?:Reset|Password(?:[^s]|$)|Recover|Confirm|Verif|Activat|Invit|Unlock|Magic(?:Link|Login))`)
+	linkWord  = regexp.MustCompile(`(?i)(?:^|[^p])reset|password|recover|confirm|verif|activat|invit|unlock|magic[_-]?(?:link|login)`)
 	// longPart matches a credential in the path. Words with "-" between them
 	// have no parts as long.
 	longPart = regexp.MustCompile(`(?i)^[\w.=~+:-]*(?:[0-9a-z]{20}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[\w.=~+:-]*$`)
@@ -459,8 +488,8 @@ var (
 
 	// wayBack matches the names of parameters for an address that the browser
 	// is to be sent back to after a payment or a sign-in, or that the other
-	// site is to call.
-	wayBack = regexp.MustCompile(`(?i)(?:return|redirect|redir|success|cancel|(?:^|[\W_]|call|post|go|send|url)back|next|continue|service|failure|webhook|notif|confirm|complet|abort|term_?url|relay_?state` +
+	// site is to call. But not of one for feedback.
+	wayBack = regexp.MustCompile(`(?i)(?:return|redirect|redir|success|cancel|(?:^|[^d]|send)back|next|continue|service|failure|webhook|notif|confirm|complet|abort|term_?url|relay_?state` +
 		`|(?:accept|decline|exception|error|pending)[_-]?url|url[_-]?(?:ok|ko|accept|decline|error|pending))[\w.-]{0,20}\]?$`)
 )
 
@@ -532,7 +561,7 @@ func (d decoded) addresses(of func(host string) bool, params int, found func(nam
 		}, func(p span) {
 			name := address[:p.from-1]
 			name = name[strings.LastIndexAny(name, "?&;#/")+1:]
-			if !notSecret.MatchString(name) && !meant() {
+			if !matchesPart(notSecret, name) && !meant() {
 				found(name, address[p.from:p.to], link)
 			}
 		})

@@ -196,9 +196,10 @@ func inspect(ctx context.Context, d detect.Detector, m *detect.Message, emit det
 // --------------------------------------------------------------- runner --
 
 type hostMsg struct {
-	id  int
-	at  time.Time
-	url string
+	id   int
+	at   time.Time
+	url  string
+	mask *detect.Mask // for a token in the host's name
 }
 
 type pendingOrigin struct {
@@ -457,6 +458,7 @@ func (r *Runner) flushOrigins(ctx context.Context) {
 			for _, d := range r.set.Origin {
 				d.InspectOrigin(ctx, &p.o, h.id, h.url, func(f detect.Finding) {
 					f.MessageTime = h.at
+					f.Scrub(h.mask)
 					r.sink.Emit(f)
 				})
 			}

@@ -181,6 +181,65 @@ func TestLimitsOfAPage(t *testing.T) {
 	}
 }
 
+// A site can have a part of the names of its hosts taken for a secret. What is
+// recorded about them is still counted by whose they are.
+func TestLimitsOfHiddenHosts(t *testing.T) {
+	logged := captureLog(t)
+	dir := t.TempDir()
+	s := NewSink(dir, "", 60, nil)
+	s.setLimits(10)
+	s.perDomainMax = 25
+	if err := s.SetSession("x"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const secret = "cdn7.evil-site.example"
+	emit := func(host, page string, n int) (recorded int) {
+		before, _, _, _ := s.Stats()
+		for i := range n {
+			m := testMsg(1, fmt.Sprintf(host, i), "text/html", "")
+			m.Hide(secret)
+			f := detect.Base("refs", m, "k")
+			f.Name = "N"
+			if page != "" {
+				f.Source, f.Key = page, fmt.Sprint(i)
+			}
+			for range 2 {
+				f.Scrub(m.Mask())
+				s.Emit(f)
+				if !s.Seen(f) && i < 5 {
+					t.Errorf("%+v isn't known", f)
+				}
+			}
+		}
+		after, _, _, _ := s.Stats()
+		return after - before
+	}
+	if n := emit("https://h%d."+secret+"/", "", 100); n != 26 {
+		t.Errorf("%d findings of one domain are recorded", n)
+	}
+	if n := emit("https://h%d.shop.test/", "", 5); n != 5 {
+		t.Errorf("%d findings of another domain are recorded", n)
+	}
+	if n := emit("https://t.shop.test/%d", "unknown pages that send to "+secret, 100); n != 11 {
+		t.Errorf("%d findings of a page are recorded", n)
+	}
+	b := findings(dir)
+	if strings.Count(b, `"Finding Limit Reached"`) != 2 || strings.Contains(b+logged.String(), secret) || !strings.Contains(logged.String(), "https://h25.[redacted]:443 reached 25 findings") {
+		t.Errorf("findings.jsonl:\n%s\nlog:\n%s", b, logged)
+	}
+	for {
+		_, _, a, ok := s.next()
+		if !ok {
+			break
+		}
+		if strings.Contains(fmt.Sprintf("%+v", a.Alert), secret) {
+			t.Errorf("alert %+v", a.Alert)
+		}
+		s.queue.done(a.Key)
+	}
+}
+
 // Any page can make requests to a site without saying who it is, and with
 // addresses of its choice. That leaves room for what the site's own pages do.
 func TestLeaksAreCountedByPage(t *testing.T) {
@@ -232,12 +291,13 @@ func TestLeaksAreCountedByPage(t *testing.T) {
 // An address has no domain; each is a site of its own.
 func TestDomainOf(t *testing.T) {
 	for host, want := range map[string]string{
-		"https://a.b.shop.example:443": "shop.example",
-		"https://a.shop.co.uk:443":     "shop.co.uk",
-		"http://192.168.1.3:8080":      "192.168.1.3",
-		"http://[2001:db8::1]:80":      "2001:db8::1",
-		"http://nas:80":                "nas",
-		"":                             "",
+		"https://a.b.shop.example:443":          "shop.example",
+		"https://a.shop.co.uk:443":              "shop.co.uk",
+		"http://192.168.1.3:8080":               "192.168.1.3",
+		"http://[2001:db8::1]:80":               "2001:db8::1",
+		"http://nas:80":                         "nas",
+		"https://a.[redacted].shop.example:443": "shop.example",
+		"":                                      "",
 	} {
 		if got := domainOf(host); got != want {
 			t.Errorf("%s: %q, want %q", host, got, want)

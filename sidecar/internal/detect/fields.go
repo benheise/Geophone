@@ -21,6 +21,10 @@ const (
 	passwordName = `(?:pass(?:word|wd|phrase|code)?|pwd)(?:[_-]?(?:confirm(?:ation)?|again|repeat|verify))?\d?`
 
 	colon = `[\s+]{0,9}[:=][\s+]{0,9}`
+
+	// inBrackets is what can follow the name in that of a field, such as in
+	// user[password][first].
+	inBrackets = `\]{0,3}(?:\[\w{0,20}\]){0,2}`
 )
 
 // fieldWords are what one of has to be in the name of a field.
@@ -34,14 +38,14 @@ var (
 	// writes names without quotes, such as GraphQL, and in the parts of a form.
 	// The group is the backslashes before the quotes: there are more, the more
 	// often a text was quoted. In a form, a "+" is a space.
-	inForm = regexp.MustCompile(`^\]{0,3}=`)
-	inJSON = regexp.MustCompile(`^\]{0,3}(?:\\*["'])?` + colon + `(?:\[[\s+]{0,9}|\{(?:[^{}]{0,200}\W)?value\\*["']` + colon + `)?(\\*)["']`)
-	inPart = regexp.MustCompile(`^\]{0,3}"[^\r\n]{0,200}\r?\n(?:[\w-]{1,40}:[^\r\n]{0,200}\r?\n){0,5}\r?\n`)
+	inForm = regexp.MustCompile(`^` + inBrackets + `=`)
+	inJSON = regexp.MustCompile(`^` + inBrackets + `(?:\\*["'])?` + colon + `(?:\[[\s+]{0,9}|\{(?:[^{}]{0,200}\W)?(?:value|first)\\*["']` + colon + `)?(\\*)["']`)
+	inPart = regexp.MustCompile(`^` + inBrackets + `"[^\r\n]{0,200}\r?\n(?:[\w-]{1,40}:[^\r\n]{0,200}\r?\n){0,5}\r?\n`)
 
 	// The name can also be a value itself: {"name": "password", "value": "x"},
 	// also as user[password].
 	namesField  = regexp.MustCompile(`(?i)(?:name|id|key|type|field|input|label|element|autocomplete)\\*["']?` + colon + `\\*["'](?:[\w.-]{0,40}\[(?:[\w.-]{0,40}\]\[){0,3})?$`)
-	valueAfter  = regexp.MustCompile(`^\]{0,3}\\*["'](?:[^{}<>]{0,200}\})?(?:[^{}<>]{0,200}[^\w{}<>])?value\\*["']?` + colon + `(\\*)["']`)
+	valueAfter  = regexp.MustCompile(`^` + inBrackets + `\\*["'](?:[^{}<>]{0,200}\})?(?:[^{}<>]{0,200}[^\w{}<>])?value\\*["']?` + colon + `(\\*)["']`)
 	valueBefore = regexp.MustCompile(`(?:^|\W)value\\*["']?` + colon + `(\\*)["']`)
 	plainWord   = regexp.MustCompile(`^[a-z _-]*$`)
 
@@ -56,6 +60,9 @@ var (
 		`|touched|dirty|error|missing|weak|medium|good|strong|changed?|reset|(?:un)?set|success|failed|incorrect|wrong|click(?:ed)?|input|submit(?:ted)?)$` +
 		`|^\D*(?:pass|pwd)\D*$|redacted|filtered|masked|^.?[*•x.]+$|^(?:\[.*\]|\{.*\}|\(.*\)|<.*>|%[\w.-]*%)$|://|^/[\w./-]*$` +
 		`|\s(?:must|required|at least|characters?|invalid|incorrect|too|match)\b|^(?:must|please|enter|invalid|incorrect|wrong|too)\s`)
+	// aPhrase matches a password that was made of a few words. What a ticket
+	// is for has capital letters or numbers, as a rule.
+	aPhrase = regexp.MustCompile(`^[a-z]+(?:[ +][a-z]+){3,}$`)
 	// inLetters matches words, but not those with a capital letter inside.
 	inLetters = regexp.MustCompile(`^(?:(?:\pL[\p{Ll}\p{Lm}\p{Lo}\pM]*|[\p{Lu}\p{Lo}\pM]+)(?:\s+|$))+$`)
 
@@ -119,7 +126,7 @@ func (d *LeaksDetector) fields(r *sent, p *place, opens bool) {
 		// A list can have what is wrong with the field, and a pass can be a
 		// ticket.
 		list := strings.HasSuffix(strings.TrimRight(text[name.to:max(name.to, value.from)], "\\\"' +\t\r\n"), "[")
-		if (list || strings.EqualFold(what, "pass")) && inWords(s) {
+		if (list || strings.EqualFold(what, "pass") && !aPhrase.MatchString(s)) && inWords(s) {
 			return
 		}
 		r.hide(p, s)
@@ -297,7 +304,7 @@ var (
 	// purpose, and hasUsers those that can be of such a one. Others have
 	// sessions and tokens, too, but with more after that than a verb.
 	signsIn  = regexp.MustCompile(` (?:o?auth[0-9nz]?|authenticat\w*|authori[sz]\w*|log ?in|logon|sign ?(?:in|up|on)|sso|saml2?|pass(?:words?|wd|codes?)|passwordless|identity\w*|idp|regist(?:er|rations?)|credentials?|cognito) | (?:sessions?|tokens?)(?: (?:new|create|obtain|pair))? *$`)
-	hasUsers = regexp.MustCompile(` (?:users?|accounts?|customers?|members?|profiles?|graphql) `)
+	hasUsers = regexp.MustCompile(` (?:users?|accounts?|customers?|members?|profiles?|sessions?|graphql) `)
 )
 
 // words returns the words of an address in lower case, with a space around

@@ -92,18 +92,26 @@ func namedIn(token, site, host string) bool {
 		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
 			s = u.Hostname()
 		}
-		return s != "" && (serviceOf(s) == site || ofProject(s, strings.ToLower(host)))
-	})
+		return s != "" && serviceOf(s) == site
+	}) || ofProject(claims.Iss, strings.ToLower(host))
 }
 
+// region matches the name of one at Google: europe-west1.
+var region = regexp.MustCompile(`^[a-z]+-[a-z]+\d{1,2}$`)
+
 // ofProject reports whether a host is that of the database or of a function of
-// a project at Firebase, whose name its tokens are for.
-func ofProject(name, host string) bool {
-	if host == name+".firebaseio.com" || strings.HasSuffix(host, "-"+name+".cloudfunctions.net") {
-		return true
+// a project at Firebase, by who has issued a token.
+func ofProject(issuer any, host string) bool {
+	s, _ := issuer.(string)
+	project, ok := strings.CutPrefix(s, "https://securetoken.google.com/")
+	if !ok || project == "" {
+		return false
 	}
-	rest, ok := strings.CutPrefix(host, name+"-default-rtdb.")
-	return ok && (rest == "firebaseio.com" || strings.HasSuffix(rest, ".firebasedatabase.app"))
+	if in, ok := strings.CutSuffix(host, "-"+project+".cloudfunctions.net"); ok {
+		return region.MatchString(in) // and no part of the name of another project
+	}
+	rest, ok := strings.CutPrefix(host, project+"-default-rtdb.")
+	return host == project+".firebaseio.com" || ok && (rest == "firebaseio.com" || strings.HasSuffix(rest, ".firebasedatabase.app"))
 }
 
 // serviceOf is SiteOf for the site that a credential goes to or comes from.
@@ -151,10 +159,22 @@ func (k *keyring) touch(c *credential) {
 	c.used = k.clock
 }
 
+// rank says how much a credential is worth to remember. A page can send any
+// number of tokens to another site, or have it give some out.
+func (c *credential) rank() int {
+	switch {
+	case len(c.pages) == 0:
+		return 0
+	case !slices.Contains(c.pages, c.owner):
+		return 1
+	}
+	return 2 // the site itself uses it
+}
+
 // add remembers a credential. When there are too many, one of the same site
 // goes, or of the site that has the most, so that no site can push out what is
-// known of the others: one that nobody was seen to use, or else the one that
-// wasn't seen for longest.
+// known of the others: one of the lowest rank, and of those the one that wasn't
+// seen for longest.
 func (k *keyring) add(c *credential) {
 	count := map[string]int{}
 	for _, o := range k.all {
@@ -165,7 +185,7 @@ func (k *keyring) add(c *credential) {
 			count = map[string]int{c.site(): own}
 		}
 		k.drop(slices.MinFunc(k.all, func(a, b *credential) int {
-			return cmp.Or(cmp.Compare(count[b.site()], count[a.site()]), cmp.Compare(min(len(a.pages), 1), min(len(b.pages), 1)), cmp.Compare(a.used, b.used))
+			return cmp.Or(cmp.Compare(count[b.site()], count[a.site()]), cmp.Compare(a.rank(), b.rank()), cmp.Compare(a.used, b.used))
 		}))
 	}
 	if k.byTail == nil {
@@ -187,27 +207,35 @@ func (k *keyring) drop(c *credential) {
 	}
 }
 
-// maxCompare is how many bytes of a text are compared with credentials. That
-// is far more than a text needs that isn't made to look like them.
-const maxCompare = 64 << 20
+// maxCompare is how many bytes of a request are compared with a credential.
+// That is far more than are needed if nobody has made it look like the text.
+const maxCompare = 64 << 10
 
-// in calls found with the credentials that a text has, for each place, and
-// where that begins.
-func (k *keyring) in(text string, found func(c *credential, at int)) {
-	if len(k.all) == 0 {
-		return
-	}
-	compared := 0
-	for end := tailLen; end <= len(text) && compared < maxCompare; end++ {
-		for _, c := range k.byTail[text[end-tailLen:end]] {
-			// From the end, and counted only as far as they are alike: a site
-			// can have many long ones with the same end
-			n := 0
-			for n < len(c.value) && n < end && c.value[len(c.value)-1-n] == text[end-1-n] {
-				n++
+// finder returns a function for the texts of a request, which calls found with
+// the credentials that a text has, for each place, and where that begins.
+func (k *keyring) finder() func(text string, found func(c *credential, at int)) {
+	// Counted for those with the same end together. A site can have many, all
+	// with an end that is in every page, and that uses up only what is for them.
+	compared := map[string]int{}
+	return func(text string, found func(c *credential, at int)) {
+		if len(k.all) == 0 {
+			return
+		}
+		for end := tailLen; end <= len(text); end++ {
+			tail := text[end-tailLen : end]
+			alike := k.byTail[tail]
+			if len(alike) == 0 || compared[tail] > maxCompare*len(alike) {
+				continue
 			}
-			if compared += n + 1; n == len(c.value) {
-				found(c, end-n)
+			for _, c := range alike {
+				// From the end, and only as far as they are the same
+				n := 0
+				for n < len(c.value) && n < end && c.value[len(c.value)-1-n] == text[end-1-n] {
+					n++
+				}
+				if compared[tail] += n + 1; n == len(c.value) {
+					found(c, end-n)
+				}
 			}
 		}
 	}
@@ -307,9 +335,10 @@ func (k *keyring) learn(m *Message, page, site string, cross bool) {
 			c.owner = strings.Clone(site)
 		}
 		k.touch(c)
-		if cookie || page == "" {
+		switch {
+		case cookie || page == "" && !cross:
 			c.pages = addSite(c.pages, site)
-		} else {
+		case page != "":
 			c.pages = addSite(c.pages, page)
 		}
 	}

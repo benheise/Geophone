@@ -486,6 +486,75 @@ func originLine(host string) string {
 	return string(b) + "\n"
 }
 
+// A page can send a token as a part of a host's name. The guard's log has that,
+// too, and what is found in it is stored without the token.
+func TestTokenInAHostsName(t *testing.T) {
+	const token = "7a9k2m4p6q8r1t3v5x7z9b2d4f6h8j1l3n5"
+	const host = "x." + token + ".evil.example"
+	rules, err := detect.ParseSecretRules("[[rules]]\nid = \"a\"\nregex = '''\\ba{40}\\b'''\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ranges := filepath.Join(t.TempDir(), "ranges.json")
+	if err := os.WriteFile(ranges, []byte(`{"cdn":{"a-cdn":["192.0.2.0/24"]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cdn, err := detect.LoadCDNRanges(ranges)
+	if err != nil {
+		t.Fatal(err)
+	}
+	z := newFakeZAP(t)
+	z.newSession("")
+	r := follower(t, z, &Set{Message: []detect.Detector{detect.NewLeaksDetector(rules, []byte("k"))}, Origin: []detect.OriginDetector{detect.TLSDetector{}, detect.CDNDetector{Ranges: cdn}}})
+	id := 0
+	visit := func(address, headers string) {
+		id++
+		z.do(func() {
+			z.store(id, address, "text/html", "x")
+			z.msgs[id] = strings.Replace(z.msgs[id], `"headers":[]`, `"headers":[`+headers+`]`, 1)
+		})
+	}
+	const from = `{"name":"Referer","value":"https://%s/"},{"name":"Sec-Fetch-Site","value":"%s"}`
+	visit("https://api.shop.test/me", fmt.Sprintf(from, "shop.test", "same-site")+`,{"name":"Authorization","value":"Bearer `+token+`"}`)
+	visit("https://"+host+"/frame", fmt.Sprintf(from, "shop.test", "cross-site"))
+	visit("https://"+host+"/its-own.css", fmt.Sprintf(from, host, "same-origin"))
+	var log []byte
+	for _, o := range []detect.Origin{
+		{Time: time.Now(), Scheme: "https", Host: host, Port: "443", IP: "192.0.2.1"},
+		{Time: time.Now(), Scheme: "https", Host: host, Port: "443", Error: "certificate verification failed: x509: certificate is valid for shop.test, not " + host},
+	} {
+		line, err := json.Marshal(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		log = append(log, append(line, '\n')...)
+	}
+	if err := os.WriteFile(filepath.Join(z.share, "origins.jsonl"), log, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tick(t, r)
+	tick(t, r)
+	b := findings(r.c.DataDir)
+	for _, want := range []string{`"detector":"leaks"`, `"detector":"tls"`, `"detector":"cdn"`} {
+		if !strings.Contains(b, want) {
+			t.Errorf("there is no %s", want)
+		}
+	}
+	for {
+		_, _, a, ok := r.sink.next()
+		if !ok {
+			break
+		}
+		b += fmt.Sprintf("alert %+v\n", a.Alert)
+		r.sink.queue.done(a.Key)
+	}
+	for _, line := range strings.Split(b, "\n") {
+		if strings.Contains(line, token) {
+			t.Errorf("the token is readable: %s", line)
+		}
+	}
+}
+
 // Records of the guard's log wait for a message from their site. Lines that
 // are being written, and the end of a log that was put aside, are not lost.
 func TestOriginsLog(t *testing.T) {

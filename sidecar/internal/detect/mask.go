@@ -31,14 +31,20 @@ const spare = 64
 // not.
 var credentialRe = regexp.MustCompile(`^(?i:` +
 	`_*(?:(?:access|refresh|id|auth|oauth|bearer|session|api|csrf|xsrf|csrfmiddleware|authenticity|requestverification|reset|login` +
-	`|(?:reset[_.-]?)?password(?:[_.-]?reset)?|confirm(?:ation)?|activat(?:e|ion)|invit(?:e|ation)|verif(?:y|ication)|unlock|remember|magic(?:[_.-]?link)?|sso)[_.-]?)?token|jwt|bearer` +
+	`|(?:reset[_.-]?)?password(?:[_.-]?reset)?|confirm(?:ation)?|activat(?:e|ion)|invit(?:e|ation)|verif(?:y|ication)|unlock|remember|magic(?:[_.-]?link)?|sso|cart|basket|order|checkout|payment)[_.-]?)?token|jwt|bearer` +
 	`|[\w.-]*(?:password|passwd|passphrase|passcode|pwd|secret|signature)|pass|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
 	`|auth(?:orization)?|credentials?|code_verifier|oob_?code|otp|token_hash|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
 
 // isCredential reports whether a parameter carries a credential by its name:
 // token, but also token[] and user[password].
 func isCredential(name string) bool {
-	return len(name) <= maxParamName && slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), credentialRe.MatchString)
+	return len(name) <= maxParamName && matchesPart(credentialRe, name)
+}
+
+// matchesPart reports whether an expression matches a name, or one of those in
+// a name like user[password].
+func matchesPart(re *regexp.Regexp, name string) bool {
+	return slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), re.MatchString)
 }
 
 // Mask replaces credentials in texts: the secrets it was made from, and what
@@ -253,9 +259,9 @@ func (d decoded) named(isURL, cut bool, found func(span)) {
 		d.users(at, end, cut, found)
 		byName(d.text[at:end], func(p span) {
 			p = span{at + p.from, at + p.to}
-			// An "&" that is escaped more often than the "=" is the value's own
-			if p.to < end && d.text[p.to] == '&' && d.depth(p.to) > d.depth(p.from-1) {
-				p.to = min(end, d.endOfParam(p.from))
+			// An "&" or ";" that is escaped more often than the "=" is the value's own
+			if p.to < end && (d.text[p.to] == '&' || d.text[p.to] == ';') && d.depth(p.to) > d.depth(p.from-1) {
+				p.to = min(end, max(p.to, d.endOfParam(p.from))) // which doesn't go through all of a long one
 			}
 			found(p)
 		})
