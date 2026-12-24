@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -323,13 +324,18 @@ func Run(args []string) int {
 }
 
 // copyLog copies ZAP's log without the API key. ZAP logs every option that it
-// is given, and more people and programs can read a container's log than its
-// volume.
+// is given, and the value that it had before, and more people and programs can
+// read a container's log than its volume.
 func copyLog(w io.Writer, log io.Reader, key string) {
+	option, hidden := []byte(" api.key = "), []byte("(hidden)")
 	r := bufio.NewReaderSize(log, 64<<10)
 	for {
 		line, err := r.ReadSlice('\n') // or as much of one as fits
-		_, _ = w.Write(bytes.ReplaceAll(line, []byte(key), []byte("(hidden)")))
+		line = bytes.ReplaceAll(line, []byte(key), hidden)
+		if before, _, is := bytes.Cut(line, option); is {
+			line = slices.Concat(before, option, hidden, []byte("\n"))
+		}
+		_, _ = w.Write(line)
 		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
 			return
 		}
