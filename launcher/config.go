@@ -121,6 +121,7 @@ type Config struct {
 	APIHTTPS      bool     // api.secure: the API answers over HTTPS only
 	Guard         bool     // route ZAP's outbound traffic through the egress guard
 	PublicOnly    bool     // the guard refuses destinations that are not public addresses
+	ReadOnly      bool     // the guard refuses methods other than GET and HEAD
 	SkipVerify    []string // host regexes the guard does not verify
 	TLSCAFile     string   // extra roots the guard trusts
 	MaxResponseMB int      // per-response cap (decoded) in the guard
@@ -461,8 +462,11 @@ func LoadConfig(args []string, create bool) (*Config, error) {
 	if c.PublicOnly, err = boolEnv("ZAP_EGRESS_PUBLIC_ONLY", false); err != nil {
 		return nil, err
 	}
-	if c.PublicOnly && !c.Guard {
-		return nil, fmt.Errorf("ZAP_EGRESS_PUBLIC_ONLY needs the egress guard (ZAP_EGRESS_GUARD=true)")
+	if c.ReadOnly, err = boolEnv("ZAP_EGRESS_READ_ONLY", false); err != nil {
+		return nil, err
+	}
+	if (c.PublicOnly || c.ReadOnly) && !c.Guard {
+		return nil, fmt.Errorf("ZAP_EGRESS_PUBLIC_ONLY and ZAP_EGRESS_READ_ONLY need the egress guard (ZAP_EGRESS_GUARD=true)")
 	}
 	for _, item := range splitList(os.Getenv("ZAP_TLS_SKIP_VERIFY")) {
 		re, err := SkipVerifyRegex(item)

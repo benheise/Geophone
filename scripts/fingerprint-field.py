@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import dataclasses
 import datetime as dt
 import email.utils
@@ -42,6 +43,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -52,7 +54,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 ROOT = Path(__file__).resolve().parent.parent
 SIDECAR = ROOT / "sidecar"
@@ -782,9 +784,10 @@ def addresses(host: str) -> frozenset:
 
 class Exclusions:
     """Hosts never visited, and never contacted for a page either: government
-    and military names and networks (unless --include-gov), addresses that
-    aren't public, and the domains, addresses and networks in the exclude
-    file. Honeypots and organizations are known from the engine's data only."""
+    and military names and networks (unless --include-gov), the domains,
+    addresses and networks in the exclude file, and addresses that aren't
+    public (unless you listed the host). Honeypots and organizations are known
+    from the engine's data only."""
 
     def __init__(self, path: Path | None = None, include_gov: bool = False, org: str = ORG_DEFAULT):
         self.include_gov = include_gov
@@ -810,15 +813,15 @@ class Exclusions:
                 return f"excluded domain {d}"
         return None
 
-    def _address(self, ip: Any, private: bool = False) -> str | None:
-        if not private and (not ip.is_global or ip.is_multicast):
+    def _address(self, ip: Any, public: bool = True) -> str | None:
+        if public and (not ip.is_global or ip.is_multicast):
             return f"{ip} is not a public address"
         for net in self.nets:
             if ip.version == net.version and ip in net:
                 return f"{ip} is in excluded network {net}"
         return None
 
-    def why(self, hit: Hit, listed: bool = False) -> str | None:
+    def why(self, hit: Hit) -> str | None:
         """Why a hit must not be visited, from what the engine says about it."""
         for n in [hit.host] + hit.names:
             n = n.lower().rstrip(".")
@@ -826,7 +829,7 @@ class Exclusions:
                 return reason
         for a in sorted({hit.ip, hit.host if is_ip(hit.host) else ""} - {""}):
             for ip in addresses(a.strip("[]")):
-                if reason := self._address(ip, listed):
+                if reason := self._address(ip):
                     return reason
         if hit.honeypot:
             return "tagged as a honeypot"
@@ -853,6 +856,13 @@ class Exclusions:
                     reason = reason or self._address(ip)
             self.known[host] = reason
         return self.known[host]
+
+    def why_listed(self, host: str) -> str | None:
+        """The same for a host in --targets, which may be on your network."""
+        host = host.strip("[]").lower().rstrip(".")
+        reasons = [None if is_ip(host) else self._name(host),
+                   *(self._address(ip, public=False) for ip in addresses(host))]
+        return next(filter(None, reasons), None)
 
 
 # ------------------------------------------------------------- searching -----
@@ -1071,17 +1081,25 @@ class Browser:
     """A Playwright browser whose traffic goes through ZAP. Each host gets a
     fresh context (no cookies carried over) that records a HAR. Nothing goes
     to a host that the exclusions leave out, and only GET and HEAD unless
-    allow_posts. That is checked twice: in the browser, which sees the method
-    of what pages, frames and their workers ask for, and in FilterProxy, which
-    sees every connection."""
+    allow_posts. That is checked in the browser, for what pages, frames and
+    their workers ask for, and again outside: FilterProxy sees the destination
+    of every connection, and ZAP's guard (check_proxy) the method of every
+    request, those that the browser sends for a page it has left included."""
 
     # What sends requests that Playwright's filter doesn't see: off.
     ARGS = ["--disable-blink-features=SharedWorker,FetchLaterAPI",
             # WebRTC's own packets go around any proxy. Two names of a flag.
             "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            # It would also ask your network, by multicast, for any name in
+            # .local that a page gives it. INIT takes WebRTC away, but doesn't
+            # reach a sandboxed frame with srcdoc; this leaves that nothing to
+            # ask for but "~NOTFOUND". (Names of sites are looked up by ZAP.)
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"]
     PREFS = {"media.peerconnection.enabled": False}  # Firefox
-    INIT = 'for (const n of ["SharedWorker", "fetchLater"]) delete self[n];'
+    INIT = ('for (const n of ["SharedWorker", "fetchLater", "RTCPeerConnection", "webkitRTCPeerConnection"])'
+            ' delete self[n];')
+    LEAVE = 60  # seconds that closing a visit's pages may take
 
     def __init__(self, zap: tuple[str, int], kind: str, headless: bool, timeout: int, settle: float,
                  allow_posts: bool, executable: str | None, excl: Exclusions):
@@ -1092,27 +1110,53 @@ class Browser:
         self.timeout, self.settle, self.allow_posts, self.excl = timeout, settle, allow_posts, excl
         self.allowed: set[str] = set()
         self.blocked: list[str] = []
+        self.shut = False  # no request at all
         self.filter = FilterProxy(zap, self.refuse)
         self.pw = sync_playwright().start()
-        opts: dict[str, Any] = {"headless": headless, "proxy": {"server": self.filter.url}}
+        self.kind = kind
+        self.options: dict[str, Any] = {"headless": headless, "proxy": {"server": self.filter.url}}
         if kind == "firefox":
-            opts["firefox_user_prefs"] = self.PREFS
+            self.options["firefox_user_prefs"] = self.PREFS
         else:
-            opts["args"] = self.ARGS
+            self.options["args"] = self.ARGS
         if executable:
-            opts["executable_path"] = executable
-        self.browser = getattr(self.pw, kind).launch(**opts)
+            self.options["executable_path"] = executable
+        self.launch()
         if self.webrtc_leaks():
             self.close()
             die("this browser sends WebRTC packets around its proxy, so a page could reach your network. "
                 "Use Playwright's own browser, or another version with --browser-path.")
 
+    def launch(self) -> None:
+        self.browser = getattr(self.pw, self.kind).launch(**self.options)
+        self.pid = None
+        if self.kind == "chromium":
+            cdp = self.browser.new_browser_cdp_session()
+            self.pid = next((p["id"] for p in cdp.send("SystemInfo.getProcessInfo")["processInfo"]
+                             if p["type"] == "browser"), None)
+            cdp.detach()
+
     def close(self) -> None:
         try:
-            self.browser.close()
+            with self.limit(30):
+                self.browser.close()
         finally:
             self.pw.stop()
             self.filter.close()
+
+    @contextlib.contextmanager
+    def limit(self, seconds: float) -> Iterator[None]:
+        """Kills Chromium if what is done in here takes longer. Playwright
+        waits without a limit for a page whose script never lets go; once the
+        browser is gone, whatever waits fails, and the HAR is still written."""
+        timer = threading.Timer(seconds, os.kill, (self.pid, getattr(signal, "SIGKILL", signal.SIGTERM)))
+        timer.daemon = True
+        if self.pid:
+            timer.start()
+        try:
+            yield
+        finally:
+            timer.cancel()
 
     def webrtc_leaks(self) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stun:
@@ -1124,6 +1168,8 @@ class Browser:
 
     def refuse(self, host: str, method: str, what: str = "") -> bool:
         """Whether a request must not be made. The visit's list says why."""
+        if self.shut:
+            return True
         host = host.strip("[]").lower().rstrip(".")
         why = None if host in self.allowed else self.excl.why_host(host)
         if not why and method not in ("GET", "HEAD") and not self.allow_posts:
@@ -1136,17 +1182,19 @@ class Browser:
     def visit(self, urls: list[str], har: Path, allow_private: set[str],
               while_open: Callable[[Any], str | None] | None = None) -> dict:
         """Open the URLs in turn. Returns the first page's error; what was
-        blocked; the last page's title and while_open's answer; pages, every
-        address the window was at or was redirected through; and first, every
-        address asked for before the second URL was opened."""
+        blocked; while_open's answer; pages, every address the window was at
+        or was redirected through; and first, every address asked for before
+        the second URL was opened."""
         har.parent.mkdir(parents=True, exist_ok=True)
-        self.allowed, self.blocked = {h.strip("[]").lower() for h in allow_private}, []
+        if not self.browser.is_connected():  # crashed, or killed (limit)
+            self.launch()
+        self.allowed, self.blocked, self.shut = {h.strip("[]").lower() for h in allow_private}, [], False
         ctx = self.browser.new_context(ignore_https_errors=True, record_har_path=str(har),
                                        record_har_content="embed", service_workers="block",
                                        accept_downloads=False, viewport={"width": 1280, "height": 900},
                                        locale="en-US")
         ctx.set_default_navigation_timeout(self.timeout * 1000)
-        result: dict[str, Any] = {"error": None, "blocked": self.blocked, "answer": None, "title": "",
+        result: dict[str, Any] = {"error": None, "blocked": self.blocked, "answer": None,
                                   "pages": [], "first": []}
         ctx.add_init_script(self.INIT)
 
@@ -1181,22 +1229,35 @@ class Browser:
         ctx.on("page", lambda p: p.close() if p != page else None)  # no pop-ups
         ctx.on("request", requested)
         try:
-            for opened, url in enumerate(urls):
-                try:
-                    page.goto(url, wait_until="load")
-                except Exception as e:  # timeouts, DNS, refused: the HAR still has what loaded
-                    if opened == 0:
-                        result["error"] = str(e).splitlines()[0][:200]
-                page.wait_for_timeout(int(self.settle * 1000))
-            try:
-                result["title"] = page.title()[:200]
-            except Exception:
-                pass
+            with contextlib.suppress(Exception):  # a page can crash
+                for opened, url in enumerate(urls):
+                    try:
+                        page.goto(url, wait_until="load")
+                    except Exception as e:  # timeouts, DNS, refused: the HAR still has what loaded
+                        if opened == 0:
+                            result["error"] = str(e).splitlines()[0][:200]
+                    page.wait_for_timeout(int(self.settle * 1000))
             if while_open:
                 result["answer"] = while_open(page)
         finally:
-            ctx.close()  # writes the HAR
+            with self.limit(self.LEAVE), contextlib.suppress(Exception):
+                self.leave(ctx, page)
         return result
+
+    def leave(self, ctx: Any, page: Any) -> None:
+        """Close a context, which writes the HAR. Nothing may be loading then:
+        Chrome answers some questions only after a navigation, and Playwright
+        lets no request go on while it closes, so it could wait for ever. A
+        page that keeps loading itself again can get in between, but not for
+        long: its requests fail."""
+        self.shut = True
+        for _ in range(3):
+            try:
+                page.goto("about:blank", timeout=self.LEAVE * 1000 / 6)
+                break
+            except Exception:
+                pass
+        ctx.close()
 
 
 def hostname(url: str) -> str:
@@ -1296,19 +1357,22 @@ def same_place(a: str, b: str) -> bool:
     return bool(addresses(a) & addresses(b))
 
 
-def counted(tech: dict, detection: dict, hosts: set[str], added: list[str], first: set[str]) -> list[dict]:
+def counted(tech: dict, detection: dict, hosts: set[str], opened: list[str], first: set[str]) -> list[dict]:
     """The responses that show the product on the visited hosts, of all those
     it was detected in (fpcheck har). Left out are answers about a site rather
     than from it; the server of a third party; and an address that only
-    matches because this script asked for it (added: paths it opened by
-    itself; first: what was asked for before that)."""
+    matches because this script asked for it (opened: the paths it opened, in
+    turn; first: what was asked for before the second one, so that the site
+    itself led there)."""
     domains = vendor_domains(tech)
+    alone = [p.lower() if any(r["in"] == "url" and re.search(r["match"], "https://host.example" + p)
+                              for r in tech.get("rules") or []) else None for p in opened]
     out = []
     for h in detection.get("at") or []:
         if h["status"] <= 0 or h["status"] in GATEWAY:
             continue
         kinds, host = set(h["in"]), hostname(h["url"])
-        if h["url"] not in first and any(p in h["url"] for p in added):
+        if any(p and p in h["url"].lower() and (i == 0 or h["url"] not in first) for i, p in enumerate(alone)):
             kinds.discard("url")
         if host not in hosts and not any(host == d or host.endswith("." + d) for d in domains):
             kinds &= CLIENT_SIDE
@@ -1607,7 +1671,8 @@ def run_field(args, techs, providers, curated, fp: FPCheck, mode: str) -> None:
     strict = getattr(args, "strict", False)
     browser = None
     if mode != "search":
-        zap = check_proxy(args.proxy, public_only=targets is None and not args.unguarded_proxy)
+        zap = check_proxy(args.proxy, public_only=targets is None and not args.unguarded_proxy,
+                          read_only=not args.allow_posts and not args.unguarded_proxy)
         browser = Browser(zap, args.browser, args.headless, args.timeout, args.settle,
                           args.allow_posts, args.browser_path, excl)
     visits, stats, stop = 0, {}, False
@@ -1678,7 +1743,7 @@ def visit_one(tech: dict, c: Candidate, cur: dict, browser: Browser, fp: FPCheck
     row: dict[str, Any] = {"time": now(), "tech": tech["id"], "host": hit.key, "url": hit.url(),
                            "source": hit.source, "oracle": c.oracle, "query": c.query.q, "why": c.query.why}
     listed = c.oracle == "listed"
-    reason = None if listed else browser.excl.why_host(hit.host)
+    reason = browser.excl.why_listed(hit.host) if listed else browser.excl.why_host(hit.host)
     if reason:
         row.update(skipped=True, error=reason)
         row["outcome"] = classify(row)
@@ -1719,7 +1784,7 @@ def visit_one(tech: dict, c: Candidate, cur: dict, browser: Browser, fp: FPCheck
     # place, or if you looked at the page and said it is the product.
     hosts = {hit.host.lower()} | {h for h in map(hostname, nav.get("pages") or [])
                                   if h and (answer == "yes" or same_place(h, hit.host.lower()))}
-    at = counted(tech, d, hosts, paths[1:3], set(nav.get("first") or []))
+    at = counted(tech, d, hosts, paths[:3], set(nav.get("first") or []))
     best = max(at, key=lambda h: len(h.get("version") or ""), default={})
     row.update(paths=paths[:3], human=answer, error=nav.get("error") or rep.get("error"),
                detected=bool(at), implied=bool(d.get("implied")),
@@ -1740,29 +1805,37 @@ def visit_one(tech: dict, c: Candidate, cur: dict, browser: Browser, fp: FPCheck
     return row
 
 
-def check_proxy(proxy: str, public_only: bool) -> tuple[str, int]:
-    """The host and port of the field-test ZAP. With public_only, stop unless
-    it refuses private addresses itself: only its guard sees the address that
-    a name has at the moment of the connection."""
+def check_proxy(proxy: str, public_only: bool, read_only: bool) -> tuple[str, int]:
+    """The host and port of the field-test ZAP. Stop unless it refuses by
+    itself what can get past the browser's filters: private addresses
+    (public_only; only its guard sees the address that a name has at the
+    moment of the connection) and methods other than GET and HEAD (read_only;
+    only its guard sees what the browser sends over HTTPS for a page that is
+    being left, and its reports to a site)."""
     u = urllib.parse.urlsplit(proxy)
     if u.scheme != "http" or not u.hostname:
         die(f"--proxy {proxy}: expected http://HOST:PORT")
     zap = (u.hostname, u.port or 8090)
     start = "Start the field-test ZAP as in README.md, \"Field-testing fingerprints\""
+
+    def ask(method: str) -> bytes:
+        # Nothing listens there, so a proxy without the setting only fails.
+        conn = http.client.HTTPConnection(*zap, timeout=30)
+        with contextlib.closing(conn):
+            conn.request(method, "http://127.0.0.1:9/", headers={"Host": "127.0.0.1:9"})
+            return conn.getresponse().read(1 << 20)
+
     try:
         socket.create_connection(zap, timeout=5).close()
-        if not public_only:
-            return zap
-        # Nothing listens there, so a proxy without that setting only fails.
-        conn = http.client.HTTPConnection(*zap, timeout=30)
-        conn.request("GET", "http://127.0.0.1:9/", headers={"Host": "127.0.0.1:9"})
-        answer = conn.getresponse().read(1 << 20)
-        conn.close()
+        for wanted, method, setting, gap in (
+            (public_only, "GET", "ZAP_EGRESS_PUBLIC_ONLY", "private addresses, so a page could reach your network"),
+            (read_only, "POST", "ZAP_EGRESS_READ_ONLY", "requests other than GET and HEAD, so a page could send some"),
+        ):
+            if wanted and f"{setting} is set".encode() not in ask(method):
+                die(f"the proxy {proxy} does not refuse {gap} through it. "
+                    f"{start} ({setting}=true), or go on with --unguarded-proxy.")
     except (OSError, http.client.HTTPException) as e:
         die(f"no proxy answers at {proxy} ({e}). {start}.")
-    if b"ZAP_EGRESS_PUBLIC_ONLY is set" not in answer:
-        die(f"the proxy {proxy} does not refuse private addresses, so a page could reach your network through it. "
-            f"{start} (ZAP_EGRESS_PUBLIC_ONLY=true), or go on with --unguarded-proxy.")
     return zap
 
 
@@ -1792,8 +1865,8 @@ def main(argv: list[str] | None = None) -> None:
 
     vis = argparse.ArgumentParser(add_help=False)
     vis.add_argument("--proxy", default="http://127.0.0.1:8090", help="the field-test ZAP (default %(default)s)")
-    vis.add_argument("--unguarded-proxy", action="store_true", help="use a proxy that doesn't refuse private "
-                     "addresses itself (without this, only --targets may)")
+    vis.add_argument("--unguarded-proxy", action="store_true", help="use a proxy that doesn't itself refuse "
+                     "private addresses (without this, only --targets may) and requests other than GET and HEAD")
     vis.add_argument("--browser", default="chromium", choices=("chromium", "firefox"))
     vis.add_argument("--browser-path", help="browser executable to use instead of Playwright's own")
     vis.add_argument("--headless", action="store_true", help="don't show the browser")
@@ -1805,7 +1878,8 @@ def main(argv: list[str] | None = None) -> None:
     vis.add_argument("--delay", type=float, default=3, help="seconds between hosts (default 3)")
     vis.add_argument("--max-hosts", type=int, default=40, help="visits per run (default 40)")
     vis.add_argument("--revisit", action="store_true", help="visit hosts already visited for a technology")
-    vis.add_argument("--allow-posts", action="store_true", help="let pages send requests other than GET and HEAD")
+    vis.add_argument("--allow-posts", action="store_true", help="let pages send requests other than GET and HEAD "
+                     "(needs a ZAP without ZAP_EGRESS_READ_ONLY)")
     vis.add_argument("--targets", help="visit the hosts in this file instead of searching: "
                      "'<technology-id> <url>' per line")
     vis.add_argument("--field", default=str(FIELD_PATH), help="field.json to write (default the repository's)")

@@ -17,6 +17,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -637,5 +638,58 @@ func TestPublicOnly(t *testing.T) {
 	g2 := startGuard(t, &Config{})
 	if code, body := get(t, zapLike(t, g2), origin.URL); code != 200 || body != "lan page" {
 		t.Errorf("without it: status %d: %s", code, body)
+	}
+}
+
+func TestReadOnly(t *testing.T) {
+	var got []string
+	var mu sync.Mutex
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.Method+" "+r.URL.Path)
+	})
+	plain, secure := httptest.NewServer(h), httptest.NewTLSServer(h)
+	defer plain.Close()
+	defer secure.Close()
+	cl := zapLike(t, startGuard(t, &Config{ReadOnly: true, TLSCAFile: caFile(t, secure)}))
+	for _, base := range []string{plain.URL, secure.URL} {
+		for _, method := range []string{"GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS", "PATCH", "get"} {
+			req, err := http.NewRequest(method, base+"/"+method, strings.NewReader("x"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := cl.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", method, base, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			reads := method == "GET" || method == "HEAD"
+			if reads != (resp.StatusCode == http.StatusOK) || reads == strings.Contains(string(body), "ZAP_EGRESS_READ_ONLY is set") {
+				t.Errorf("%s %s: status %d: %s", method, base, resp.StatusCode, body)
+			}
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if want := []string{"GET /GET", "HEAD /HEAD", "GET /GET", "HEAD /HEAD"}; !slices.Equal(got, want) {
+		t.Errorf("the sites got %q, want %q", got, want)
+	}
+}
+
+func TestSettingsThatNeedTheGuard(t *testing.T) {
+	t.Setenv("ZAP_API_KEY", strings.Repeat("k", minKeyLen))
+	for _, name := range []string{"ZAP_EGRESS_PUBLIC_ONLY", "ZAP_EGRESS_READ_ONLY"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "true")
+			if c, err := LoadConfig(nil, false); err != nil || c.PublicOnly != (name == "ZAP_EGRESS_PUBLIC_ONLY") || c.ReadOnly == c.PublicOnly {
+				t.Errorf("with the guard: %+v, %v", c, err)
+			}
+			t.Setenv("ZAP_EGRESS_GUARD", "false")
+			if _, err := LoadConfig(nil, false); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("without the guard: %v", err)
+			}
+		})
 	}
 }

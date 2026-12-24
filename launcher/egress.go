@@ -23,7 +23,8 @@ package main
 // key never touches disk. By default the guard does not restrict
 // destinations: anything ZAP may reach, it may reach (the proxy is meant for
 // the LAN as well). ZAP_EGRESS_PUBLIC_ONLY refuses addresses that are not
-// public (publicOnly).
+// public (publicOnly), and ZAP_EGRESS_READ_ONLY every method but GET and HEAD
+// (RoundTrip).
 
 import (
 	"bufio"
@@ -66,6 +67,7 @@ type Guard struct {
 	maxBody  int64
 	inflight *budget
 	skip     []*regexp.Regexp
+	readOnly bool
 
 	verified *http.Transport
 	insecure *http.Transport
@@ -482,6 +484,7 @@ func NewGuard(c *Config) (*Guard, error) {
 		inflight: newBudget(int64(c.MaxInflightMB) << 20),
 		verified: newTransport(pool, false, c.PublicOnly),
 		insecure: newTransport(pool, true, c.PublicOnly),
+		readOnly: c.ReadOnly,
 		cert:     cert,
 	}
 	for _, re := range c.SkipVerify {
@@ -650,8 +653,13 @@ func (g *Guard) skipVerify(host string) bool {
 }
 
 // RoundTrip sends a request with the verifying transport, or the
-// non-verifying one for hosts in ZAP_TLS_SKIP_VERIFY.
+// non-verifying one for hosts in ZAP_TLS_SKIP_VERIFY. With
+// ZAP_EGRESS_READ_ONLY it sends GET and HEAD only: this is the one place that
+// sees the method of every request, those inside TLS included.
 func (g *Guard) RoundTrip(req *http.Request) (*http.Response, error) {
+	if g.readOnly && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return nil, &refusal{fmt.Sprintf("the method is %s, and ZAP_EGRESS_READ_ONLY is set: only GET and HEAD are passed on.", req.Method)}
+	}
 	skip := req.URL.Scheme == "https" && g.skipVerify(req.URL.Hostname())
 	t := g.verified
 	if skip {

@@ -84,7 +84,7 @@ Fetch large files outside the proxied container; ZAP buffers every response in m
 
 The guard sits between ZAP and the sites, so it limits what sites send. It does not see what the browser sends before ZAP does: a page's own script can still exhaust ZAP by sending a WebSocket frame of 1.5 GiB (measured: ZAP died after 30 MiB of it). ZAP restarts with its session intact; the fix belongs in ZAP.
 
-By default the guard does not restrict where ZAP may connect: anything the Pi can reach, the proxy can reach. `ZAP_EGRESS_PUBLIC_ONLY=true` makes it refuse private, loopback and link-local addresses, judged by the address it actually connects to, so a public name that resolves to your LAN is refused too; that suits a proxy used only for the internet, such as the [field-test](#field-testing-fingerprints) one. `ZAP_EGRESS_GUARD=false` turns the guard off. The launcher then warns at every start, and ZAP is back to accepting any certificate.
+By default the guard does not restrict where ZAP may connect: anything the Pi can reach, the proxy can reach. `ZAP_EGRESS_PUBLIC_ONLY=true` makes it refuse private, loopback and link-local addresses, judged by the address it actually connects to, so a public name that resolves to your LAN is refused too; that suits a proxy used only for the internet, such as the [field-test](#field-testing-fingerprints) one. `ZAP_EGRESS_READ_ONLY=true` lets only GET and HEAD through, inside HTTPS as well: with it, nothing that goes through the proxy can submit a form or change a site through its API. `ZAP_EGRESS_GUARD=false` turns the guard off. The launcher then warns at every start, and ZAP is back to accepting any certificate.
 
 ## Deploy on a Raspberry Pi (Portainer)
 
@@ -322,14 +322,14 @@ How a host was identified decides what its result proves:
 ```sh
 docker run -d --rm --name zap-field -p 127.0.0.1:8090:8090 \
   -e ZAP_SESSION=none -e ZAP_API_ALLOW=127.0.0.1 \
-  -e ZAP_EGRESS_PUBLIC_ONLY=true \
+  -e ZAP_EGRESS_PUBLIC_ONLY=true -e ZAP_EGRESS_READ_ONLY=true \
   -e 'ZAP_TLS_SKIP_VERIFY=re:^[0-9.]+$' \
   ghcr.io/benheise/geophone:latest
 ```
 
 Verify the image first with `scripts/verify-image.sh`, as for the Pi.
 
-Appliances found by address present self-signed certificates, which the egress guard refuses. `ZAP_TLS_SKIP_VERIFY` here skips the check for IP addresses only; names are still verified (one with a bad certificate counts as unreachable), and the size limits stay. `ZAP_EGRESS_PUBLIC_ONLY` makes the guard refuse private addresses itself, and the script stops if the proxy doesn't; leave it out only for `visit --targets` runs against your own LAN hosts. Keep 8090 on both sides. Don't point the script at your everyday instance: the guard there refuses those hosts, and the session would fill with third-party traffic.
+Appliances found by address present self-signed certificates, which the egress guard refuses. `ZAP_TLS_SKIP_VERIFY` here skips the check for IP addresses only; names are still verified (one with a bad certificate counts as unreachable), and the size limits stay. `ZAP_EGRESS_PUBLIC_ONLY` makes the guard refuse private addresses itself, and `ZAP_EGRESS_READ_ONLY` everything but GET and HEAD; the script stops if the proxy doesn't. Leave the first out only for `visit --targets` runs against your own LAN hosts, and the second only for `--allow-posts`. Keep 8090 on both sides. Don't point the script at your everyday instance: the guard there refuses those hosts, and the session would fill with third-party traffic.
 
 **Running it**, from the repository root:
 
@@ -344,7 +344,7 @@ scripts/fingerprint-field.py apply                                     # docs ->
 
 A run visits up to `--max-hosts` (40) hosts and `--per-tech` (4) per technology. It leaves a technology alone once it has `--want` (2) confirmed hosts, and never visits a host twice for the same technology. Each visit ends as `confirmed`, `missed` (identified independently but not detected: the rule needs work), `false_positive` (detected, but you said it isn't the product), `unconfirmed` or `not_detected` (self hosts nobody confirmed), `blocked` (401, 403, 406, 429 or 503) or `unreachable`.
 
-A detection counts where the visited host shows the product, or a host of the same domain or address that it led the browser to. A script, stylesheet or embed of the product counts from anywhere, because the page loads it. What doesn't count: a third party's server, the error page of ZAP or its guard about a host that can't be reached, and an address that matches only because the script itself asked for it. The report says where such a detection was seen (`detected only at`). What you once said about a host holds for later visits.
+A detection counts where the visited host shows the product, or a host of the same domain or address that it led the browser to. A script, stylesheet or embed of the product counts from anywhere, because the page loads it. What doesn't count: a third party's server, the error page of ZAP or its guard about a host that can't be reached, and an address that matches only because the script itself asked for it, the one from the engine or from `--targets` included. The report says where such a detection was seen (`detected only at`). What you once said about a host holds for later visits.
 
 `fieldtest/report.md` lists misses with what the page showed (title, `Server`, `X-Powered-By`, generator, cookie names) to write a better rule from. Read a miss before changing the rule: a CPE can be broader than the entry (FortiOS covers every FortiGate web interface, not only the SSL VPN portal), and an engine's data can be weeks old. After `apply`, run `go test ./...` in `sidecar/`.
 
@@ -352,9 +352,11 @@ A detection counts where the visited host shows the product, or a host of the sa
 
 **Safeguards.** The browser only reads. It sends GET and HEAD only (anything else is blocked unless `--allow-posts`), fills in no forms, and uses no credentials. It opens the page the engine found plus at most two paths taken from `url` rules or `field-queries.json`. Each host gets a fresh browser context; pop-ups are closed, downloads refused and service workers blocked; it waits 3 seconds between hosts.
 
-Never visited: government and military names (`.gov`, `.mil` and national equivalents), organizations matching `--exclude-org`, the US DoD's /8 networks, hosts tagged as honeypots, urlscan pages with a malicious verdict, and anything in `fieldtest/exclude.txt` (domains, addresses and CIDR ranges, one per line). `--include-gov` lifts the government exclusions. Names, networks and `exclude.txt` also hold for every address that a name resolves to and for whatever a page loads or redirects to, and so does the rule that an address must be public: a page can't steer the browser onto your network or to a host you left out.
+Never visited: government and military names (`.gov`, `.mil` and national equivalents), organizations matching `--exclude-org`, the US DoD's /8 networks, hosts tagged as honeypots, urlscan pages with a malicious verdict, and anything in `fieldtest/exclude.txt` (domains, addresses and CIDR ranges, one per line). `--include-gov` lifts the government exclusions. Names, networks and `exclude.txt` also hold for every address that a name resolves to and for whatever a page loads or redirects to, and so does the rule that an address must be public: a page can't steer the browser onto your network or to a host you left out. A host in `--targets` may be on your network, but the rest holds for it as well.
 
-That is checked in the browser, and again in a small proxy that the script puts between the browser and ZAP, because the browser's filter sees neither the later hops of a redirect nor a worker's WebSockets. Shared workers and `fetchLater`, which it doesn't see either, are off, and so are WebRTC packets around the proxy; the script stops if the browser sends some all the same. Both checks ask this machine's resolver, and a name can answer differently when ZAP connects. That is why the script also insists on a ZAP that runs with `ZAP_EGRESS_PUBLIC_ONLY=true`: its guard checks the address it connects to. `--unguarded-proxy` goes on without.
+That is checked in the browser, and again in a small proxy that the script puts between the browser and ZAP, because the browser's filter sees neither the later hops of a redirect nor a worker's WebSockets. Shared workers, `fetchLater` and WebRTC, which it doesn't see either, are off; the script stops if the browser sends WebRTC packets around the proxy all the same.
+
+Two things only ZAP's guard can check, which is why the script insists on a ZAP with both settings above. A name can answer differently when ZAP connects than when the script looked it up; the guard judges the address that it connects to. And the browser itself sends some POST requests that its filter doesn't see, for a page that is being left (`sendBeacon`) and to report what a site asked it to report; over HTTPS, only the guard sees the method. `--unguarded-proxy` goes on without: then a page can do both.
 
 This still visits hosts you don't own. They are public pages that search engines have already fetched, and the script only views them. Even so, check the engines' terms and your employer's policy, and run it from your own connection, not a work network or VPN. Pages can carry hostile script; the browser profile is fresh each time, but a VM is better still.
 
@@ -371,6 +373,7 @@ The engine clients follow each API's documentation and are tested against record
 | `ZAP_PASSTHROUGH` | empty | Sites not to decrypt or record. A domain covers itself and its subdomains on any port; `re:<regex>` is matched against `host:port`. HTTPS to them is tunnelled untouched; plain HTTP is forwarded but kept out of the session (ZAP's "exclude from proxy" list, re-applied at every start and session change). Separate entries with commas or spaces. |
 | `ZAP_EGRESS_GUARD` | `true` | Route ZAP's outbound traffic through the egress guard. `false` makes ZAP connect directly, without certificate checks or size limits. |
 | `ZAP_EGRESS_PUBLIC_ONLY` | `false` | The guard refuses connections to addresses that are not public (private, loopback, link-local, carrier-grade NAT, and IPv4 addresses of those kinds carried in IPv6). Leave it off to browse LAN sites through the proxy. |
+| `ZAP_EGRESS_READ_ONLY` | `false` | The guard refuses every method but GET and HEAD, with a 502 page that says so. WebSockets still open, and HTTPS to sites in `ZAP_PASSTHROUGH` goes around the guard. |
 | `ZAP_TLS_CA_FILE` | unset | PEM file of extra CA certificates the guard trusts, on top of the system roots. |
 | `ZAP_TLS_SKIP_VERIFY` | empty | Hosts whose certificates the guard does not check: domains (with subdomains), IP addresses, `re:<regex>` on the host name. The regex has to match up to the end of the name, with or without a `$`. |
 | `ZAP_MAX_RESPONSE_MB` | `32` | Largest response the guard passes to ZAP, after decoding (1–1024). Also the largest WebSocket message from a site. |

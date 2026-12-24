@@ -206,6 +206,9 @@ func Run(args []string) int {
 		if c.PublicOnly {
 			logf("egress guard: ZAP_EGRESS_PUBLIC_ONLY is set: connections to private, loopback and link-local addresses are refused")
 		}
+		if c.ReadOnly {
+			logf("egress guard: ZAP_EGRESS_READ_ONLY is set: requests other than GET and HEAD are refused")
+		}
 		// The guard's own buffers are small; keep the Go heap from growing
 		// into the room the JVM needs.
 		debug.SetMemoryLimit(128 << 20)

@@ -18,6 +18,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -289,7 +290,6 @@ class Safety(unittest.TestCase):
             self.assertIn("government", ex.why(hit(names=["service.gouv.fr"])))
             self.assertIn("excluded network 214.0.0.0/8", ex.why(hit(host="214.1.2.3")))
             self.assertIn("not a public address", ex.why(hit(host="10.1.2.3")))
-            self.assertIsNone(ex.why(hit(host="10.1.2.3"), listed=True))
             self.assertIn("honeypot", ex.why(hit(honeypot=True)))
             self.assertIn("organization", ex.why(hit(org="Ministry of Examples")))
             self.assertIn("excluded domain", ex.why(hit(host="a.b.example.net")))
@@ -323,6 +323,22 @@ class Safety(unittest.TestCase):
                 self.assertIsNone(ex.why_host("WWW.example.com."))
                 loose = ff.Exclusions(None, include_gov=True, org="")
                 self.assertIsNone(loose.why_host("portal.example.org"))
+
+    def test_listed_hosts(self):
+        """A host in --targets may be on your network, and that is all."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "exclude.txt"
+            p.write_text("blocked.example\n192.168.7.0/24\n")
+            ex = ff.Exclusions(p)
+            answers, cache = dns(www_agency_gov="8.8.8.8", portal_example_org="6.1.2.3", nas_lan="192.168.7.9")
+            with answers, cache:
+                for host in ("192.168.1.1", "[::1]", "localhost", "printer.local", "gone.example.com"):
+                    self.assertIsNone(ex.why_listed(host), host)
+                for host, why in [("www.agency.gov", "government"), ("portal.example.org", "6.0.0.0/8"),
+                                  ("A.blocked.example.", "excluded domain"), ("192.168.7.1", "192.168.7.0/24"),
+                                  ("nas.lan", "192.168.7.0/24")]:
+                    self.assertIn(why, ex.why_listed(host) or "", host)
+                self.assertIsNone(ff.Exclusions(None, include_gov=True).why_listed("www.agency.gov"))
 
     def test_same_place(self):
         answers, cache = dns(vpn_corp_example="8.8.8.8", other_example_org="9.9.9.9")
@@ -526,13 +542,16 @@ class Searching(unittest.TestCase):
 class BrowserGuards(unittest.TestCase):
     """The request filters visit() installs, driven with stand-ins for Playwright."""
 
-    def visit(self, allow_posts=False, allow_private=frozenset()):
-        handlers = {}
+    def visit(self, allow_posts=False, allow_private=frozenset(), aborted=0):
+        handlers, self.opened = {}, []
+        opened, failures = self.opened, iter([True] * aborted)
 
         class Page:
-            def goto(self, url, wait_until=None): pass
+            def goto(self, url, wait_until=None, timeout=None):
+                opened.append((url, b.shut))
+                if url == "about:blank" and next(failures, False):
+                    raise RuntimeError("interrupted by another navigation")
             def wait_for_timeout(self, ms): pass
-            def title(self): return "t"
 
         class Ctx:
             def set_default_navigation_timeout(self, ms): pass
@@ -541,16 +560,28 @@ class BrowserGuards(unittest.TestCase):
             def route_web_socket(self, pattern, handler): handlers["ws"] = handler
             def new_page(self): return Page()
             def on(self, event, handler): pass
-            def close(self): pass
+            def close(self): opened.append(("closed", b.shut))
 
         class Engine:
             def new_context(self, **kw): return Ctx()
+            def is_connected(self): return True
 
         b = object.__new__(ff.Browser)
         b.browser, b.timeout, b.settle, b.allow_posts, b.excl = Engine(), 5, 0, allow_posts, ff.Exclusions(None)
+        b.pid = None
         with tempfile.TemporaryDirectory() as d:
             result = b.visit(["http://8.8.8.8/"], Path(d) / "x.har", set(allow_private))
+        route = self.route()
+        handlers["http"](route, self.request("http://8.8.8.8/x"))
+        self.assertEqual((route.did, result["blocked"]), ("abort", []))  # nothing goes out while a page is left
+        b.shut = False
         return handlers, result
+
+    def test_leaving(self):
+        blank = ("about:blank", True)
+        for aborted, want in [(0, 1), (1, 2), (5, 3)]:  # a page that loads itself again can get in between
+            self.visit(aborted=aborted)
+            self.assertEqual(self.opened, [("http://8.8.8.8/", False)] + [blank] * want + [("closed", True)])
 
     @staticmethod
     def route():
@@ -704,7 +735,9 @@ class Filter(unittest.TestCase):
 
 
 BOX = {"id": "box", "name": "Box", "rules": [
-    {"in": "url", "literals": ["/remote/login"]}, {"in": "header", "key": "server", "literals": ["boxd"]},
+    {"in": "url", "match": r"/remote/login(?:\?|$)", "literals": ["/remote/login"]},
+    {"in": "url", "match": r"/vpn/box\.cgi", "literals": ["/vpn/box.cgi"]},
+    {"in": "header", "key": "server", "literals": ["boxd"]},
     {"in": "script", "literals": ["//cdn.box-vendor.net/embed/"]}]}
 
 
@@ -717,13 +750,18 @@ class Evidence(unittest.TestCase):
 
     def test_counted(self):
         site, page = "https://vpn.example.org/", "https://vpn.example.org/remote/login"
-        for what, hit, first, want in [
+        login, base = ["/", "/remote/login"], ["/remote/login"]  # the paths that were opened
+        for what, hit, first, want, *opened in [
             ("a header of the site", seen(site, "header"), [], True),
             ("on an error page, too", seen(site + "x", "header", status=404), [], True),
             ("an address the site led to", seen(page, "url"), [site, page], True),
             ("the address this script asked for", seen(page, "url"), [site], False),
             ("also where that led", seen(page + "?next=/", "url", status=302), [site], False),
             ("but what the page there shows", seen(page, "url", "html"), [site], True),
+            ("an address that you or an engine gave", seen(page, "url"), [page], False, base),
+            ("also where that led", seen(page + "?lang=en", "url"), [page, page + "?lang=en"], False, base),
+            ("but another one that the site led to", seen(site + "vpn/box.cgi", "url"), [page], True, base),
+            ("a path that says nothing by itself", seen(site + "shop/vpn/box.cgi", "url"), [], True, ["/shop/"]),
             ("another host's server", seen("https://fonts.example.net/f.css", "header"), [], False),
             ("another host's script", seen("https://static.example.net/a.js", "js"), [], True),
             ("the vendor's own address", seen("https://cdn.box-vendor.net/embed/1", "url"), [], True),
@@ -731,9 +769,16 @@ class Evidence(unittest.TestCase):
             ("ZAP's page about a site it can't reach", seen(site, "header", status=502), [], False),
             ("no answer", seen(site, "header", status=-1), [], False),
         ]:
-            at = ff.counted(BOX, {"at": [hit]}, {"vpn.example.org"}, ["/remote/login"], set(first))
+            at = ff.counted(BOX, {"at": [hit]}, {"vpn.example.org"}, *(opened or [login]), set(first))
             self.assertEqual(bool(at), want, what)
         self.assertEqual(ff.counted(BOX, {}, {"vpn.example.org"}, [], set()), [])  # not detected at all
+
+    def test_url_rules_work_here_too(self):
+        """counted reads patterns that were written for Go."""
+        rules = [r for t in json.loads(ff.DB_PATH.read_text())["technologies"] for r in t["rules"] if r["in"] == "url"]
+        self.assertGreater(len(rules), 20)
+        for r in rules:
+            re.compile(r["match"])
 
     def visit(self, at, answer=None, pages=(), status=200, oracle="cpe", strict=False):
         """One visit, with stand-ins for the browser and fpcheck."""
@@ -747,7 +792,7 @@ class Evidence(unittest.TestCase):
             def visit(self, urls, har, allow_private, while_open=None):
                 har.parent.mkdir(parents=True, exist_ok=True)
                 har.write_text(json.dumps({"log": {"entries": [entry(u) for u in urls + list(pages)]}}))
-                return {"error": None, "blocked": [], "answer": answer, "title": "T",
+                return {"error": None, "blocked": [], "answer": answer,
                         "pages": urls + list(pages), "first": urls[:1] + list(pages)}
 
         class FPCheck:
@@ -787,10 +832,17 @@ class Evidence(unittest.TestCase):
 
 
 class ProxyCheck(unittest.TestCase):
-    def check(self, text, **kw):
+    PUBLIC = "the destination address 127.0.0.1 is not a public address, and ZAP_EGRESS_PUBLIC_ONLY is set."
+    READS = "the method is POST, and ZAP_EGRESS_READ_ONLY is set: only GET and HEAD are passed on."
+
+    def check(self, get, post, **kw):
+        """What check_proxy says about a proxy that answers like this."""
         class ZAP(Quiet):
             def do_GET(self):
-                self.answer(502, text.encode())
+                self.answer(502, get.encode())
+
+            def do_POST(self):
+                self.answer(502, post.encode())
 
         with serve(ZAP) as port, mock.patch.object(ff, "log") as log:
             try:
@@ -798,19 +850,64 @@ class ProxyCheck(unittest.TestCase):
             except SystemExit:
                 return log.call_args.args[1]
 
-    def test_it_must_refuse_private_addresses(self):
-        guarded = "the destination address 127.0.0.1 is not a public address, and ZAP_EGRESS_PUBLIC_ONLY is set."
-        self.assertIs(self.check(guarded, public_only=True), True)
-        self.assertIn("does not refuse private addresses", self.check("connection refused", public_only=True))
-        self.assertIs(self.check("connection refused", public_only=False), True)
-        self.assertIn("ZAP_EGRESS_PUBLIC_ONLY is set", (HERE.parent / "launcher" / "egress.go").read_text())
+    def test_what_it_must_refuse(self):
+        failed = "connection refused"
+        self.assertIs(self.check(self.PUBLIC, self.READS, public_only=True, read_only=True), True)
+        self.assertIn("does not refuse private addresses", self.check(failed, self.READS, public_only=True, read_only=True))
+        self.assertIn("does not refuse requests other", self.check(self.PUBLIC, self.PUBLIC, public_only=True, read_only=True))
+        self.assertIs(self.check(self.PUBLIC, self.PUBLIC, public_only=True, read_only=False), True)  # --allow-posts
+        self.assertIs(self.check(failed, self.READS, public_only=False, read_only=True), True)  # --targets
+        self.assertIs(self.check(failed, failed, public_only=False, read_only=False), True)  # --unguarded-proxy
+        guard = (HERE.parent / "launcher" / "egress.go").read_text()
+        self.assertIn("ZAP_EGRESS_PUBLIC_ONLY is set", guard)
+        self.assertIn("ZAP_EGRESS_READ_ONLY is set", guard)
 
     def test_nothing_there(self):
         with serve(Quiet) as port:
             pass
         with mock.patch.object(ff, "log") as log, self.assertRaises(SystemExit):
-            ff.check_proxy(f"http://127.0.0.1:{port}", public_only=True)
+            ff.check_proxy(f"http://127.0.0.1:{port}", public_only=True, read_only=True)
         self.assertIn("no proxy answers", log.call_args.args[1])
+
+
+class AnyProxy(Quiet):
+    """In ZAP's place: connects wherever it is told to."""
+
+    def do_CONNECT(self):
+        self.close_connection = True
+        with contextlib.suppress(OSError), socket.create_connection(self.path.rsplit(":", 1), timeout=5) as c:
+            self.send_response(200)
+            self.end_headers()
+            while data := select.select([self.connection, c], [], [], 5)[0]:
+                for sock in data:
+                    if not (chunk := sock.recv(65536)):
+                        return
+                    (c if sock is self.connection else self.connection).sendall(chunk)
+
+    def do_GET(self):
+        url = ff.urllib.parse.urlsplit(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+        conn.request(self.command, url.path, body, {"Host": url.netloc})
+        r = conn.getresponse()
+        body = r.read()
+        self.answer(r.status, body, **{k: v for k, v in r.getheaders() if k in (
+            "Content-Type", "Location", "Access-Control-Allow-Origin")})
+        conn.close()
+
+    do_POST = do_GET
+
+
+def multicast_dns():
+    """A socket that hears the names this machine asks its network for."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if hasattr(socket, "SO_REUSEPORT"):
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    s.bind(("", 5353))
+    s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, socket.inet_aton("224.0.0.251") + bytes(4))
+    s.setblocking(False)
+    return s
 
 
 @unittest.skipUnless(importlib.util.find_spec("playwright"), "needs Playwright")
@@ -846,11 +943,29 @@ class RealBrowser(unittest.TestCase):
         pc.createDataChannel("x");
         await pc.setLocalDescription(await pc.createOffer());
       })().catch(() => {});
+      %(names)s; names("page");
+      const f = document.createElement("iframe");
+      f.sandbox = "allow-scripts";
+      f.srcdoc = `<script>${names};names("frame")</scr` + "ipt>";
+      document.documentElement.append(f);
       </script>"""
+    # A peer that doesn't exist, at a name on the local network.
+    NAMES = """async function names(who) {
+        const pc = new RTCPeerConnection(), fingerprint = Array(32).fill("AB").join(":");
+        pc.createDataChannel("x");
+        await pc.setLocalDescription(await pc.createOffer());
+        await pc.setRemoteDescription({type: "answer", sdp: ["v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0",
+          "a=group:BUNDLE 0", "m=application 9 UDP/DTLS/SCTP webrtc-datachannel", "c=IN IP4 0.0.0.0",
+          "a=ice-ufrag:abcd", "a=ice-pwd:abcdefghijklmnopqrstuvwx", "a=fingerprint:sha-256 " + fingerprint,
+          "a=setup:passive", "a=mid:0", "a=sctp-port:5000", ""].join("\\r\\n")});
+        await pc.addIceCandidate({candidate: `candidate:1 1 udp 2122260223 ${who}-printer.local 5353 typ host`,
+          sdpMid: "0", sdpMLineIndex: 0});
+      }"""
 
     def visit(self, protected):
         """What reached 127.0.0.2, and what 127.0.0.1 got that wasn't a GET."""
         inside, posts = [], []
+        network = multicast_dns()
 
         class Inside(socketserver.BaseRequestHandler):
             def handle(self):
@@ -872,34 +987,8 @@ class RealBrowser(unittest.TestCase):
                 elif self.path.endswith(".js"):
                     self.answer(200, (work + f'work("{self.path[1:-3]}")').encode(), "text/javascript")
                 else:
-                    self.answer(200, (test.PAGE % dict(ports, work=work)).encode() if self.path == "/" else b"ok")
-
-            do_POST = do_GET
-
-        class ZAP(Quiet):
-            """In ZAP's place: connects wherever it is told to."""
-
-            def do_CONNECT(self):
-                self.close_connection = True
-                with contextlib.suppress(OSError), socket.create_connection(self.path.rsplit(":", 1), timeout=5) as c:
-                    self.send_response(200)
-                    self.end_headers()
-                    while data := select.select([self.connection, c], [], [], 5)[0]:
-                        for sock in data:
-                            if not (chunk := sock.recv(65536)):
-                                return
-                            (c if sock is self.connection else self.connection).sendall(chunk)
-
-            def do_GET(self):
-                url = ff.urllib.parse.urlsplit(self.path)
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                conn = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
-                conn.request(self.command, url.path, body, {"Host": url.netloc})
-                r = conn.getresponse()
-                body = r.read()
-                self.answer(r.status, body, **{k: v for k, v in r.getheaders() if k in (
-                    "Content-Type", "Location", "Access-Control-Allow-Origin")})
-                conn.close()
+                    self.answer(200, (test.PAGE % dict(ports, work=work, names=test.NAMES)).encode()
+                                if self.path == "/" else b"ok")
 
             do_POST = do_GET
 
@@ -914,15 +1003,9 @@ class RealBrowser(unittest.TestCase):
         if not protected:
             excl.known["127.0.0.2"] = None
             off = mock.patch.multiple(ff.Browser, ARGS=[], INIT="", webrtc_leaks=lambda self: False)
-        with serve(Site) as a, serve(ZAP) as zap, tempfile.TemporaryDirectory() as d, off:
+        with serve(Site) as a, serve(AnyProxy) as zap, tempfile.TemporaryDirectory() as d, off:
             ports = {"a": a, "b": server.server_address[1], "udp": udp.getsockname()[1]}
-            try:
-                browser = ff.Browser(("127.0.0.1", zap), "chromium", True, 15, 2, not protected,
-                                     os.environ.get("FIELD_TEST_BROWSER"), excl)
-            except Exception as e:
-                if "Executable doesn't exist" not in str(e):
-                    raise
-                self.skipTest("Playwright has no browser here")
+            browser = self.browser(zap, 15, 2, not protected, excl)
             try:
                 site = f"http://127.0.0.1:{a}"
                 result = browser.visit([site + "/", site + "/to/window"], Path(d) / "x.har", {"127.0.0.1"})
@@ -932,14 +1015,59 @@ class RealBrowser(unittest.TestCase):
         if select.select([udp], [], [], 0)[0]:
             inside.append("a WebRTC packet")
         udp.close()
+        with contextlib.suppress(BlockingIOError):
+            while packet := network.recv(2000):
+                inside += [f"a question for {who}-printer.local" for who in ("page", "frame")
+                           if f"{who}-printer".encode() in packet]
+        network.close()
         server.shutdown()
         server.server_close()
         return sorted(set(inside)), sorted(set(posts)), result, [e["request"]["url"] for e in entries]
+
+    def browser(self, zap, timeout, settle, allow_posts=False, excl=None):
+        try:
+            return ff.Browser(("127.0.0.1", zap), "chromium", True, timeout, settle, allow_posts,
+                              os.environ.get("FIELD_TEST_BROWSER"), excl or ff.Exclusions(None))
+        except Exception as e:
+            if "Executable doesn't exist" not in str(e):
+                raise
+            self.skipTest("Playwright has no browser here")
+
+    def test_pages_that_never_rest(self):
+        """A visit ends, with its HAR, whatever the page does."""
+        reload = """const r = new XMLHttpRequest(); r.open("GET", "/health");
+          r.onreadystatechange = () => { if (r.readyState === 4) location.reload(); }; r.send();"""
+        # Requests that the page waits for: they block each other for ever
+        # when they meet the start of the next page.
+        stuck = """setInterval(() => { const r = new XMLHttpRequest(); r.open("GET", "/health", false);
+          try { r.send(); } catch (e) {} }, 1);"""
+
+        class Site(Quiet):
+            def do_GET(self):
+                script = {"/reload": reload, "/stuck": stuck, "/busy": "setTimeout(() => { for (;;); }, 100)"}
+                self.answer(200, f"<title>t</title><script>{script.get(self.path[:7].rstrip('?'), '')}</script>".encode())
+
+        with serve(Site) as a, serve(AnyProxy) as zap, tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(ff.Browser, "LEAVE", 4):
+            browser = self.browser(zap, 5, 0.3)
+            try:
+                for n, page in enumerate(["reload"] * 20 + ["stuck"] * 4 + ["busy", "nothing"]):
+                    har, start, urls = Path(d) / f"{n}.har", time.time(), [f"http://127.0.0.1:{a}/{page}{x}" for x in ("", "?")]
+                    result = browser.visit(urls, har, {"127.0.0.1"})
+                    self.assertLess(time.time() - start, 3 if page == "reload" else 60, page)
+                    self.assertIn(urls[0], [e["request"]["url"] for e in json.loads(har.read_text())["log"]["entries"]], page)
+                self.assertIsNone(result["error"])  # the browser is there again
+                har, url = Path(d) / "crash.har", f"http://127.0.0.1:{a}/"
+                browser.visit([url, "chrome://crash"], har, {"127.0.0.1"})
+                self.assertIn(url, har.read_text())
+            finally:
+                browser.close()
 
     def test_no_way_out(self):
         # The page does try all of them: with nothing in the way, they get out.
         inside, posts, _, _ = self.visit(protected=False)
         want = {f"GET /{x}" for x in ("img", "js", "frame", "css", "window", "later")} | {"a WebRTC packet"}
+        want |= {f"a question for {who}-printer.local" for who in ("page", "frame")}
         want |= {f"GET /{who}{x}" for who in ("page", "worker", "blob", "shared") for x in ("", "-hop", "-ws")}
         self.assertEqual(want - set(inside), set())
         self.assertEqual(posts, ["/beacon", "/blob", "/form", "/later", "/page", "/shared", "/worker"])
