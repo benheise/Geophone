@@ -31,7 +31,7 @@ func leaks(s, secret string) bool {
 // everyDetector returns the message detectors in the order of runner.Build.
 func everyDetector(t *testing.T) []Detector {
 	secrets := &SecretsDetector{Rules: fixtureRules(t), HMACKey: []byte("k")}
-	return []Detector{&TechDetector{DB: loadDB(t)}, secrets,
+	return []Detector{&TechDetector{DB: loadDB(t)}, secrets, NewLeaksDetector(secrets.Rules, secrets.HMACKey),
 		JWTDetector{}, OAuthDetector{}, CORSDetector{}, BigIPDetector{}, ParamsDetector{},
 		ExposureDetector{}, ReferencesDetector{}, JSEndpointsDetector{Secrets: secrets}, FaviconDetector{}}
 }

@@ -30,7 +30,8 @@ const spare = 64
 // credential, whatever it looks like. Not every token is one: page_token is
 // not.
 var credentialRe = regexp.MustCompile(`^(?i:` +
-	`_*(?:(?:access|refresh|id|auth|oauth|bearer|session|api|csrf|xsrf|csrfmiddleware|authenticity|requestverification|reset|login)[_.-]?)?token|jwt|bearer` +
+	`_*(?:(?:access|refresh|id|auth|oauth|bearer|session|api|csrf|xsrf|csrfmiddleware|authenticity|requestverification|reset|login` +
+	`|(?:reset[_.-]?)?password(?:[_.-]?reset)?|confirm(?:ation)?|activat(?:e|ion)|invit(?:e|ation)|verif(?:y|ication)|unlock|remember|magic(?:[_.-]?link)?|sso)[_.-]?)?token|jwt|bearer` +
 	`|[\w.-]*(?:password|passwd|secret|signature)|pass|pwd|passphrase|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
 	`|auth(?:orization)?|credentials?|code_verifier|otp|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
 

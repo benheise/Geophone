@@ -21,7 +21,8 @@
 // documents, a Werkzeug debugger page, script references to endpoints,
 // cloud storage and an internal host, a favicon, an unsigned JWT, a BIG-IP
 // persistence cookie, CORS that reflects any origin with credentials, and an
-// OAuth implicit-flow endpoint.
+// OAuth implicit-flow endpoint. Requests that send a page's credentials to
+// another site go to the same container under another name.
 package main
 
 import (
