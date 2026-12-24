@@ -77,9 +77,15 @@ func TestParseAllowKeepsBuiltinsAndRejectsCatchAll(t *testing.T) {
 	if empty, _ := ParseAllow(""); len(empty) != 3 {
 		t.Fatalf("empty allowlist should keep only the builtins, got %v", empty)
 	}
-	for _, bad := range []string{"re:.*", "0.0.0.0/0", "bad_host!", "re:(", "fe80::/10"} {
+	for _, bad := range []string{"re:.*", "0.0.0.0/0", "bad_host!", "re:(", "fe80::/10",
+		"re:^.+$", "re:.*.*", "re:(.*)", `re:\S+`, "re:^.*", "re:[0-9.]+", `re:\d+\.\d+\.\d+\.\d+`, "re:[0-9a-f:]+", "re:[a-z0-9.-]+"} {
 		if _, err := ParseAllow(bad); err == nil {
 			t.Errorf("ParseAllow(%q) should fail", bad)
+		}
+	}
+	for _, good := range []string{`re:192\.168\.[0-9]+\.[0-9]+`, "re:fe80:.*", `re:[a-z0-9-]+\.lan`, `re:pi[0-9]`} {
+		if _, err := ParseAllow(good); err != nil {
+			t.Errorf("ParseAllow(%q): %v", good, err)
 		}
 	}
 }

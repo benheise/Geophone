@@ -65,7 +65,7 @@ certificate verification failed: x509: certificate has expired or is not yet val
 The page comes back as a 502, and the launcher logs the scheme and host only (paths and queries can carry tokens). Sites you deliberately reach with certificates that won't verify:
 
 - **An internal CA** (a homelab PKI): mount its certificate read-only and set `ZAP_TLS_CA_FILE` to it.
-- **Lab devices with self-signed certificates** (Portainer, a NAS, a router): list them in `ZAP_TLS_SKIP_VERIFY`. A domain covers its subdomains; an IP address matches exactly. The launcher logs how many rules skip verification, and refuses a pattern that matches everything.
+- **Lab devices with self-signed certificates** (Portainer, a NAS, a router): list them in `ZAP_TLS_SKIP_VERIFY`. A domain covers its subdomains; an IP address matches exactly; a `re:` pattern has to match up to the end of the host name, so `re:nas[0-9]\.home` does not cover `nas1.home.attacker.example`. The launcher logs how many rules skip verification, and refuses a pattern that matches everything.
 
 Size limits, measured in this repository's tests:
 
@@ -73,7 +73,7 @@ Size limits, measured in this repository's tests:
 - **With the guard at 2 GB:** ZAP stayed up through three gzip bombs, eight concurrent bombs and 24 concurrent 30 MB downloads (peak 1.75 GiB).
 - **With the guard at 1 GB:** the same tests passed, with a peak of 945 MiB.
 
-- **WebSockets without the guard's check:** ZAP allocates a frame's declared length when it reads the frame header. At 2 GB, one header declaring 1.5 GiB killed it after 12 MiB had arrived; so did a message sent as 1 MiB fragments, at about 340 MiB. The guard closes the connection before such a header reaches ZAP.
+- **WebSockets without the guard's check:** ZAP allocates a frame's declared length when it reads the frame header. At 2 GB, one header declaring 1.5 GiB killed it after 12 MiB had arrived; so did a message sent as 1 MiB fragments, at about 340 MiB. The guard closes the connection before such a header reaches ZAP. It also closes one whose message is split into more than 65,536 frames, because ZAP keeps an object for each: a stream of empty ones, which no size limit sees, had raised its memory from 454 MiB to 1 GiB in 100 seconds.
 
 Under such a flood, some requests fail rather than ZAP: responses beyond the in-flight budget wait, and ZAP's own 20-second upstream timeout drops the ones that wait too long. A page can't hold the budget by parking responses just under the cap: once another response has waited five seconds for room, the guard drops one that has stopped sending, or failing that the one holding the most, and logs it.
 
@@ -348,13 +348,13 @@ The engine clients follow each API's documentation and are tested against record
 |---|---|---|
 | `ZAP_API_KEY` | unset | API key. If neither this nor `ZAP_API_KEY_FILE` is set, the first start generates a 64-character key in `/home/zap/api-key` (`docker exec zap zap-launcher api-key` prints it). Prefer that, or `ZAP_API_KEY_FILE`: an environment variable is visible to anyone who can inspect the container, and the launcher warns when the key comes from one. |
 | `ZAP_API_KEY_FILE` | unset | Read the key from a file instead (a Docker secret, for example). |
-| `ZAP_API_ALLOW` | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | Who may use the API: IPv4 addresses or CIDR ranges, IPv6 addresses, hostnames, `re:<regex>`. `127.0.0.1`, `localhost` and `zap` are always added. A pattern that matches everything is refused. The proxy is not restricted by this. Left unset, the launcher warns: the default includes every Docker network. |
+| `ZAP_API_ALLOW` | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16` | Who may use the API: IPv4 addresses or CIDR ranges, IPv6 addresses, hostnames, `re:<regex>` (ZAP matches it against the whole address or name). `127.0.0.1`, `localhost` and `zap` are always added. A pattern that matches every address is refused. The proxy is not restricted by this. Left unset, the launcher warns: the default includes every Docker network. |
 | `ZAP_API_HTTPS` | `true` | The API answers over HTTPS only (ZAP's `api.secure`); the launcher's own calls use HTTPS on loopback and check ZAP's certificate. `false` restores plain HTTP. |
 | `ZAP_PASSTHROUGH` | empty | Sites not to decrypt or record. A domain covers itself and its subdomains on any port; `re:<regex>` is matched against `host:port`. HTTPS to them is tunnelled untouched; plain HTTP is forwarded but kept out of the session (ZAP's "exclude from proxy" list, re-applied at every start and session change). Separate entries with commas or spaces. |
 | `ZAP_EGRESS_GUARD` | `true` | Route ZAP's outbound traffic through the egress guard. `false` makes ZAP connect directly, without certificate checks or size limits. |
 | `ZAP_EGRESS_PUBLIC_ONLY` | `false` | The guard refuses connections to addresses that are not public (private, loopback, link-local, carrier-grade NAT, and IPv4 addresses of those kinds carried in IPv6). Leave it off to browse LAN sites through the proxy. |
 | `ZAP_TLS_CA_FILE` | unset | PEM file of extra CA certificates the guard trusts, on top of the system roots. |
-| `ZAP_TLS_SKIP_VERIFY` | empty | Hosts whose certificates the guard does not check: domains (with subdomains), IP addresses, `re:<regex>` on the host name. |
+| `ZAP_TLS_SKIP_VERIFY` | empty | Hosts whose certificates the guard does not check: domains (with subdomains), IP addresses, `re:<regex>` on the host name. The regex has to match up to the end of the name, with or without a `$`. |
 | `ZAP_MAX_RESPONSE_MB` | `32` | Largest response the guard passes to ZAP, after decoding (1–1024). Also the largest WebSocket message from a site. |
 | `ZAP_MAX_INFLIGHT_MB` | an eighth of the memory limit, 64–1024 (256 at 2 GB) | All responses and unfinished WebSocket messages the guard is passing at once. Beyond it, responses wait (the oldest that holds anything always proceeds), and after five seconds of waiting the guard drops a stalled one, or the largest, to make room. At least `ZAP_MAX_RESPONSE_MB`. |
 | `ZAP_PSCAN_DISABLE` | `10094,90005` | Passive rule IDs to switch off at every start (commas or spaces). Empty switches nothing off; rules already off stay off until re-enabled through the API (`/JSON/pscan/action/enableScanners/?ids=...`). Rule IDs are listed by `/JSON/pscan/view/scanners/`. Technology Detection isn't in that list; to drop it, remove it from `addons.lock` and rebuild. |
@@ -362,7 +362,7 @@ The engine clients follow each API's documentation and are tested against record
 | `ZAP_SESSION_ROTATE` | `weekly` | `off`, `daily`, `weekly` (ISO week) or `monthly`. The period is appended to the name (`passive-2026-W49`); when it changes, the launcher switches ZAP to a new session through the API. |
 | `ZAP_SESSION_KEEP` | `4` | Rotated sessions to keep, the current one included. Older ones are deleted at start and at each rotation. Sessions under other names, and the unrotated base name, are never touched. |
 | `ZAP_SHARE_DIR` | unset | A directory (a volume shared with [the sidecar](#sidecar-geophone-sidecar)) where the launcher writes the API key (0600), the public root CA and the egress guard's per-site TLS log `origins.jsonl` (0600, rolled at 8 MiB). Must be writable by UID 65532; a volume mounted at `/share` is. |
-| `ZAP_STOP_TIMEOUT` | `45` | Seconds to wait for ZAP's API shutdown before signalling it. Keep the stack's `stop_grace_period` above this. |
+| `ZAP_STOP_TIMEOUT` | `45` | Seconds ZAP gets to shut down before the launcher signals it; 10 seconds after that it is killed. Keep the stack's `stop_grace_period` more than 10 seconds above this. |
 | `ZAP_CA_DAYS` | `730` | Validity of a newly generated root CA (2 years). A shorter life limits how long a stolen CA key is useful; replacing it means re-importing it in Firefox. |
 | `ZAP_CA_FILE` | unset | Use your own root CA: a PEM file with the certificate and its unencrypted PKCS#8 RSA key. ZAP accepts only RSA root CAs. |
 | `JDK_JAVA_OPTIONS` | unset | Extra JVM options, for example `-Xmx1g`. By default the heap is 70% of the container's memory limit and Netty's off-heap buffers are capped at an eighth of it: at 75% and uncapped, the kernel killed ZAP under concurrent large responses. |

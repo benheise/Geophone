@@ -14,10 +14,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -60,11 +62,12 @@ type OriginRecord struct {
 }
 
 type originLog struct {
-	mu   sync.Mutex
-	path string
-	f    *os.File
-	size int64
-	seen map[string]time.Time
+	mu      sync.Mutex
+	path    string
+	f       *os.File
+	size    int64
+	seen    map[string]time.Time
+	failing bool // the last write failed (logged once, not for every record)
 }
 
 func openOriginLog(dir string) (*originLog, error) {
@@ -90,8 +93,39 @@ func (o *originLog) Close() {
 	}
 }
 
+// varying matches what is different each time the same thing goes wrong: the
+// current time in a certificate error, the source port in a network error.
+var varying = regexp.MustCompile(`[0-9]+`)
+
+// key names what a record is about: a site and an outcome. One record per
+// key is logged every originsRepeat.
+func (rec *OriginRecord) key() string {
+	outcome := rec.Error
+	if outcome != "" {
+		outcome = varying.ReplaceAllString(outcome, "0")
+	}
+	return rec.Scheme + "://" + net.JoinHostPort(rec.Host, rec.Port) + "|" + outcome
+}
+
+// due reports whether write would log rec now. Almost every request is to a
+// site logged in the last six hours, so observe and write ask before they
+// describe the certificates and encode the record; write still decides.
+func (o *originLog) due(rec *OriginRecord) bool {
+	key := rec.key()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.f == nil {
+		return false
+	}
+	last, ok := o.seen[key]
+	return !ok || rec.Time.Sub(last) >= originsRepeat
+}
+
 func (o *originLog) write(rec OriginRecord) {
-	key := rec.Scheme + "://" + net.JoinHostPort(rec.Host, rec.Port) + "|" + rec.Error
+	if !o.due(&rec) {
+		return
+	}
+	key := rec.key()
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return
@@ -105,22 +139,50 @@ func (o *originLog) write(rec OriginRecord) {
 	if last, ok := o.seen[key]; ok && rec.Time.Sub(last) < originsRepeat {
 		return
 	}
-	o.seen[key] = rec.Time
-	if len(o.seen) > 50000 {
-		o.seen = map[string]time.Time{key: rec.Time}
-	}
 	if o.size+int64(len(line)) > originsMaxBytes {
-		o.f.Close()
-		_ = os.Rename(o.path, o.path+".1")
-		f, err := os.OpenFile(o.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-		if err != nil {
-			o.f = nil
+		if err := o.rollLocked(); err != nil {
+			o.failedLocked(err)
 			return
 		}
-		o.f, o.size = f, 0
 	}
-	n, _ := o.f.Write(line)
+	n, err := o.f.Write(line)
 	o.size += int64(n)
+	if err != nil {
+		if n > 0 { // end the line that was cut short, so that the next one stands alone
+			m, _ := o.f.Write([]byte("\n"))
+			o.size += int64(m)
+		}
+		o.failedLocked(err)
+		return
+	}
+	o.failing = false
+	if len(o.seen) > 50000 {
+		clear(o.seen)
+	}
+	o.seen[key] = rec.Time
+}
+
+// rollLocked starts a new file and keeps the full one as origins.jsonl.1.
+// When that fails, the log keeps the file it has and tries again with the
+// next record.
+func (o *originLog) rollLocked() error {
+	if err := os.Rename(o.path, o.path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(o.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	o.f.Close()
+	o.f, o.size = f, 0
+	return nil
+}
+
+func (o *originLog) failedLocked(err error) {
+	if !o.failing {
+		logf("WARNING: the origins log can't be written: %v. The sidecar does not see new sites until that works again.", err)
+	}
+	o.failing = true
 }
 
 // connAddr captures the remote address of the connection a request used.
@@ -196,6 +258,9 @@ func (o *originLog) observe(req *http.Request, resp *http.Response, rtErr error,
 	}
 	if resp == nil || resp.TLS == nil {
 		o.write(rec)
+		return
+	}
+	if !o.due(&rec) {
 		return
 	}
 	st := resp.TLS

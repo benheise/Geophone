@@ -9,22 +9,29 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// Fixed layout inside the image. The volume is mounted at Home.
+// Fixed layout inside the image. The volume is mounted at Home. These are
+// variables only so that the tests can run the launcher outside the image,
+// against a stand-in for ZAP.
+var (
+	Home       = "/home/zap"
+	ZapDir     = Home + "/.ZAP"
+	CADir      = Home + "/ca"
+	CAFile     = CADir + "/zap-root-ca.pem" // certificate + private key (0600)
+	CACertFile = CADir + "/zap-root-ca.crt" // public certificate only (0644)
+	SessionDir = Home + "/session"
+	KeyFile    = Home + "/api-key"
+	ProxyPort  = 8090
+	javaCmd    = "java"
+)
+
 const (
-	Home        = "/home/zap"
-	ZapDir      = Home + "/.ZAP"
-	CADir       = Home + "/ca"
-	CAFile      = CADir + "/zap-root-ca.pem" // certificate + private key (0600)
-	CACertFile  = CADir + "/zap-root-ca.crt" // public certificate only (0644)
-	SessionDir  = Home + "/session"
-	KeyFile     = Home + "/api-key"
 	ZapJar      = "/zap/zap.jar"
 	ZapInstall  = "/zap"
-	ProxyPort   = 8090
 	minKeyLen   = 16
 	defaultDays = 730
 )
@@ -224,7 +231,7 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 			if _, err := regexp.Compile(re); err != nil || re == "" {
 				return nil, fmt.Errorf("ZAP_API_ALLOW: invalid regex %q", re)
 			}
-			if re == ".*" || re == "^.*$" || re == ".+" {
+			if allowsEveryone(re) {
 				return nil, fmt.Errorf("ZAP_API_ALLOW: %q would allow every address; list your networks instead", item)
 			}
 			add(AllowEntry{Name: re, Regex: true})
@@ -243,6 +250,39 @@ func ParseAllow(s string) ([]AllowEntry, error) {
 		}
 	}
 	return out, nil
+}
+
+// Addresses and names that have nothing in common but their form. A pattern
+// that matches all the addresses of one kind matches every address of it, and
+// no pattern written for real hosts matches one of the names.
+var (
+	strangeIPv4  = []string{"8.31.207.4", "93.184.215.14", "203.0.113.250"}
+	strangeIPv6  = []string{"2001:db8::9f3:1", "2a00:1450:4001:82f:0:0:0:200e", "2606:4700:0:0:0:0:6810:84e5"}
+	strangeNames = []string{"qzjxkw.vqhxz", "k3v9q2.w8z4j7.x5n1m6", "a-b.c7-d.zq9w", "xn--4gbrim.w0"}
+)
+
+// strangerMatched returns a name from nobody's network that re matches, or "".
+func strangerMatched(re *regexp.Regexp) string {
+	for _, n := range strangeNames {
+		if re.MatchString(n) {
+			return n
+		}
+	}
+	return ""
+}
+
+// allowsEveryone reports whether a ZAP_API_ALLOW regex lets everyone in,
+// however it is written. ZAP matches it against the whole client address and
+// the whole Host name.
+func allowsEveryone(re string) bool {
+	rx, err := regexp.Compile("^(?:" + re + ")$")
+	if err != nil {
+		return false
+	}
+	all := func(addrs []string) bool {
+		return !slices.ContainsFunc(addrs, func(a string) bool { return !rx.MatchString(a) })
+	}
+	return all(strangeIPv4) || all(strangeIPv6) || strangerMatched(rx) != ""
 }
 
 const octetRe = `(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])`
