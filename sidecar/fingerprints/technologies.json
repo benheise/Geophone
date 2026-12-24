@@ -10427,10 +10427,6 @@
     {
      "in": "html",
      "match": "ng-app=\"esxUiApp\""
-    },
-    {
-     "in": "url",
-     "match": "/ui/#/login"
     }
    ]
   },

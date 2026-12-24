@@ -17,6 +17,7 @@ import (
 	"os"
 	"regexp"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 
@@ -25,17 +26,17 @@ import (
 
 // TechRule is one way to recognise a technology.
 type TechRule struct {
-	In      string `json:"in"`                // header, cookie, meta, title, html, script, url, js, css
-	Key     string `json:"key,omitempty"`     // header name, cookie-name regex, meta name
-	Match   string `json:"match,omitempty"`   // regex; a (?P<v>...) group captures the version
-	Version string `json:"version,omitempty"` // regex for the version, tried when Match hit
+	In    string `json:"in"`              // header, cookie, meta, title, html, script, url, js, css
+	Key   string `json:"key,omitempty"`   // header name, cookie-name regex, meta name
+	Match string `json:"match,omitempty"` // regex; a (?P<v>...) group captures the version
 	// VersionOnly rules never detect a technology by themselves: they only
 	// read its version once another rule found it (for markers several
 	// products share, such as Atlassian's ajs-version-number).
 	VersionOnly bool `json:"version_only,omitempty"`
 
-	key, match, version *regexp.Regexp
-	lits                []litReq // the match needs one of these: a cheap check first
+	key, match *regexp.Regexp
+	lits       []litReq // the match needs one of these: a cheap check first
+	id         int      // the rule's number in TechDB.words
 }
 
 // Tech is one technology in the database.
@@ -71,6 +72,10 @@ type TechDB struct {
 	Techs []*Tech           `json:"technologies"`
 	byID  map[string]*Tech
 	byPkg map[string]*Tech // npm and cdnjs names, for CDN URLs
+	// words has the literals of the rules for html, js and css bodies, for
+	// each of the three.
+	words map[string]*wordIndex
+	rules int
 }
 
 // LoadTechDB reads and compiles a fingerprint file.
@@ -153,22 +158,32 @@ func ParseTechDB(r io.Reader) (*TechDB, error) {
 				}
 				r.lits = requiredLiterals(r.Match)
 			}
-			if r.VersionOnly && !strings.Contains(r.Match+r.Version, "(?P<v>") && r.Version == "" {
+			if r.VersionOnly && !strings.Contains(r.Match, "(?P<v>") {
 				return nil, fmt.Errorf("fingerprints: %s: a version_only rule must capture a version", t.ID)
-			}
-			if r.Version != "" {
-				if r.version, err = regexp.Compile(r.Version); err != nil {
-					return nil, fmt.Errorf("fingerprints: %s: version: %w", t.ID, err)
-				}
 			}
 		}
 	}
+	ids := map[string]map[string][]int{"html": {}, "js": {}, "css": {}}
 	for _, t := range db.Techs {
 		for _, id := range t.Implies {
 			if db.byID[id] == nil {
 				return nil, fmt.Errorf("fingerprints: %s implies unknown %q", t.ID, id)
 			}
 		}
+		for i := range t.Rules {
+			r := &t.Rules[i]
+			r.id = db.rules
+			db.rules++
+			for _, l := range r.lits {
+				if words := ids[r.In]; words != nil && !l.fold {
+					words[l.s] = append(words[l.s], r.id)
+				}
+			}
+		}
+	}
+	db.words = map[string]*wordIndex{}
+	for in, words := range ids {
+		db.words[in] = newWordIndex(words)
 	}
 	return &db, nil
 }
@@ -241,28 +256,37 @@ func requiredLiterals(pattern string) []litReq {
 // usePrefilter is switched off only by the benchmark that measures it.
 var usePrefilter = true
 
+// npmVersion matches the versions npm publishes. On a CDN for npm packages
+// anything else (@5, @5.3, @^5, @latest) stands for the newest version it
+// covers, which the URL doesn't tell.
+var npmVersion = regexp.MustCompile(`^\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$`)
+
 // cdnURL reads the package and version from a script or stylesheet URL on
-// a public CDN: jsDelivr and unpkg (npm names), cdnjs and Google Hosted
-// Libraries (library names).
-var cdnURL = []*regexp.Regexp{
-	regexp.MustCompile(`^(?:https?:)?//(?:cdn|fastly|gcore)\.jsdelivr\.net/npm/(?P<pkg>(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*)@(?P<v>[0-9][\w.+-]*)/`),
-	regexp.MustCompile(`^(?:https?:)?//unpkg\.com/(?P<pkg>(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*)@(?P<v>[0-9][\w.+-]*)/`),
-	regexp.MustCompile(`^(?:https?:)?//esm\.sh/(?:v\d+/)?(?P<pkg>(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*)@(?P<v>[0-9][\w.+-]*)`),
-	regexp.MustCompile(`^(?:https?:)?//cdnjs\.cloudflare\.com/ajax/libs/(?P<pkg>[\w.-]+)/(?P<v>[0-9][\w.+-]*)/`),
-	regexp.MustCompile(`^(?:https?:)?//ajax\.googleapis\.com/ajax/libs/(?P<pkg>[\w.-]+)/(?P<v>[0-9][\w.+-]*)/`),
+// a public CDN: jsDelivr, unpkg and esm.sh (npm names), cdnjs and Google
+// Hosted Libraries (library names; Google has aliases such as jquery/3).
+var cdnURL = []struct{ url, version *regexp.Regexp }{
+	{regexp.MustCompile(`^(?:https?:)?//(?:cdn|fastly|gcore)\.jsdelivr\.net/npm/(?P<pkg>` + npmName + `)(?:@(?P<v>[^/?#]+))?(?:[/?#]|$)`), npmVersion},
+	{regexp.MustCompile(`^(?:https?:)?//unpkg\.com/(?P<pkg>` + npmName + `)(?:@(?P<v>[^/?#]+))?(?:[/?#]|$)`), npmVersion},
+	{regexp.MustCompile(`^(?:https?:)?//esm\.sh/(?:v\d+/)?(?P<pkg>` + npmName + `)(?:@(?P<v>[^/?#&]+))?(?:[/?#&]|$)`), npmVersion},
+	{regexp.MustCompile(`^(?:https?:)?//cdnjs\.cloudflare\.com/ajax/libs/(?P<pkg>[\w.-]+)/(?P<v>[0-9][\w.+-]*)/`), versionRe},
+	{regexp.MustCompile(`^(?:https?:)?//ajax\.googleapis\.com/ajax/libs/(?P<pkg>[\w.-]+)/(?P<v>[0-9][\w.+-]*)/`), regexp.MustCompile(`\.`)},
 }
 
+const npmName = `(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*`
+
+// fromCDN returns the library that a CDN's URL is for, and its version if
+// the URL has it.
 func (db *TechDB) fromCDN(u string) (*Tech, string) {
-	for _, re := range cdnURL {
-		m := re.FindStringSubmatch(u)
+	for _, c := range cdnURL {
+		m := c.url.FindStringSubmatch(u)
 		if m == nil {
 			continue
 		}
-		pkg, v := m[re.SubexpIndex("pkg")], m[re.SubexpIndex("v")]
-		if t := db.byPkg[strings.ToLower(pkg)]; t != nil && versionRe.MatchString(v) {
-			return t, v
+		pkg, v := m[c.url.SubexpIndex("pkg")], m[c.url.SubexpIndex("v")]
+		if !c.version.MatchString(v) || !versionRe.MatchString(v) {
+			v = ""
 		}
-		return nil, ""
+		return db.byPkg[strings.ToLower(pkg)], v
 	}
 	return nil, ""
 }
@@ -277,8 +301,6 @@ type Detection struct {
 	Via     string // what matched, for the evidence field
 	Implied bool
 }
-
-const maxScan = 1 << 20
 
 var versionRe = regexp.MustCompile(`^[0-9][0-9A-Za-z.+_-]{0,31}$`)
 
@@ -298,21 +320,14 @@ func applyRule(r *TechRule, text string) (bool, string) {
 		return true, ""
 	}
 	ok, v := captureVersion(r.match, text)
-	if ok && v == "" && r.version != nil {
-		_, v = captureVersion(r.version, text)
-		if v == "" {
-			if m := r.version.FindStringSubmatch(text); len(m) > 1 {
-				v = m[1]
-			}
-		}
-	}
 	if !versionRe.MatchString(v) {
 		v = ""
 	}
 	return ok, v
 }
 
-// pageFacts is what the engine extracts from a message once.
+// pageFacts is what the engine extracts from a message once. A message has
+// one of html, js and css, or none.
 type pageFacts struct {
 	headers map[string][]string
 	cookies map[string]string
@@ -324,33 +339,28 @@ type pageFacts struct {
 	js      string
 	css     string
 	url     string
-	lower   map[string]string // lower-cased bodies, made on first use
+	has     []bool // by rule: the body has one of its literals
+	lower   string // the body in lower case, made on first use
 }
 
-// contains reports whether text holds one of the literals.
-func (f *pageFacts) contains(kind, text string, lits []litReq) bool {
-	for _, l := range lits {
-		hay := text
-		if l.fold {
-			hay = f.lowered(kind, text)
+// mayMatch reports whether the body holds a literal that the rule needs.
+func (f *pageFacts) mayMatch(r *TechRule, body string) bool {
+	if len(r.lits) == 0 || f.has[r.id] {
+		return true
+	}
+	for _, l := range r.lits {
+		if !l.fold {
+			continue
 		}
-		if strings.Contains(hay, l.s) {
+		if f.lower == "" {
+			// A regexp that ignores case takes ſ for an s; ToLower keeps it.
+			f.lower = strings.ReplaceAll(strings.ToLower(body), "ſ", "s")
+		}
+		if strings.Contains(f.lower, l.s) {
 			return true
 		}
 	}
 	return false
-}
-
-func (f *pageFacts) lowered(kind, text string) string {
-	if f.lower == nil {
-		f.lower = map[string]string{}
-	}
-	l, ok := f.lower[kind]
-	if !ok {
-		l = strings.ToLower(text)
-		f.lower[kind] = l
-	}
-	return l
 }
 
 func cookieNames(h http.Header, req http.Header) map[string]string {
@@ -372,24 +382,26 @@ func cookieNames(h http.Header, req http.Header) map[string]string {
 	return out
 }
 
-func clip(b []byte) string {
-	if len(b) > maxScan {
-		b = b[:maxScan]
-	}
-	return string(b)
-}
-
 func extractHTML(body string) (meta map[string][]string, scripts, links []string, title string) {
 	meta = map[string][]string{}
 	z := html.NewTokenizer(strings.NewReader(body))
 	seenTitle := false
+	svg := 0 // how deep in <svg>, whose <title> is an image's
 	for {
-		switch z.Next() {
+		tt := z.Next()
+		switch tt {
 		case html.ErrorToken:
 			return
+		case html.EndTagToken:
+			if name, _ := z.TagName(); string(name) == "svg" {
+				svg = max(0, svg-1)
+			}
 		case html.StartTagToken, html.SelfClosingTagToken:
 			name, hasAttr := z.TagName()
-			if string(name) == "title" && !seenTitle {
+			if string(name) == "svg" && tt == html.StartTagToken {
+				svg++
+			}
+			if string(name) == "title" && !seenTitle && svg == 0 {
 				seenTitle = true
 				if z.Next() == html.TextToken {
 					title = strings.Join(strings.Fields(string(z.Text())), " ")
@@ -429,7 +441,10 @@ func extractHTML(body string) (meta map[string][]string, scripts, links []string
 					scripts = append(scripts, src)
 				}
 			case "link":
-				if href := attrs["href"]; href != "" && strings.Contains(" stylesheet preload modulepreload ", " "+strings.ToLower(attrs["rel"])+" ") {
+				loads := slices.ContainsFunc(strings.Fields(strings.ToLower(attrs["rel"])), func(rel string) bool {
+					return rel == "stylesheet" || rel == "preload" || rel == "modulepreload"
+				})
+				if href := attrs["href"]; href != "" && loads {
 					links = append(links, href)
 				}
 			}
@@ -437,7 +452,7 @@ func extractHTML(body string) (meta map[string][]string, scripts, links []string
 	}
 }
 
-func facts(m *Message) *pageFacts {
+func (db *TechDB) facts(m *Message) *pageFacts {
 	f := &pageFacts{headers: map[string][]string{}, url: m.URL.String()}
 	for k, v := range m.RespHeader {
 		f.headers[strings.ToLower(k)] = v
@@ -445,13 +460,17 @@ func facts(m *Message) *pageFacts {
 	f.cookies = cookieNames(m.RespHeader, m.ReqHeader)
 	switch {
 	case m.IsHTML():
-		f.html = clip(m.RespBody)
+		f.html = m.Text()
 		f.meta, f.scripts, f.links, f.title = extractHTML(f.html)
 	case m.IsJS():
-		f.js = clip(m.RespBody)
+		f.js = m.Text()
 		f.scripts = []string{f.url}
 	case m.MIME == "text/css":
-		f.css = clip(m.RespBody)
+		f.css = m.Text()
+	}
+	f.has = make([]bool, db.rules)
+	for in, body := range map[string]string{"html": f.html, "js": f.js, "css": f.css} {
+		db.words[in].each(body, func(rule, _ int) { f.has[rule] = true })
 	}
 	return f
 }
@@ -459,8 +478,9 @@ func facts(m *Message) *pageFacts {
 // Fingerprint returns the technologies a message shows, implied ones
 // included.
 func (db *TechDB) Fingerprint(m *Message) []Detection {
-	f := facts(m)
+	f := db.facts(m)
 	found := map[string]*Detection{}
+	var more []*Detection // other versions of a library
 	note := func(t *Tech, v, via string) {
 		d := found[t.ID]
 		if d == nil {
@@ -470,6 +490,18 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 		// A version fills a gap, or refines a shorter one ("11" -> "11.1.2").
 		if v != "" && (d.Version == "" || strings.HasPrefix(v, d.Version+".")) {
 			d.Version, d.Via = v, via
+		}
+	}
+	// A page can load a library twice, in two versions, and the older one is
+	// the one to know about.
+	noteLoaded := func(t *Tech, v, via string) {
+		note(t, v, via)
+		if has := found[t.ID].Version; t.NPM == "" && t.CDNJS == "" || v == "" || strings.HasPrefix(has+".", v+".") {
+			return
+		}
+		same := func(d *Detection) bool { return d.Tech == t && d.Version == v }
+		if len(more) < maxMore && !slices.ContainsFunc(more, same) {
+			more = append(more, &Detection{Tech: t, Version: v, Via: via})
 		}
 	}
 	for _, pass := range []bool{false, true} {
@@ -507,7 +539,7 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 				case "script":
 					for _, s := range f.scripts {
 						if ok, ver := applyRule(r, s); ok {
-							note(t, ver, "script "+Truncate(s, 120))
+							noteLoaded(t, ver, "script "+Truncate(s, 120))
 						}
 					}
 				case "url":
@@ -526,7 +558,7 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 					if text == "" {
 						continue
 					}
-					if len(r.lits) > 0 && usePrefilter && !f.contains(r.In, text, r.lits) {
+					if usePrefilter && !f.mayMatch(r, text) {
 						continue
 					}
 					if ok, ver := applyRule(r, text); ok {
@@ -543,7 +575,7 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 	// Libraries loaded from a public CDN, with the version in the URL.
 	for _, u := range append(append([]string{}, f.scripts...), f.links...) {
 		if t, v := db.fromCDN(u); t != nil {
-			note(t, v, "CDN "+Truncate(u, 120))
+			noteLoaded(t, v, "CDN "+Truncate(u, 120))
 		}
 	}
 	// Implications, transitively.
@@ -558,13 +590,21 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 			}
 		}
 	}
-	out := make([]Detection, 0, len(found))
+	out := make([]Detection, 0, len(found)+len(more))
 	for _, d := range found {
 		out = append(out, *d)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Tech.ID < out[j].Tech.ID })
+	for _, d := range more {
+		if d.Version != found[d.Tech.ID].Version { // a later rule may have refined that one
+			out = append(out, *d)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Tech.ID < out[j].Tech.ID })
 	return out
 }
+
+// maxMore is how many further versions of libraries a page is reported for.
+const maxMore = 10
 
 // CPEWithVersion fills the version into a cpe:2.3 prefix.
 func CPEWithVersion(prefix, version string) string {

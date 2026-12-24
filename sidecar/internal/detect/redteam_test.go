@@ -33,9 +33,7 @@ func TestJSEndpointsMemoryBounded(t *testing.T) {
 		var before, after runtime.MemStats
 		runtime.GC()
 		runtime.ReadMemStats(&before)
-		if _, err := ExtractEndpoints(src); err != nil {
-			t.Errorf("%s: %v", name, err)
-		}
+		ExtractEndpoints(src)
 		runtime.ReadMemStats(&after)
 		if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 32 {
 			t.Errorf("%s: a %d MiB script made ExtractEndpoints allocate %d MiB", name, len(src)>>20, got)
@@ -45,7 +43,7 @@ func TestJSEndpointsMemoryBounded(t *testing.T) {
 	var before, after runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&before)
-	_, _ = ExtractEndpoints(jsShape("x={", "a,", "a}", ParseMax))
+	ExtractEndpoints(jsShape("x={", "a,", "a}", ParseMax))
 	runtime.ReadMemStats(&after)
 	if got := (after.TotalAlloc - before.TotalAlloc) >> 20; got > 96 {
 		t.Errorf("a script of ParseMax (%d KiB) made the parser allocate %d MiB", ParseMax>>10, got)
@@ -54,10 +52,7 @@ func TestJSEndpointsMemoryBounded(t *testing.T) {
 
 func TestJSEndpointsLargeScript(t *testing.T) {
 	small := `fetch("/api/v1/users");var u="/api/v2/items/"+id;var w=` + "`/api/v3/orders/${n}/lines`" + `;ws("https://rt.example/socket/connect");`
-	got, err := ExtractEndpoints([]byte(small))
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := ExtractEndpoints([]byte(small))
 	for _, want := range []string{"/api/v1/users", "/api/v2/items/{var}", "/api/v3/orders/{var}/lines", "https://rt.example/socket/connect"} {
 		if !contains(got, want) {
 			t.Errorf("parsed script: %q missing from %v", want, got)
@@ -66,10 +61,7 @@ func TestJSEndpointsLargeScript(t *testing.T) {
 	// The same script padded past ParseMax: quoted paths and URLs are still
 	// found; concatenations and templates are not joined.
 	large := small + strings.Repeat("var pad=1;", ParseMax/10+1)
-	got, err = ExtractEndpoints([]byte(large))
-	if err != nil {
-		t.Fatal(err)
-	}
+	got = ExtractEndpoints([]byte(large))
 	for _, want := range []string{"/api/v1/users", "/api/v2/items/", "https://rt.example/socket/connect"} {
 		if !contains(got, want) {
 			t.Errorf("large script: %q missing from %v", want, got)
@@ -123,8 +115,9 @@ func TestSecretsScanBudget(t *testing.T) {
 }
 
 // With gitleaks' own rules (SIDECAR_TESTDATA): a 1 MiB page built to be slow
-// held the detector for 36 seconds; now it stops near the budget.
-func TestSecretsScanBudgetRealRules(t *testing.T) {
+// held the detector for 36 seconds when each rule read all of it. Now it is
+// read to its end within the budget, or the scan stops near that.
+func TestSecretsScanSlowPage(t *testing.T) {
 	rules, err := LoadSecretRules(realData(t, "gitleaks.toml"))
 	if err != nil {
 		t.Fatal(err)
@@ -139,19 +132,26 @@ func TestSecretsScanBudgetRealRules(t *testing.T) {
 	if len(body) > 1<<20 {
 		body = body[:1<<20]
 	}
-	old := ScanBudget
-	ScanBudget = time.Second
-	defer func() { ScanBudget = old }()
 	u, _ := url.Parse("https://evil.example/page")
 	m := &Message{ID: 1, URL: u, Status: 200, MIME: "text/html", ReqHeader: http.Header{}, RespHeader: http.Header{}, RespBody: []byte(body)}
-	t0 := time.Now()
-	incomplete := false
-	(&SecretsDetector{Rules: rules, HMACKey: make([]byte, 32)}).Inspect(context.Background(), m, func(f Finding) {
-		incomplete = incomplete || f.Name == "Secrets Scan Incomplete"
-	})
-	// One rule can still take a while on 1 MiB (longer under the race detector).
-	if d := time.Since(t0); d > 12*time.Second || !incomplete {
-		t.Errorf("a 1 MiB page built to be slow: %s, incomplete finding %v", d.Round(time.Millisecond), incomplete)
+	old := ScanBudget
+	defer func() { ScanBudget = old }()
+	for _, budget := range []time.Duration{old, 20 * time.Millisecond} {
+		ScanBudget = budget
+		t0 := time.Now()
+		incomplete := false
+		(&SecretsDetector{Rules: rules, HMACKey: make([]byte, 32)}).Inspect(context.Background(), m, func(f Finding) {
+			incomplete = incomplete || f.Name == "Secrets Scan Incomplete"
+		})
+		d := time.Since(t0)
+		t.Logf("%s of %s, incomplete %v", d.Round(time.Millisecond), budget, incomplete)
+		// One rule can take a while on 1 MiB (longer under the race detector).
+		if d > budget+6*time.Second {
+			t.Errorf("a 1 MiB page built to be slow took %s with a budget of %s", d.Round(time.Millisecond), budget)
+		}
+		if budget < old && !incomplete {
+			t.Errorf("a scan that ran out of time after %s doesn't say so", budget)
+		}
 	}
 }
 

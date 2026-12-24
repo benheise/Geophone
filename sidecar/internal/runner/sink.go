@@ -454,7 +454,13 @@ func (s *Sink) raise(ctx context.Context, session string, a zapapi.NewAlert) err
 	if loc != session {
 		return errOtherSession
 	}
-	_, err = s.api.AddAlert(ctx, a)
+	// ZAP may have acted on a request that is cut off, and would get the same
+	// alert once more after a restart. So when the sidecar stops, this
+	// request has five seconds more.
+	add, stop := context.WithCancel(context.WithoutCancel(ctx))
+	defer stop()
+	defer context.AfterFunc(ctx, func() { time.AfterFunc(5*time.Second, stop) })()
+	_, err = s.api.AddAlert(add, a)
 	return err
 }
 
@@ -506,7 +512,7 @@ func (s *Sink) RaiseLoop(ctx context.Context) {
 			continue
 		}
 		err := s.raise(ctx, session, a.Alert)
-		if ctx.Err() != nil {
+		if err != nil && ctx.Err() != nil {
 			return
 		}
 		if err != nil && !errors.Is(err, zapapi.ErrNotExist) { // that message was deleted in ZAP

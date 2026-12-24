@@ -14,8 +14,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +28,7 @@ type glAllowlist struct {
 	Description string   `toml:"description"`
 	Condition   string   `toml:"condition"`
 	RegexTarget string   `toml:"regexTarget"`
+	TargetRules []string `toml:"targetRules"` // global ones: the rules it is for; empty: all
 	Paths       []string `toml:"paths"`
 	Regexes     []string `toml:"regexes"`
 	Stopwords   []string `toml:"stopwords"`
@@ -45,6 +48,7 @@ type glRule struct {
 	Allowlists  []glAllowlist `toml:"allowlists"`
 
 	re, path *regexp.Regexp
+	plan     *plan // nil: the regexp reads the whole text
 }
 
 type glConfig struct {
@@ -59,6 +63,7 @@ type glConfig struct {
 type SecretRules struct {
 	global []glAllowlist
 	rules  []glRule
+	words  *wordIndex // see lookup
 }
 
 func compileAllow(a *glAllowlist) error {
@@ -94,8 +99,13 @@ func LoadSecretRules(path string) (*SecretRules, error) {
 // ParseSecretRules compiles a gitleaks configuration.
 func ParseSecretRules(data string) (*SecretRules, error) {
 	var c glConfig
-	if _, err := toml.Decode(data, &c); err != nil {
+	md, err := toml.Decode(data, &c)
+	if err != nil {
 		return nil, fmt.Errorf("gitleaks rules: %w", err)
+	}
+	// A setting this matcher doesn't know can change what a rule means.
+	if u := md.Undecoded(); len(u) > 0 {
+		return nil, fmt.Errorf("gitleaks rules: unknown setting %s", u[0])
 	}
 	sr := &SecretRules{}
 	for _, a := range append([]glAllowlist{c.Allowlist}, c.Allowlists...) {
@@ -105,11 +115,11 @@ func ParseSecretRules(data string) (*SecretRules, error) {
 		sr.global = append(sr.global, a)
 	}
 	for _, r := range c.Rules {
-		var err error
 		if r.Regex != "" {
 			if r.re, err = regexp.Compile(r.Regex); err != nil {
 				return nil, fmt.Errorf("gitleaks rule %s: %w", r.ID, err)
 			}
+			r.plan = planFor(r.Regex)
 		}
 		if r.Path != "" {
 			if r.path, err = regexp.Compile(r.Path); err != nil {
@@ -129,6 +139,7 @@ func ParseSecretRules(data string) (*SecretRules, error) {
 	if len(sr.rules) == 0 {
 		return nil, fmt.Errorf("gitleaks rules: no rules")
 	}
+	sr.words = newWordIndex(secretWords(sr.rules))
 	return sr, nil
 }
 
@@ -233,9 +244,12 @@ type SecretHit struct {
 }
 
 // globalPathAllowed reports whether the global allowlist skips this path
-// (library files, lock files, images...).
+// (library files, lock files, images...) whatever is in it.
 func (sr *SecretRules) globalPathAllowed(path string) bool {
 	for _, a := range sr.global {
+		if len(a.TargetRules) > 0 || strings.EqualFold(a.Condition, "AND") && len(a.regexes)+len(a.Stopwords) > 0 {
+			continue
+		}
 		for _, re := range a.paths {
 			if re.MatchString(path) {
 				return true
@@ -245,11 +259,16 @@ func (sr *SecretRules) globalPathAllowed(path string) bool {
 	return false
 }
 
-// ScanBudget is how long one text may be scanned. A page chooses its own
-// text: one that names every rule's keyword and is dense with key=value
-// pairs took 36 seconds per MiB here, on the one goroutine that reads ZAP's
-// history. Past the budget the remaining rules are skipped for that text.
+// ScanBudget is how long the texts of one message may be scanned. A page
+// chooses its own text: one that names every rule's keyword and is dense with
+// key=value pairs takes seconds, on the one goroutine that reads ZAP's
+// history. Past the budget the remaining rules are skipped for that message.
 var ScanBudget = 3 * time.Second
+
+const (
+	hitsPerRule    = 20   // different secrets that one rule reports in a text
+	matchesPerRule = 2000 // and what it looks at for them
+)
 
 // Scan finds secrets in text served at path.
 func (sr *SecretRules) Scan(path, text string) []SecretHit {
@@ -260,69 +279,91 @@ func (sr *SecretRules) Scan(path, text string) []SecretHit {
 // ScanWithin is Scan with a time budget. It reports how many rules it
 // skipped because the budget ran out (0: the scan is complete).
 func (sr *SecretRules) ScanWithin(budget time.Duration, path, text string) ([]SecretHit, int) {
+	return sr.scan(time.Now().Add(budget), path, text, asciiLower(text))
+}
+
+func (sr *SecretRules) scan(deadline time.Time, path, text, lower string) (hits []SecretHit, skipped int) {
 	if sr.globalPathAllowed(path) {
 		return nil, 0
 	}
-	deadline := time.Now().Add(budget)
-	lower := strings.ToLower(text)
-	var hits []SecretHit
+	more := func() bool { return time.Now().Before(deadline) }
+	byPlan := !strings.ContainsRune(text, longS) && !strings.ContainsRune(text, kelvin)
+	if !byPlan {
+		lower = strings.ToLower(text)
+	}
+	named, at := sr.lookup(lower)
 	for i := range sr.rules {
 		r := &sr.rules[i]
-		if r.re == nil {
+		if r.re == nil || len(r.Keywords) > 0 && !named[i] || r.path != nil && !r.path.MatchString(path) {
 			continue
 		}
-		if time.Now().After(deadline) {
-			return hits, len(sr.rules) - i
+		if !more() {
+			skipped++
+			continue
 		}
-		if len(r.Keywords) > 0 {
-			ok := false
-			for _, k := range r.Keywords {
-				if strings.Contains(lower, k) {
-					ok = true
-					break
-				}
+		seen := map[string]bool{}
+		looked, got := 0, 0
+		found := func(loc []int) bool {
+			looked++
+			if secret, ok := sr.accept(r, path, text, loc); ok && !seen[secret] {
+				seen[secret] = true
+				hits = append(hits, SecretHit{RuleID: r.ID, Description: r.Description, Secret: secret, Match: text[loc[0]:loc[1]]})
+				got++
 			}
-			if !ok {
-				continue
-			}
+			return got < hitsPerRule && looked < matchesPerRule
 		}
-		for _, loc := range r.re.FindAllStringSubmatchIndex(text, 20) {
-			match := text[loc[0]:loc[1]]
-			secret := match
-			if g := r.SecretGroup; g > 0 && 2*g+1 < len(loc) && loc[2*g] >= 0 {
-				secret = text[loc[2*g]:loc[2*g+1]]
-			} else {
-				for g := 1; 2*g+1 < len(loc); g++ {
-					if loc[2*g] >= 0 && loc[2*g+1] > loc[2*g] {
-						secret = text[loc[2*g]:loc[2*g+1]]
-						break
-					}
-				}
+		if r.plan != nil && byPlan {
+			if r.plan.run != nil {
+				at[i] = r.plan.run.places(text)
 			}
-			if r.Entropy > 0 && shannon(secret) < r.Entropy {
-				continue
+			if !r.plan.each(r.re, text, at[i], more, found) {
+				skipped++
 			}
-			line := lineAt(text, loc[0], loc[1])
-			skip := false
-			for j := range sr.global {
-				g := sr.global[j]
-				g.paths = nil // paths were checked above
-				if g.allowed(path, secret, match, line) {
-					skip = true
-					break
-				}
-			}
-			for j := 0; !skip && j < len(r.Allowlists); j++ {
-				if r.Allowlists[j].allowed(path, secret, match, line) {
-					skip = true
-				}
-			}
-			if !skip {
-				hits = append(hits, SecretHit{RuleID: r.ID, Description: r.Description, Secret: secret, Match: match})
+			continue
+		}
+		for _, loc := range r.re.FindAllStringSubmatchIndex(text, matchesPerRule) {
+			if !found(loc) {
+				break
 			}
 		}
 	}
-	return hits, 0
+	return hits, skipped
+}
+
+// accept returns the secret in a match of the rule's regexp, unless it has
+// too little entropy or is on an allowlist.
+func (sr *SecretRules) accept(r *glRule, path, text string, loc []int) (string, bool) {
+	match := text[loc[0]:loc[1]]
+	secret := match
+	if g := r.SecretGroup; g > 0 && 2*g+1 < len(loc) && loc[2*g] >= 0 {
+		secret = text[loc[2*g]:loc[2*g+1]]
+	} else {
+		for g := 1; 2*g+1 < len(loc); g++ {
+			if loc[2*g] >= 0 && loc[2*g+1] > loc[2*g] {
+				secret = text[loc[2*g]:loc[2*g+1]]
+				break
+			}
+		}
+	}
+	if r.Entropy > 0 && shannon(secret) < r.Entropy {
+		return "", false
+	}
+	line := lineAt(text, loc[0], loc[1])
+	for i := range sr.global {
+		a := &sr.global[i]
+		if len(a.TargetRules) > 0 && !slices.Contains(a.TargetRules, r.ID) {
+			continue
+		}
+		if a.allowed(path, secret, match, line) {
+			return "", false
+		}
+	}
+	for i := range r.Allowlists {
+		if r.Allowlists[i].allowed(path, secret, match, line) {
+			return "", false
+		}
+	}
+	return secret, true
 }
 
 var (
@@ -394,19 +435,32 @@ func (d *SecretsDetector) report(m *Message, h SecretHit, where string, risk Ris
 }
 
 func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
-	if q := m.URL.RawQuery; q != "" {
-		for _, h := range d.Rules.Scan("", q) {
-			m.Sensitive = append(m.Sensitive, h.Secret)
-			d.report(m, h, "URL query string (kept in logs, history and Referer headers)", Medium, emit)
+	deadline := time.Now().Add(ScanBudget)
+	skipped := 0
+	found := map[string][]string{} // by rule, in the URL
+	for _, p := range urlTexts(m.URL) {
+		hits, n := d.Rules.scan(deadline, "", p.text, asciiLower(p.text))
+		skipped = max(skipped, n)
+		for _, h := range hits {
+			m.Hide(h.Secret)
+			h.Secret = unescape(h.Secret)
+			// The URL is read as it is and decoded, and gives each secret, or
+			// a part of it, twice.
+			if slices.ContainsFunc(found[h.RuleID], func(s string) bool { return strings.Contains(s, h.Secret) }) {
+				continue
+			}
+			found[h.RuleID] = append(found[h.RuleID], h.Secret)
+			m.Hide(h.Secret)
+			d.report(m, h, p.where+" (kept in logs, history and Referer headers)", Medium, emit)
 		}
 	}
-	if !m.IsText() || len(m.RespBody) == 0 {
-		return
-	}
-	hits, skipped := d.Rules.ScanWithin(ScanBudget, m.URL.Path, clip(m.RespBody))
-	for _, h := range hits {
-		m.Sensitive = append(m.Sensitive, h.Secret)
-		d.report(m, h, "response body", High, emit)
+	if m.IsText() && len(m.RespBody) > 0 {
+		hits, n := d.Rules.scan(deadline, m.URL.Path, m.Text(), m.LowerText())
+		skipped = max(skipped, n)
+		for _, h := range hits {
+			m.Hide(h.Secret)
+			d.report(m, h, "response body", High, emit)
+		}
 	}
 	if skipped > 0 {
 		f := Base(d.Name(), m, "incomplete")
@@ -417,4 +471,23 @@ func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		f.Data = map[string]any{"rules_skipped": skipped}
 		emit(f)
 	}
+}
+
+type urlText struct{ where, text string }
+
+// urlTexts returns what to look for secrets in: the query decoded, with each
+// parameter on a line of its own, and as it is, and the host and path.
+func urlTexts(u *url.URL) []urlText {
+	var texts []urlText
+	if u.RawQuery != "" {
+		params := splitQuery(u.RawQuery)
+		for i := range params {
+			params[i] = unescape(params[i])
+		}
+		texts = append(texts, urlText{"URL query string", strings.Join(params, "\n")}, urlText{"URL query string", u.RawQuery})
+	}
+	if len(u.Path) > 1 {
+		texts = append(texts, urlText{"URL path", u.Host + u.Path})
+	}
+	return texts
 }

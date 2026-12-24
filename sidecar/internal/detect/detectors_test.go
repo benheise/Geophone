@@ -5,10 +5,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"math/big"
-	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -182,6 +183,55 @@ func TestJWT(t *testing.T) {
 	}
 }
 
+// A site issues tokens of one kind all day: they are one finding, until
+// something about them changes.
+func TestJWTOneFindingPerKind(t *testing.T) {
+	keys := func(header, claims map[string]any, where string) string {
+		claims["jti"] = randAlnum(t, 12)
+		m := msg(t, "https://api.test/me", "application/json", nil, "{}")
+		m.ReqHeader.Set(where, "Bearer "+jwt(header, claims, randAlnum(t, 43)))
+		f, ok := collect(JWTDetector{}, m)["JWT Without Expiry"]
+		if !ok {
+			t.Fatalf("%v %v: no finding", header, claims)
+		}
+		return f.Key
+	}
+	header := func() map[string]any { return map[string]any{"alg": "HS256", "kid": "k1"} }
+	claims := func() map[string]any { return map[string]any{"sub": "u1", "iss": "https://idp.test"} }
+	first := keys(header(), claims(), "Authorization")
+	if again := keys(header(), claims(), "Authorization"); again != first {
+		t.Error("two tokens that differ in jti and signature are two findings")
+	}
+	other := claims()
+	other["iss"] = "https://idp2.test"
+	more := claims()
+	more["role"] = "admin"
+	for name, key := range map[string]string{
+		"another issuer":    keys(header(), other, "Authorization"),
+		"another claim":     keys(header(), more, "Authorization"),
+		"another algorithm": keys(map[string]any{"alg": "RS256"}, claims(), "Authorization"),
+		"another place":     keys(header(), claims(), "Cookie"),
+	} {
+		if key == first {
+			t.Errorf("%s: same finding", name)
+		}
+	}
+}
+
+// How long a token is valid counts from when it was seen, which for a HAR
+// file, or after a time offline, is not now.
+func TestJWTLifetime(t *testing.T) {
+	seen := time.Now().Add(-45 * 24 * time.Hour)
+	for days, long := range map[int]bool{60: true, 20: false} {
+		m := msg(t, "https://api.test/me", "application/json", nil, "{}")
+		m.Time = seen
+		m.ReqHeader.Set("Authorization", "Bearer "+jwt(map[string]any{"alg": "HS256"}, map[string]any{"exp": seen.Add(time.Duration(days) * 24 * time.Hour).Unix()}, "c2ln"))
+		if _, ok := collect(JWTDetector{}, m)["Long-Lived JWT"]; ok != long {
+			t.Errorf("valid for %d days when seen: reported %v", days, ok)
+		}
+	}
+}
+
 func names(m map[string]Finding) []string {
 	var out []string
 	for k := range m {
@@ -275,6 +325,10 @@ func TestBigIP(t *testing.T) {
 		"vi20010db8000000000000000000000001.20480": "[2001:db8::1]:80",
 		"rd3o20010db8000000000000000000000002o443": "[2001:db8::2]:443",
 		"!Zm9vYmFyYmF6cXV4cXV1eA==":                "",
+		// No port has such a number.
+		"1677787402.99999.0000":                      "",
+		"rd5o00000000000000000000ffffc0000201o99999": "",
+		"vi20010db8000000000000000000000001.65536":   "",
 	}
 	for in, want := range cases {
 		if got := DecodeBigIP(in); got != want {
@@ -321,6 +375,8 @@ func TestExposure(t *testing.T) {
 		{"https://s.test/", "text/html", "<html><body>.env files and phpinfo() explained</body></html>"},
 		{"https://s.test/.env", "text/html", "<html>Not found</html>"},
 		{"https://s.test/data.json", "application/json", `{"version":3,"name":"x"}`},
+		// Symfony's and Laravel's page with debugging off.
+		{"https://s.test/checkout", "text/html", "<title>Whoops, looks like something went wrong.</title><h1>Whoops, looks like something went wrong.</h1>"},
 	} {
 		if got := collect(ExposureDetector{}, msg(t, c.url, c.mime, nil, c.body)); len(got) != 0 {
 			t.Errorf("%s: false positive %v", c.url, names(got))
@@ -352,12 +408,51 @@ func TestReferences(t *testing.T) {
 			t.Errorf("bucket %s not found: %v", b, buckets)
 		}
 	}
+	if len(buckets) != 3 {
+		t.Errorf("buckets %v, want 3", buckets)
+	}
 	if len(got["Internal Hostname Referenced"]) != 1 {
 		t.Errorf("internal host: %+v", got["Internal Hostname Referenced"])
 	}
 	s := got["Azure SAS Token in Page"]
 	if len(s) != 1 || strings.Contains(s[0].Evidence, sas[len(sas)-30:]) {
 		t.Errorf("SAS: %+v", s)
+	}
+}
+
+func TestReferencedNames(t *testing.T) {
+	refs := func(body string) (names []string) {
+		ReferencesDetector{}.Inspect(context.Background(), msg(t, "https://s.test/", "text/html", nil, body), func(f Finding) {
+			if b, ok := f.Data["bucket"].(string); ok {
+				names = append(names, b)
+			} else {
+				names = append(names, f.Key)
+			}
+		})
+		slices.Sort(names)
+		return names
+	}
+	for body, want := range map[string]string{
+		// The first part of a key is not a bucket.
+		`https://assets.s3.amazonaws.com/images/logo.png https://media.storage.googleapis.com/static/x.png`: "[assets media]",
+		`https://s3.amazonaws.com/assets/images/logo.png //storage.googleapis.com/media/x.png`:              "[assets media]",
+		`https://pics.nyc3.cdn.digitaloceanspaces.com/a.png https://docs.ams3.digitaloceanspaces.com/b`:     "[docs pics]",
+		// A public name can have a part called local or internal.
+		`https://www.local.gov.uk/x https://my.corp.example.com/ https://docs.internal.example.org/ https://a.lan-party.example/`: "[]",
+		`https://user@db.corp:5432/x wss://chat.internal. http://nas.home.arpa http://a.b.local`:                                  "[internal:a.b.local internal:chat.internal internal:db.corp internal:nas.home.arpa]",
+		// The same name many times is one of twenty, not all of them.
+		strings.Repeat(`https://assets.s3.amazonaws.com/a.png http://a.corp/ `, 50) + `https://backups.s3.amazonaws.com/ http://b.corp/`: "[assets backups internal:a.corp internal:b.corp]",
+	} {
+		if got := fmt.Sprint(refs(body)); got != want {
+			t.Errorf("%.120s\n got %s\nwant %s", body, got, want)
+		}
+	}
+	var many strings.Builder
+	for i := range 3 * maxNames {
+		fmt.Fprintf(&many, "https://bucket-%d.s3.amazonaws.com/ http://host-%d.corp/ ", i, i)
+	}
+	if got := refs(many.String()); len(got) != 2*maxNames {
+		t.Errorf("%d findings, want %d", len(got), 2*maxNames)
 	}
 }
 
@@ -373,10 +468,7 @@ func TestJSEndpoints(t *testing.T) {
 		const style = css` + "`color: red`" + `;
 		var x = "logo.png", y = "/img/logo.png", z = "text/html", w = "hello world";
 	`
-	eps, err := ExtractEndpoints([]byte(src))
-	if err != nil {
-		t.Fatal(err)
-	}
+	eps := ExtractEndpoints([]byte(src))
 	have := map[string]bool{}
 	for _, e := range eps {
 		have[e] = true
@@ -391,8 +483,29 @@ func TestJSEndpoints(t *testing.T) {
 			t.Errorf("unexpected %q", not)
 		}
 	}
-	if _, err := ExtractEndpoints([]byte("function (")); err == nil {
-		t.Error("expected a parse error")
+}
+
+func TestJSEndpointShapes(t *testing.T) {
+	for src, want := range map[string]string{
+		`f("/api/orders/" + id + "/lines")`:                           "[/api/orders/{var}/lines]",
+		`f(base + "/api/things"); f(base + "/api/x/" + id)`:           "[/api/things /api/x/{var}]",
+		`f("https://" + host + "/api/y")`:                             "[/api/y]",
+		`f(a + b + ("/api/z/" + (id + 1)) + "?n=" + n)`:               "[/api/z/{var}?n={var}]",
+		`f("/api/a/" + g("/api/b/" + id) + "/c")`:                     "[/api/a/{var}/c /api/b/{var}]",
+		`f(on ? "/api/on" : "/api/off")`:                              "[/api/off /api/on]",
+		"f(root + `/api/${v}/t` + \"/u\" + `${h('/api/w')}`)":         "[/api/w /api/{var}/t/u{var}]",
+		`f("/api/v1" + " is gone")`:                                   "[/api/v1]",
+		`var p = "\/api\/e", q = "\x2fapi\u002Ff", r = '/a\u{70}i/g'`: "[/api/e /api/f /api/g]",
+		`var s = "/api/a\nb", u = 1 + 2 + x`:                          "[]",
+		// What the parser refuses is read as text.
+		`f("/api/v1/users"); function (`:                     "[/api/v1/users]",
+		`var mode = 0644; f("\/api\/v2\/users")`:             "[/api/v2/users]",
+		`{"next":"/api/v3/items","ok":true}`:                 "[/api/v3/items]",
+		"var s = " + strings.Repeat("a+", 5000) + `"/api/k"`: "[/api/k]",
+	} {
+		if got := fmt.Sprint(ExtractEndpoints([]byte(src))); got != want {
+			t.Errorf("%.120s\n got %s\nwant %s", src, got, want)
+		}
 	}
 }
 
@@ -412,6 +525,12 @@ func TestFaviconHash(t *testing.T) {
 	m := msg(t, "https://s.test/favicon.ico", "image/x-icon", nil, string(data))
 	if f := collect(FaviconDetector{}, m)["Favicon Hash"]; f.Evidence != "-1959936275" {
 		t.Errorf("%+v", f)
+	}
+	for _, mime := range []string{"text/html", "image/x-icon"} {
+		m := msg(t, "https://s.test/favicon.ico", mime, nil, "<!doctype html><html><body>the application</body></html>")
+		if got := collect(FaviconDetector{}, m); len(got) != 0 {
+			t.Errorf("a page (%s) was hashed as an icon", mime)
+		}
 	}
 }
 
@@ -512,11 +631,15 @@ func TestTakeover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if db.Services() != 2 { // the not-vulnerable, NXDOMAIN and no-CNAME entries are left out
+	if db.Services() != 3 { // the not-vulnerable, NXDOMAIN and no-CNAME entries are left out
 		t.Fatalf("services = %d", db.Services())
 	}
 	page := "<h1>404</h1><p>There is no site configured at this address.</p>"
-	mk := func(body string) *Message { return msg(t, "https://docs.shop.test/", "text/html", nil, body) }
+	mk := func(body string) *Message {
+		m := msg(t, "https://docs.shop.test/", "text/html", nil, body)
+		m.Status = 404
+		return m
+	}
 	cname := func(c string) func(context.Context, string) (string, error) {
 		return func(context.Context, string) (string, error) { return c, nil }
 	}
@@ -541,6 +664,23 @@ func TestTakeover(t *testing.T) {
 	d.LookupCNAME = cname("shop.pages.example.org.")
 	if got := collect(d, mk("404 Not Found")); len(got) != 0 {
 		t.Errorf("generic page: %v", names(got))
+	}
+
+	// A page that works, on such a host, and quotes the message: a blog post
+	// about takeovers. The list says 404 for the first service and nothing for
+	// the second.
+	quoted := mk("<h1>Dangling records</h1><p>" + page + "</p><p>No page has this name yet.</p>")
+	quoted.Status = 200
+	if got := collect(d, quoted); len(got) != 0 {
+		t.Errorf("a 200 page where the list says 404: %v", names(got))
+	}
+	d.LookupCNAME = cname("shop.unstated.example.org.")
+	if f := collect(d, quoted)["Potential Subdomain Takeover (Unstated Status)"]; f.Risk != Medium || f.Confidence != ConfLow || !strings.Contains(f.Description, "status 200") {
+		t.Errorf("a 200 page where the list has no status: %+v", f)
+	}
+	quoted.Status = 404
+	if f := collect(d, quoted)["Potential Subdomain Takeover (Unstated Status)"]; f.Risk != High || f.Confidence != ConfMedium {
+		t.Errorf("a 404 page where the list has no status: %+v", f)
 	}
 }
 
@@ -569,7 +709,13 @@ func TestParams(t *testing.T) {
 			t.Error("q is not interesting")
 		}
 	}
-	_ = http.Header{}
+	// "code" can be a program to run, but not where an authorization server
+	// sends the browser back.
+	for q, want := range map[string]int{"code=print(1)": 1, "code=4/0Aabc&state=xyz": 0, "code=4/0Aabc&iss=https%3A%2F%2Fidp.test": 0} {
+		if got := collect(ParamsDetector{}, msg(t, "https://s.test/cb?"+q, "text/html", nil, "")); len(got) != want {
+			t.Errorf("%s: %v", q, names(got))
+		}
+	}
 }
 
 func TestTakeoverRealFingerprints(t *testing.T) {

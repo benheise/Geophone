@@ -20,8 +20,11 @@ func TestQueuedAlertsSurviveARestart(t *testing.T) {
 	data := t.TempDir()
 	c := testConfig(z, data)
 	c.AlertsPerMin = 1 // the first is raised at once, the next after a minute
+	hold := make(chan struct{})
+	z.do(func() { z.hold = hold })
 	stop := start(t, c, &Set{Message: []detect.Detector{newStub(5)}})
 	eventually(t, "the first alert", func() bool { return len(z.raised()) == 1 && len(records(t, data)) == 5 })
+	time.AfterFunc(100*time.Millisecond, func() { close(hold) }) // ZAP answers when the sidecar is stopping
 	stop()
 	c.AlertsPerMin = 60000
 	start(t, c, &Set{Message: []detect.Detector{newStub(5)}})

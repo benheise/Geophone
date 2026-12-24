@@ -48,6 +48,7 @@ type fakeZAP struct {
 	alerts  []string       // JSON objects, in the order of their IDs
 	added   []addedAlert   // alerts raised through the API
 	refuse  map[string]int // alert name or path -> HTTP status to answer with
+	hold    chan struct{}  // if set, an alert is answered when it is closed
 	asked   map[string]int // requests by path, and "har:ID"
 	clock   time.Time
 }
@@ -204,6 +205,11 @@ func (z *fakeZAP) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		z.added = append(z.added, addedAlert{z.session, id, z.urls[id], name})
+		if hold := z.hold; hold != nil {
+			z.mu.Unlock()
+			<-hold
+			z.mu.Lock()
+		}
 		fmt.Fprintf(w, `{"addAlert":"%d"}`, len(z.added))
 	default:
 		http.NotFound(w, r)

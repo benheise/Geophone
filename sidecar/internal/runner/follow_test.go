@@ -95,7 +95,8 @@ func TestIdlePollsAreCheap(t *testing.T) {
 	})
 	stub := newStub(0)
 	start(t, testConfig(z, data), &Set{Message: []detect.Detector{stub}, Enrich: offlineFeeds(t, data)})
-	eventually(t, "the last message", func() bool { return strings.HasSuffix(stub.seen(), " 50]") })
+	// Message 7 is read once more after it, for the alert.
+	eventually(t, "the last message", func() bool { return strings.Contains(stub.seen(), " 50") })
 	eventually(t, "the alert", func() bool { return strings.Contains(findings(data), "CVE-2020-11023") })
 	z.polls(t, 20)
 	eventually(t, "state.json", func() bool { return savedState(t, data).LastID == 50 })
