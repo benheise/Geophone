@@ -327,12 +327,15 @@ settle() {
     reason=$(why_unhealthy "$new") || blame=0
     if [ -z "$reason" ]; then
       putval .state CURRENT "$new"
-      if [ -n "$prev" ]; then putval .state PREVIOUS "$prev"; fi
+      # Where only the sidecar came back, the pair to go back to stays the same
+      if [ -n "$prev" ] && [ "${prev%% *}" != "${new%% *}" ]; then
+        putval .state PREVIOUS "$prev"
+        # It stays for a rollback without a download; the one before it goes
+        # shellcheck disable=SC2046  # two words wanted
+        [ -z "$older" ] || remove_images "$older" $(images_of "$new") $(images_of "$prev")
+      fi
       putval .state PENDING_TO; putval .state PENDING_FROM; putval .state PENDING_BLAME
       passed "$new"
-      # The previous pair stays for a rollback without a download
-      # shellcheck disable=SC2046  # two words wanted
-      [ -z "$older" ] || remove_images "$older" $(images_of "$new") $(images_of "${prev:-- -}")
       say "healthy on $(version_of "$new"); pages load through the proxy"
       return 0
     fi
@@ -390,7 +393,7 @@ fi
 
 if [ "$mode" = --rollback ]; then
   prev=$(getval .state PREVIOUS)
-  [ -n "$prev" ] || { err "there is no previous pair to go back to"; exit 1; }
+  if [ -z "$prev" ] || [ "${prev%% *}" = "${cur%% *}" ]; then err "there is no previous build to go back to"; exit 1; fi
   [ "$SIDECAR" = 1 ] || prev=$(alone "$prev")
   compose_ok || exit 1
   say "rolling back: $(version_of "$cur") -> $(version_of "$prev")"

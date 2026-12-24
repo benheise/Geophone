@@ -186,6 +186,12 @@ grep -q '^COMPOSE_PROFILES=' "$t/dir/.env" && fail "the sidecar's profile is sti
 did "rm sidecar" "its container is removed"
                   expect "nor does turning it on" 0 "healthy on" h
 grep -q '^s ' "$t/running" || fail "the sidecar does not run"
+grep -q "^PREVIOUS=[^ ]*$(printf '%064x' "'e") " "$t/dir/.state" || fail "the build before is no longer the one to go back to"
+didnt "rm e" "its images stay"
+cp "$t/dir/.state" "$t/state"; sed -i 's/^PREVIOUS=.*/PREVIOUS=/' "$t/dir/.state"; sed -n 's/^CURRENT=/PREVIOUS=/p' "$t/state" >>"$t/dir/.state"; sed -i '/^PREVIOUS=$/d' "$t/dir/.state"
+                  expect "--rollback goes nowhere if that is the same build" 1 "no previous build" h --rollback
+grep -q "^SKIP=.*$(printf '%064x' "'h")" "$t/dir/.state" && fail "and the build that runs is not marked as bad"
+cp "$t/state" "$t/dir/.state"
 
 # ---- settings ----
 GEOPHONE_SIDECAR=2 expect "bad settings are refused" 1 "must be 1 or 0" h
