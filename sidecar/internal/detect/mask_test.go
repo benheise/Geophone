@@ -73,6 +73,44 @@ func TestMaskSeesThroughEscapes(t *testing.T) {
 	}
 }
 
+// A backslash of the secret can be written as an escape, too, or twice.
+func TestMaskBackslashes(t *testing.T) {
+	const secret = `Zq7wR4\=tYp9\\sLk2mX`
+	both := func(backslash, equals string) string {
+		return strings.NewReplacer(`\`, backslash, "=", equals).Replace(secret)
+	}
+	for _, from := range []string{secret, url.QueryEscape(secret)} {
+		k := newMask([]string{from})
+		for name, form := range map[string]string{
+			"as it is":            secret,
+			"in a query":          both("%5C", "%3D"),
+			"twice":               both("%255c", "%253d"),
+			"JSON":                both(`\\`, "="),
+			"JSON by .NET":        both(`\\`, `\u003D`),
+			"Django's escapejs":   both(`\u005C`, `\u003D`),
+			"OWASP's encoder":     both(`\x5C`, `\x3D`),
+			"JSON within JSON":    both(`\\\\`, `\\u003d`),
+			"that in a query":     both("%5Cu005C", "%5Cu003D"),
+			"an attribute":        both("&#92;", "&#61;"),
+			"a mix":               `Zq7wR4%5Cu003DtYp9\x5c\\sLk2mX`,
+			"someone left it out": strings.ReplaceAll(secret, `\`, ""),
+		} {
+			if got := k.clean(`a "`+form+`" b`, 1000, false); got != `a "[redacted]" b` {
+				t.Errorf("%s: %q left %q", name, form, got)
+			}
+			// What stands around it stays, a backslash too.
+			if got := k.clean(`\n\\`+form+`\n\" b`, 1000, false); got != `\n\\[redacted]\n\" b` {
+				t.Errorf("%s: %q left %q", name, form, got)
+			}
+			for n := 24; n < len(form); n++ {
+				if got := k.clean("a "+form[:n]+"… b", 1000, false); got != "a [redacted]… b" {
+					t.Errorf("%s, cut: %q left %q", name, form[:n], got)
+				}
+			}
+		}
+	}
+}
+
 // The place of a secret does not matter, nor how many there are: compared
 // with a search that tries everything.
 func TestMaskFindsAll(t *testing.T) {
@@ -157,8 +195,32 @@ func TestMaskByName(t *testing.T) {
 		"/?next=https%3A%2F%2Fci%3At0k%252Fen%40b.test%2F&page=2":  "/?next=https%3A%2F%2F[redacted]%40b.test%2F&page=2",
 		"https://ghp_0123456789abcdef@git.test/x":                  "https://[redacted]@git.test/x",
 		"https://a.test:8443/@user/x?y=a@b https://[::1]:80/@x":    "https://a.test:8443/@user/x?y=a@b https://[::1]:80/@x",
-		"/x?token[]=abc&user[password]=x&user%5Bpassword%5D=y":     "/x?token[]=[redacted]&user[password]=[redacted]&user%5Bpassword%5D=[redacted]",
-		"/x?Authorization=Basic%20abc&user[name]=z&new_password=1": "/x?Authorization=[redacted]&user[name]=z&new_password=[redacted]",
+		"/x?u=//ci:t0k@b.test/x&v=%2F%2Fci%3At0k%40b.test%2F":      "/x?u=//[redacted]@b.test/x&v=%2F%2F[redacted]%40b.test%2F",
+		"//ci:t0k@b.test/x //b.test/@user //git@b.test/":           "//[redacted]@b.test/x //b.test/@user //git@b.test/",
+		"https://cdn.test/npm//some-long-package@1.2.3/x.js":       "https://cdn.test/npm//some-long-package@1.2.3/x.js",
+		"https://some-long-intranet-host/@user":                    "https://some-long-intranet-host/@user",
+		"https://ci:to/ken@b.test/x":                               "https://[redacted]@b.test/x",
+		// A "/" that is escaped once more than those of the URL is part of
+		// the password.
+		"/?next=https%3A%2F%2FghpA1b2C3%252FD4e5F6g7%40b.test%2F&p=2": "/?next=https%3A%2F%2F[redacted]%40b.test%2F&p=2",
+		"/?next=https%3A%2F%2Fci%3A123%252Fabc%40b.test%2F&page=2":    "/?next=https%3A%2F%2F[redacted]%40b.test%2F&page=2",
+		"/?next=https%3A%2F%2Fci%3A1%253F2%2523%40b.test%2F&page=2":   "/?next=https%3A%2F%2F[redacted]%40b.test%2F&page=2",
+		"https:\\/\\/ci:123%2Fabc@b.test\\/x https:\\/\\/b.test\\/@u": "https:\\/\\/[redacted]@b.test\\/x https:\\/\\/b.test\\/@u",
+		"https%3a%2F%2fb.test%2F%40a-long-user-name%2f":               "https%3a%2F%2fb.test%2F%40a-long-user-name%2f",
+		"https%3a%2F%2fb.test/%40a-long-user-name":                    "https%3a%2F%2fb.test/%40a-long-user-name",
+		// So are a space and a quote.
+		"/?next=https%3A%2F%2Fci%3Aa%2520b%2522c%40b.test%2F c":         "/?next=https%3A%2F%2F[redacted]%40b.test%2F c",
+		`"/?next=%2Flogin%3Fpassword%3Da%2520b%2527c%26d%3De" "?sig=1"`: `"/?next=%2Flogin%3Fpassword%3D[redacted]%26d%3De" "?sig=[redacted]"`,
+		`{\"u\":\"/x?token=a\",\"v\":\"b\"}`:                            `{\"u\":\"/x?token=[redacted]",\"v\":\"b\"}`,
+		"{&quot;u&quot;:&quot;/x?token=a&quot;,&quot;v&quot;:1}":        "{&quot;u&quot;:&quot;/x?token=[redacted]&quot;,&quot;v&quot;:1}",
+		// Cut before the "@": what can't be a host is a credential.
+		"u=https://ci:t0k… https://b.test:84… https://[::1…":                 "u=https://[redacted]… https://b.test:84… https://[::1…",
+		"u=https://ci:1234567… https%3A%2F%2Fci%3At0k… //x:":                 "u=https://[redacted]… https%3A%2F%2F[redacted]… //x:",
+		"https://ghp_0123456789abcdef… https://www.b.test…":                  "https://[redacted]… https://www.b.test…",
+		"https://ci:t0k@en… https://git@git.te… https://b.test:x/ci:t0k@en…": "https://[redacted]… https://git@git.te… https://[redacted]@en…",
+		"https://a.b." + strings.Repeat("c", 64) + "…":                       "https://[redacted]…",
+		"/x?token[]=abc&user[password]=x&user%5Bpassword%5D=y":               "/x?token[]=[redacted]&user[password]=[redacted]&user%5Bpassword%5D=[redacted]",
+		"/x?Authorization=Basic%20abc&user[name]=z&new_password=1":           "/x?Authorization=[redacted]&user[name]=z&new_password=[redacted]",
 	} {
 		if got := none.clean(in, 1000, false); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
@@ -203,6 +265,40 @@ func TestMaskGrows(t *testing.T) {
 	}
 	if m.Hide("short") {
 		t.Error("a secret of five characters")
+	}
+}
+
+// Secrets can begin with one another, in long chains and with branches. Of
+// those that one begins with, within finds the longest that fits.
+func TestMaskWithin(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	var secrets []string
+	for range 60 {
+		s := "secret"
+		for range r.Intn(200) {
+			if s += string("aaaaaaab"[r.Intn(8)]); r.Intn(3) > 0 {
+				secrets = append(secrets, s)
+			}
+		}
+	}
+	k := newMask(secrets)
+	deepest := 0
+	for j, secret := range k.secrets {
+		deepest = max(deepest, k.depth[j])
+		for range 20 {
+			n, want := r.Intn(len(secret)+2), 0
+			for i, s := range k.secrets {
+				if len(s) <= n && len(s) > len(k.secrets[want]) && strings.HasPrefix(secret, s) {
+					want = i
+				}
+			}
+			if got := k.within(j, n); got != want {
+				t.Fatalf("at most %d bytes of %s: %q, not %q", n, secret, k.secrets[got], k.secrets[want])
+			}
+		}
+	}
+	if deepest < 50 {
+		t.Errorf("no secret begins with more than %d others", deepest)
 	}
 }
 

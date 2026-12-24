@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -792,8 +793,55 @@ func TestParamsHostileURL(t *testing.T) {
 		n++
 	})
 	runtime.ReadMemStats(&after)
-	if took := (after.TotalAlloc - before.TotalAlloc) >> 20; n != maxLeads || took > 100 {
+	if took := (after.TotalAlloc - before.TotalAlloc) >> 20; n != 1<<len(word) || took > 100 {
 		t.Errorf("%d findings, %d MiB", n, took)
+	}
+}
+
+// Go gives no parameters at all when there are more than 10,000.
+func TestManyParameters(t *testing.T) {
+	const tok = "Zq7wR4tYp9sLk2mXv8cA"
+	for _, more := range []int{0, 1, maxParams - 2, maxParams, 20000} {
+		u := "https://a.test/x?redirect=/home&access_token=" + tok + strings.Repeat("&", more)
+		if got := collect(OAuthDetector{}, msg(t, u, "text/html", nil, "")); len(got) != 1 {
+			t.Errorf("%d more: %v", more, names(got))
+		}
+		if got := collect(ParamsDetector{}, msg(t, u, "text/html", nil, "")); len(got) != 1 {
+			t.Errorf("%d more: %v", more, names(got))
+		}
+		m := msg(t, "https://a.test/", "text/html", nil, "")
+		m.ReqHeader.Set("Content-Type", "application/x-www-form-urlencoded")
+		m.ReqBody = []byte("cmd=ls" + strings.Repeat("&f=1", more))
+		if got := collect(ParamsDetector{}, m); len(got) != 1 {
+			t.Errorf("a form with %d more: %v", more, names(got))
+		}
+	}
+	for in, want := range map[string]int{"": 0, "a": 1, "a&b": 2, "&&": 0, strings.Repeat("a=1&", maxParams-1) + "b&c": 2} {
+		if got := parseQuery(in); len(got) != want || got.Has("c") {
+			t.Errorf("%.20q: %d names", in, len(got))
+		}
+	}
+}
+
+// The value of a parameter can be a URL with credentials, which are longer
+// than what is quoted of it, or have a space in them.
+func TestParamsQuoteNoCredentials(t *testing.T) {
+	long := strings.Repeat("Zq7wR4tYp9", 12)
+	for value, want := range map[string]string{
+		"https://dev:" + long + "@dev.example.com/org/_git/repo": "https://[redacted]@dev.example.com/org/_git/repo",
+		"https://" + long + "@git.example.com/x":                 "https://[redacted]@git.example.com/x",
+		"//dev:" + long + "@git.example.com/x":                   "//[redacted]@git.example.com/x",
+		"/login?password=my secret'word\" <x>&x=1":               "/login?password=[redacted]&x=1",
+		"/a/" + long: Truncate("/a/"+long, 80),
+	} {
+		m := msg(t, "https://a.test/go?next="+url.QueryEscape(value), "text/html", nil, "")
+		f := collect(ParamsDetector{}, m)["Parameter Worth Testing: Open redirect"]
+		if f.Scrub(m.Mask()); f.Evidence != "next="+want {
+			t.Errorf("%s\n got %s\nwant next=%s", value, f.Evidence, want)
+		}
+		if !strings.HasPrefix(value, "/a") && (leaks(stored(f), long) || strings.Contains(stored(f), "secret")) {
+			t.Errorf("%s: %s", value, stored(f))
+		}
 	}
 }
 

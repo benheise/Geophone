@@ -145,6 +145,25 @@ func (m *Message) Mask() *Mask {
 	return m.mask
 }
 
+// maxParams is how many parameters of an address or a form are looked at. Go
+// returns none if there are more than 10,000.
+const maxParams = 5000
+
+// parseQuery returns the parameters of a query string or a form.
+func parseQuery(raw string) url.Values {
+	at := -1
+	for range maxParams {
+		i := strings.IndexByte(raw[at+1:], '&')
+		if i < 0 {
+			at = len(raw)
+			break
+		}
+		at += 1 + i
+	}
+	v, _ := url.ParseQuery(raw[:at])
+	return v
+}
+
 // splitQuery returns the name=value pairs of a raw query string.
 func splitQuery(q string) []string {
 	return strings.FieldsFunc(q, func(r rune) bool { return r == '&' || r == ';' })

@@ -61,7 +61,9 @@ applying, so every waiver is revisited.
   values of parameters named like a credential, and user names and passwords
   in URLs. Findings keep the rest of the URL, query string included: a
   credential that no rule knows, in the path or in a parameter with an
-  ordinary name, is in them as it is in ZAP's own session.
+  ordinary name, is in them as it is in ZAP's own session. So is the
+  beginning of a user name and password in an address that a page or a
+  detector cut before the `@`, if it can be taken for the name of a host.
 - **What sites can make the sidecar do** is bounded: findings per site,
   version lookups per site and per hour, time spent scanning one response,
   and the size of script it parses. Only ZAP's Retire.js alerts get KEV and

@@ -172,7 +172,7 @@ type OAuthDetector struct{}
 func (OAuthDetector) Name() string { return "oauth" }
 
 func (d OAuthDetector) Inspect(_ context.Context, m *Message, emit Emit) {
-	q := m.URL.Query()
+	q := parseQuery(m.URL.RawQuery)
 	add := func(name string, risk Risk, key, desc, sol string, cwe int) {
 		f := Base(d.Name(), m, name+":"+key)
 		f.Name = name
@@ -393,19 +393,15 @@ var paramClasses = []struct {
 		regexp.MustCompile(`(?i)^(?:cmd|command|exec|execute|run|shell|ping|eval|code|query_?cmd|process|daemon)$`)},
 }
 
-// maxLeads is how many parameters of one message are reported. Names are told
-// apart by upper and lower case, so there can be thousands.
-const maxLeads = 250
-
 // ParamsDetector lists request parameters whose names suggest a manual test.
 type ParamsDetector struct{}
 
 func (ParamsDetector) Name() string { return "params" }
 
 func (d ParamsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
-	query, form := m.URL.Query(), url.Values{}
+	query, form := parseQuery(m.URL.RawQuery), url.Values{}
 	if strings.HasPrefix(strings.ToLower(m.ReqHeader.Get("Content-Type")), "application/x-www-form-urlencoded") {
-		form, _ = url.ParseQuery(string(m.ReqBody))
+		form = parseQuery(string(m.ReqBody))
 	}
 	all := maps.Clone(form)
 	maps.Copy(all, query)
@@ -416,14 +412,10 @@ func (d ParamsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	if len(path) > maxKey/2 {
 		path = path[:maxKey/2] + shortHash(path)
 	}
-	leads := 0
 	for _, name := range slices.Sorted(maps.Keys(all)) {
 		for _, c := range paramClasses {
 			if !c.re.MatchString(name) {
 				continue
-			}
-			if leads++; leads > maxLeads {
-				return
 			}
 			val := all.Get(name)
 			conf := ConfLow
@@ -436,7 +428,9 @@ func (d ParamsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 			f.Confidence = conf
 			f.Param = name
 			what := "The parameter"
-			f.Evidence = name + "=" + Truncate(val, 80)
+			// It can be a URL with credentials, which are hard to tell when
+			// their end is cut off.
+			f.Evidence = name + "=" + Truncate((*Mask)(nil).clean(val, maxURL, true), 80)
 			if !query.Has(name) {
 				// What people type into forms is not copied: the message in
 				// ZAP has it, and a code can be one that signs them in.

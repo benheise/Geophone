@@ -44,37 +44,56 @@ func isCredential(name string) bool {
 // URL parameters carry that is one by the parameter's name. A nil Mask knows
 // no secrets.
 type Mask struct {
-	secrets []string        // as same leaves them, in order
-	shorter []int           // the longest other secret that each begins with, or -1
+	secrets []string        // as plain leaves them, in order; the first is ""
+	shorter []int           // the longest other secret that each begins with
 	heads   map[string]bool // the first minSecret bytes of each
+
+	// depth is how many others each begins with, and jump one of those,
+	// chosen so that within gets to any of them in few steps.
+	depth, jump []int
 
 	url, cleaned string // see cleanURL
 }
 
 func newMask(secrets []string) *Mask {
-	k := &Mask{heads: map[string]bool{}}
+	k := &Mask{heads: map[string]bool{}, secrets: []string{""}}
 	for _, s := range secrets {
-		if s = same(decode(s).text); len(s) >= minSecret {
+		if s = decode(s).plain(false).text; len(s) >= minSecret {
 			k.secrets = append(k.secrets, s)
 			k.heads[s[:minSecret]] = true
 		}
 	}
 	slices.Sort(k.secrets)
 	k.secrets = slices.Compact(k.secrets)
-	var open []int
-	for i, s := range k.secrets {
-		for len(open) > 0 && !strings.HasPrefix(s, k.secrets[open[len(open)-1]]) {
-			open = open[:len(open)-1]
+	k.shorter, k.depth, k.jump = make([]int, len(k.secrets)), make([]int, len(k.secrets)), make([]int, len(k.secrets))
+	for i := 1; i < len(k.secrets); i++ {
+		// All that it begins with are the one before it, or among the shorter
+		// ones of that.
+		j := i - 1
+		for !strings.HasPrefix(k.secrets[i], k.secrets[j]) {
+			j = k.shorter[j]
 		}
-		k.shorter = append(k.shorter, append([]int{-1}, open...)[len(open)])
-		open = append(open, i)
+		k.shorter[i], k.depth[i], k.jump[i] = j, k.depth[j]+1, j
+		// Two jumps of the same length are followed by one of twice that.
+		if a, b := k.jump[j], k.jump[k.jump[j]]; k.depth[j]-k.depth[a] == k.depth[a]-k.depth[b] {
+			k.jump[i] = b
+		}
 	}
 	return k
 }
 
-// same returns a decoded text with a "+" for each space: in a query string,
-// both mean a space, and a "+" of the secret itself can end up as either.
-func same(s string) string { return strings.ReplaceAll(s, " ", "+") }
+// within returns secret j or the longest of its shorter ones that has at most
+// n bytes.
+func (k *Mask) within(j, n int) int {
+	for len(k.secrets[j]) > n {
+		if to := k.jump[j]; len(k.secrets[to]) > n {
+			j = to
+		} else {
+			j = k.shorter[j]
+		}
+	}
+	return j
+}
 
 // span is a part of a text, from one byte up to another.
 type span struct{ from, to int }
@@ -94,13 +113,14 @@ func (k *Mask) clean(s string, limit int, isURL bool) string {
 		s = s[:n]
 	}
 	var hide []span
-	named(s, isURL, func(p span) { hide = append(hide, p) })
+	decoded{text: s}.named(isURL, cut, func(p span) { hide = append(hide, p) })
 	d := decode(s)
 	if d.at != nil {
-		named(d.text, isURL, func(p span) { hide = append(hide, d.raw(p)) })
+		d.named(isURL, cut, func(p span) { hide = append(hide, d.raw(p)) })
 	}
 	if k != nil {
-		k.find(same(d.text), cut, func(p span) { hide = append(hide, d.raw(p)) })
+		d = d.plain(cut)
+		k.find(d.text, cut, func(p span) { hide = append(hide, d.raw(p)) })
 	}
 	s = CleanText(replace(s, hide))
 	if cut && len(s) <= limit {
@@ -140,11 +160,11 @@ func replace(s string, hide []span) string {
 	return b.String() + s[end:]
 }
 
-// find calls found with the places of secrets in a text that decode and same
-// have prepared: of whole ones, and of the beginning of one that was cut,
-// before a cut mark or, if the text itself was cut, at its end.
+// find calls found with the places of secrets in a text that plain has
+// prepared: of whole ones, and of the beginning of one that was cut, before a
+// cut mark or, if the text itself was cut, at its end.
 func (k *Mask) find(text string, cut bool, found func(span)) {
-	if len(k.secrets) == 0 {
+	if len(k.heads) == 0 {
 		return
 	}
 	var marks []int // where the text has cut marks
@@ -165,19 +185,10 @@ func (k *Mask) find(text string, cut bool, found func(span)) {
 		// are among the shorter ones of the one before.
 		rest := text[i:]
 		next := sort.Search(len(k.secrets), func(j int) bool { return k.secrets[j] > rest })
-		begins, end := 0, 0
+		begins := common(k.secrets[next-1], rest)
+		end := len(k.secrets[k.within(next-1, begins)])
 		if next < len(k.secrets) {
-			begins = common(k.secrets[next], rest)
-		}
-		if j := next - 1; j >= 0 {
-			n := common(k.secrets[j], rest)
-			for j >= 0 && len(k.secrets[j]) > n {
-				j = k.shorter[j]
-			}
-			if j >= 0 {
-				end = len(k.secrets[j])
-			}
-			begins = max(begins, n)
+			begins = max(begins, common(k.secrets[next], rest))
 		}
 		if begins < minSecret {
 			continue
@@ -206,8 +217,9 @@ func common(a, b string) int {
 	return n
 }
 
-// halfEscape matches the beginning of an escape that was cut.
-var halfEscape = regexp.MustCompile(`^(?:%(?:[0-9A-Fa-f]|u[0-9A-Fa-f]{0,3})?|\\+(?:u[0-9A-Fa-f]{0,3}|u\{[0-9A-Fa-f]{0,6}|x[0-9A-Fa-f]?)?|&#?\w{0,7})?$`)
+// halfEscape matches the beginning of an escape that was cut, as plain leaves
+// it.
+var halfEscape = regexp.MustCompile(`^(?:%(?:[0-9A-Fa-f]|u[0-9A-Fa-f]{0,3})?|\\+|u[0-9A-Fa-f]{0,3}|u\{[0-9A-Fa-f]{0,6}|x[0-9A-Fa-f]?|&#?\w{0,7})?$`)
 
 // cutShort returns where a secret ends that text begins with n bytes of, if
 // it was cut there in the middle of an escape, or the text ends there, and
@@ -224,36 +236,118 @@ func cutShort(text string, n int, cut bool) int {
 
 // named calls found with the places in a text of the values that are
 // credentials by the name of the URL parameter that carries them, and of the
-// user names and passwords in URLs.
-func named(s string, isURL bool, found func(span)) {
-	if !strings.ContainsAny(s, "=@") {
+// user names and passwords in URLs. cut says that there was more of the text.
+func (d decoded) named(isURL, cut bool, found func(span)) {
+	if !strings.ContainsAny(d.text, "=@") && !strings.Contains(d.text, "//") {
 		return
 	}
-	for at := 0; at < len(s); {
-		end := len(s)
+	for at := 0; at < len(d.text); {
+		end, cut := len(d.text), cut
 		if !isURL {
-			if i := strings.IndexAny(s[at:], " \t\r\n\"'`<>"+cutMark); i >= 0 {
-				end = at + i
+			if end = d.urlEnd(at); end < len(d.text) {
+				cut = strings.HasPrefix(d.text[end:], cutMark)
 			}
 		}
-		namedIn(s[at:end], func(p span) { found(span{at + p.from, at + p.to}) })
+		d.users(at, end, cut, found)
+		byName(d.text[at:end], func(p span) { found(span{at + p.from, at + p.to}) })
 		at = end + 1
 	}
 }
 
-// namedIn is named for one URL.
-func namedIn(u string, found func(span)) {
-	// A URL can be the value of a parameter in another one.
-	for at := 0; ; {
-		i := strings.Index(u[at:], "://")
+// urlEnd returns where a URL ends that begins at from: before a space or a
+// quote, unless that is percent-encoded and so part of the URL.
+func (d decoded) urlEnd(from int) int {
+	for {
+		i := strings.IndexAny(d.text[from:], " \t\r\n\"'`<>"+cutMark)
 		if i < 0 {
-			break
+			return len(d.text)
 		}
-		at += i + 3
-		if n := userInfo(u[at:]); n > 0 {
-			found(span{at, at + n})
+		if from += i; d.at == nil || d.original[d.at[from]] != '%' {
+			return from
+		}
+		from++
+	}
+}
+
+// users calls found with the places of user names and passwords in a URL that
+// stands in the text, and in those that are the values of its parameters.
+func (d decoded) users(from, to int, cut bool, found func(span)) {
+	for at := from; ; {
+		i := strings.Index(d.text[at:to], "//")
+		if i < 0 {
+			return
+		}
+		at += i + 2
+		if before := at - 3; before >= from && inPath(d.text[before]) {
+			continue // a//b
+		}
+		if end := d.userInfo(at, to, cut); end > at {
+			found(span{at, end})
 		}
 	}
+}
+
+// inPath reports whether a "//" after this character is part of a path.
+func inPath(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c|0x20 && c|0x20 <= 'z' || strings.IndexByte("_.~%/-", c) >= 0
+}
+
+// minUserToken is the length from which a user name without a password is
+// taken for a token.
+const minUserToken = 16
+
+// userInfo returns where the user name and password end that a URL can have
+// after its "//", which is at from, or from if it has none.
+func (d decoded) userInfo(from, to int, cut bool) int {
+	// A "/", "?" or "#" ends the host. One in a password is escaped once more
+	// than those of the URL are, so that it is longer in the original.
+	end := from
+	for ; end < to; end++ {
+		if n := d.width(end); strings.IndexByte("/?#", d.text[end]) >= 0 && (n == 1 || n == d.width(from-1)) {
+			break
+		}
+	}
+	host := d.text[from:end]
+	cut = cut && end == to
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		switch {
+		case i < minUserToken && !strings.Contains(host[:i], ":"):
+			return from // git@
+		case cut:
+			return to // what follows can be the host, or more of a password
+		}
+		return from + i
+	}
+	if strings.HasPrefix(host, "[") {
+		return from // an IPv6 address
+	}
+	name, port, _ := strings.Cut(host, ":")
+	if strings.Trim(port, "0123456789") != "" {
+		// No port looks like that: a password with a "/" that isn't escaped.
+		if i := strings.IndexByte(d.text[from:to], '@'); i >= 0 {
+			return from + i
+		}
+	} else if len(port) <= 5 && maybeHost(name) {
+		return from
+	}
+	if cut {
+		return to
+	}
+	return from
+}
+
+// maybeHost reports whether what a cut URL has after its "//" can be the name
+// of a host, and not the beginning of a token.
+func maybeHost(name string) bool {
+	if !strings.Contains(name, ".") {
+		return len(name) < minUserToken
+	}
+	return !slices.ContainsFunc(strings.Split(name, "."), func(label string) bool { return len(label) > 63 })
+}
+
+// byName calls found with the places of the values in a URL that are
+// credentials by the name of the parameter.
+func byName(u string, found func(span)) {
 	var codes []span
 	callback := false
 	path := true // up to the first "?" or "#"
@@ -298,45 +392,56 @@ func namedIn(u string, found func(span)) {
 	}
 }
 
-// minUserToken is the length from which a user name without a password is
-// taken for a token.
-const minUserToken = 16
-
-// userInfo returns the length of the user name and password that what follows
-// a URL's "://" begins with, or 0.
-func userInfo(s string) int {
-	host := s
-	if i := strings.IndexAny(s, "/?#"); i >= 0 {
-		host = s[:i]
-	}
-	if i := strings.LastIndexByte(host, '@'); i >= 0 {
-		if i < minUserToken && !strings.Contains(host[:i], ":") {
-			return 0 // git@
-		}
-		return i
-	}
-	// In a decoded text, the password can hold a "/" that was escaped: what
-	// stands in the port's place is no number then.
-	if _, port, ok := strings.Cut(host, ":"); ok && host[0] != '[' && strings.Trim(port, "0123456789") != "" {
-		return max(0, strings.IndexByte(s, '@'))
-	}
-	return 0
-}
-
 // decoded is a text with its escapes resolved.
 type decoded struct {
-	text string
+	text, original string
 	// at is where each byte of text begins in the original, and then the
 	// original's length. nil: both are the same.
 	at []int
+	// ends is where each byte ends there, if some of the original was left
+	// out of the text (plain).
+	ends []int
 }
 
 // raw returns the part of the original that a part of the text was made from.
 func (d decoded) raw(p span) span {
-	if d.at == nil {
+	switch {
+	case d.at == nil:
 		return p
+	case d.ends != nil:
+		return span{d.at[p.from], d.ends[p.to-1]}
 	}
 	return span{d.at[p.from], d.at[p.to]}
+}
+
+// width returns how long byte i of the text is in the original.
+func (d decoded) width(i int) int {
+	p := d.raw(span{i, i + 1})
+	return p.to - p.from
+}
+
+// plain returns the text as it is compared with secrets. It has a "+" for
+// each space: in a query string, both mean a space, and a "+" of the secret
+// itself can end up as either. And it has no backslashes, because how many
+// there are depends on how often a text was quoted, but for those of an escape
+// that was cut. cut says that the text itself was.
+func (d decoded) plain(cut bool) decoded {
+	d.text = strings.ReplaceAll(d.text, " ", "+")
+	if strings.IndexByte(d.text, '\\') < 0 {
+		return d
+	}
+	n := len(d.text)
+	b, at, ends := make([]byte, n), make([]int, n), make([]int, n)
+	for i := n - 1; i >= 0; i-- {
+		if d.text[i] != '\\' {
+			cut = strings.HasPrefix(d.text[i:], cutMark)
+		} else if !cut {
+			continue
+		}
+		n--
+		b[n], at[n], ends[n] = d.text[i], d.at[i], d.at[i+1]
+	}
+	return decoded{text: string(b[n:]), at: at[n:], ends: ends[n:]}
 }
 
 // decode resolves percent-encoding and the escapes of JavaScript and HTML,
@@ -358,7 +463,7 @@ func decode(s string) decoded {
 			at = at[:len(b)]
 		}
 	}
-	return decoded{string(b), append(at, len(s))}
+	return decoded{text: string(b), original: s, at: append(at, len(s))}
 }
 
 // escape returns the length of the escape that b ends with, or 0, and the
