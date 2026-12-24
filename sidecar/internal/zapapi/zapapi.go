@@ -192,7 +192,7 @@ func (c *Client) once(ctx context.Context, method, path string, form url.Values,
 	if resp.ContentLength > c.maxResp {
 		return nil, ErrTooLarge
 	}
-	b, err := readJSON(resp.Body, c.maxResp, maxString)
+	b, err := readJSON(resp.Body, resp.ContentLength, c.maxResp, maxString)
 	if err != nil {
 		return nil, err
 	}

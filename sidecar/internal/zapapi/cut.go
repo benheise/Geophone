@@ -9,18 +9,23 @@ import (
 // chunks are the buffers answers are read through.
 var chunks = sync.Pool{New: func() any { b := make([]byte, 64<<10); return &b }}
 
+// maxAhead is how much memory is set aside for a document before it is read.
+// The usual ones fit; of longer ones, much is cut.
+const maxAhead = 4 << 20
+
 // readJSON reads a JSON document of at most limit bytes and returns it with
 // every string cut after maxString characters (0: not cut). An escape
-// sequence counts as one character and is never split.
+// sequence counts as one character and is never split. size is the length the
+// document was announced with (negative: none was).
 //
 // A recorded message is one JSON document that holds the whole request and
 // response body as strings, up to a hundred megabytes, of which the detectors
 // read the first few. Cutting them on the way in means the rest is never held
 // in memory or parsed.
-func readJSON(r io.Reader, limit int64, maxString int) ([]byte, error) {
+func readJSON(r io.Reader, size, limit int64, maxString int) ([]byte, error) {
 	buf := chunks.Get().(*[]byte)
 	defer chunks.Put(buf)
-	c := cutter{max: maxString}
+	c := cutter{max: maxString, out: make([]byte, 0, min(max(size, 0), maxAhead))}
 	var n int64
 	for {
 		m, err := r.Read(*buf)

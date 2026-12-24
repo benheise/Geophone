@@ -45,7 +45,7 @@ func TestReadJSONCutsStrings(t *testing.T) {
 		}
 		wantJSON, _ := json.Marshal(cutValue(want, size))
 		for name, r := range map[string]io.Reader{"whole": strings.NewReader(doc), "byte by byte": iotest.OneByteReader(strings.NewReader(doc))} {
-			b, err := readJSON(r, 1<<20, size)
+			b, err := readJSON(r, -1, 1<<20, size)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -58,17 +58,28 @@ func TestReadJSONCutsStrings(t *testing.T) {
 			}
 		}
 	}
-	if b, err := readJSON(strings.NewReader(doc), 1<<20, 0); err != nil || string(b) != doc {
+	if b, err := readJSON(strings.NewReader(doc), int64(len(doc)), 1<<20, 0); err != nil || string(b) != doc {
 		t.Errorf("without a cut: %s %v", b, err)
 	}
-	if _, err := readJSON(strings.NewReader(doc), int64(len(doc)-1), 5); !errors.Is(err, ErrTooLarge) {
+	if _, err := readJSON(strings.NewReader(doc), -1, int64(len(doc)-1), 5); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("over the limit: %v", err)
 	}
-	if _, err := readJSON(strings.NewReader(doc), int64(len(doc)), 5); err != nil {
+	if _, err := readJSON(strings.NewReader(doc), -1, int64(len(doc)), 5); err != nil {
 		t.Errorf("at the limit: %v", err)
 	}
-	if _, err := readJSON(iotest.TimeoutReader(strings.NewReader(doc)), 1<<20, 5); err == nil {
+	if _, err := readJSON(iotest.TimeoutReader(strings.NewReader(doc)), -1, 1<<20, 5); err == nil {
 		t.Error("a read error was lost")
+	}
+	// The announced length sets the memory aside, as far as it is believable.
+	long := `{"a":"` + strings.Repeat("x", 1<<20) + `"}`
+	for _, tc := range []struct {
+		size int64
+		most int
+	}{{int64(len(long)), len(long)}, {1 << 40, maxAhead}, {3, 2 * len(long)}} {
+		b, err := readJSON(strings.NewReader(long), tc.size, 1<<30, 1<<20)
+		if err != nil || string(b) != long || cap(b) > tc.most {
+			t.Errorf("announced with %d bytes: %d bytes in a buffer of %d, %v", tc.size, len(b), cap(b), err)
+		}
 	}
 }
 
@@ -82,7 +93,7 @@ func FuzzReadJSON(f *testing.F) {
 		if size < 1 || size > 1000 || !json.Valid([]byte(doc)) {
 			return
 		}
-		b, err := readJSON(iotest.HalfReader(strings.NewReader(doc)), 1<<30, size)
+		b, err := readJSON(iotest.HalfReader(strings.NewReader(doc)), -1, 1<<30, size)
 		if err != nil {
 			t.Fatal(err)
 		}

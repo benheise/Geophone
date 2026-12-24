@@ -16,6 +16,7 @@ import (
 	"log"
 	"maps"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -40,7 +41,7 @@ type fakeZAP struct {
 	share string
 
 	mu      sync.Mutex
-	away    bool // requests get no answer
+	away    bool // connections and requests get no answer
 	missed  int  // how many did not
 	session string
 	msgs    map[int]string // ID -> HAR entry, or "!code" for an error
@@ -76,12 +77,38 @@ func newFakeZAP(t *testing.T) *fakeZAP {
 	z := &fakeZAP{share: t.TempDir(), refuse: map[string]int{}, asked: map[string]int{}, clock: time.Date(2026, 12, 24, 1, 0, 0, 0, time.UTC)}
 	z.newSession("/s/w52")
 	z.srv = httptest.NewUnstartedServer(http.HandlerFunc(z.serve))
+	z.srv.Listener = door{z.srv.Listener, z}
 	z.srv.TLS = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
 	z.srv.StartTLS()
 	t.Cleanup(z.srv.Close)
 	os.WriteFile(filepath.Join(z.share, "api-key"), []byte("k1\n"), 0o600)
 	os.WriteFile(filepath.Join(z.share, "zap-root-ca.crt"), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0o644)
 	return z
+}
+
+// door lets nobody in while ZAP is away. If ZAP hung up only when a request
+// has arrived, Go's HTTP client could send the request again and again, on a
+// new connection each time, until ZAP is back, and the sidecar would see none
+// of it.
+type door struct {
+	net.Listener
+	z *fakeZAP
+}
+
+func (d door) Accept() (net.Conn, error) {
+	for {
+		c, err := d.Listener.Accept()
+		closed := false
+		d.z.do(func() {
+			if closed = err == nil && d.z.away; closed {
+				d.z.missed++
+			}
+		})
+		if !closed {
+			return c, err
+		}
+		c.Close()
+	}
 }
 
 // do changes the fake while it is serving.
