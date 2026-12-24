@@ -58,7 +58,7 @@ type Client struct {
 	maxResp int64
 
 	// MaxString cuts each string of a fetched message (its body is one)
-	// after this many characters. 0: not cut.
+	// after this many characters, and its lists (keep). 0: strings are not cut.
 	MaxString int
 
 	mu   sync.Mutex
@@ -140,19 +140,18 @@ func (c *Client) client() (*http.Client, string, error) {
 	return h, k, nil
 }
 
-// do sends a request and returns ZAP's answer, with its strings cut after
-// maxString characters. When it fails in a way a new key or CA explains, and
-// the launcher has written one, it is sent once more. ZAP does not say that a
-// key is wrong: it closes the connection.
-func (c *Client) do(ctx context.Context, method, path string, form url.Values, maxString int) ([]byte, error) {
-	b, err := c.once(ctx, method, path, form, maxString)
+// do sends a request and returns what k says of ZAP's answer. When it fails in
+// a way a new key or CA explains, and the launcher has written one, it is sent
+// once more. ZAP does not say that a key is wrong: it closes the connection.
+func (c *Client) do(ctx context.Context, method, path string, form url.Values, k keep) ([]byte, error) {
+	b, err := c.once(ctx, method, path, form, k)
 	if err == nil || ctx.Err() != nil {
 		return b, err
 	}
 	var ae *APIError
 	if refused := errors.As(err, &ae) && (ae.Code == "bad_api_key" || ae.Code == "HTTP 401" || ae.Code == "HTTP 403"); refused || !Answered(err) {
 		if c.reload() {
-			return c.once(ctx, method, path, form, maxString)
+			return c.once(ctx, method, path, form, k)
 		}
 	}
 	return b, err
@@ -183,7 +182,7 @@ func (c *Client) send(ctx context.Context, method, path string, form url.Values)
 	return h.Do(req)
 }
 
-func (c *Client) once(ctx context.Context, method, path string, form url.Values, maxString int) ([]byte, error) {
+func (c *Client) once(ctx context.Context, method, path string, form url.Values, k keep) ([]byte, error) {
 	resp, err := c.send(ctx, method, path, form)
 	if err != nil {
 		return nil, err
@@ -192,7 +191,7 @@ func (c *Client) once(ctx context.Context, method, path string, form url.Values,
 	if resp.ContentLength > c.maxResp {
 		return nil, ErrTooLarge
 	}
-	b, err := readJSON(resp.Body, resp.ContentLength, c.maxResp, maxString)
+	b, err := readJSON(resp.Body, resp.ContentLength, c.maxResp, k)
 	if err != nil {
 		return nil, err
 	}
@@ -219,7 +218,7 @@ func answer(path string, status int, b []byte) error {
 func (c *Client) view(ctx context.Context, path string, q url.Values, out any) error {
 	// Nothing the sidecar reads through a view is this long; an alert's text
 	// can quote a page.
-	b, err := c.do(ctx, http.MethodGet, path, q, 1<<20)
+	b, err := c.do(ctx, http.MethodGet, path, q, keep{chars: 1 << 20})
 	if err != nil {
 		return err
 	}
@@ -273,6 +272,10 @@ func (c *Client) LastVisibleID(ctx context.Context) (int, error) {
 
 const messageHAR = "/OTHER/core/other/messageHar/"
 
+// maxItems is how many elements of a list in a message are kept: headers,
+// and parameters of an address or a form.
+const maxItems = 5000
+
 // Exists reports whether ZAP has a message with this ID.
 func (c *Client) Exists(ctx context.Context, id int) (bool, error) {
 	_, err := c.beginning(ctx, id)
@@ -318,7 +321,7 @@ func (c *Client) beginning(ctx context.Context, id int) ([]byte, error) {
 
 // MessageHAR fetches one message as a HAR entry.
 func (c *Client) MessageHAR(ctx context.Context, id int) (*har.Entry, error) {
-	b, err := c.do(ctx, http.MethodGet, messageHAR, url.Values{"id": {strconv.Itoa(id)}}, c.MaxString)
+	b, err := c.do(ctx, http.MethodGet, messageHAR, url.Values{"id": {strconv.Itoa(id)}}, keep{c.MaxString, maxItems})
 	if err != nil {
 		return nil, err
 	}
@@ -382,7 +385,7 @@ func (c *Client) AddAlert(ctx context.Context, a NewAlert) (string, error) {
 		"cweId":        {strconv.Itoa(a.CWE)},
 		"wascId":       {strconv.Itoa(a.WASC)},
 	}
-	b, err := c.do(ctx, http.MethodPost, "/JSON/alert/action/addAlert/", f, 0)
+	b, err := c.do(ctx, http.MethodPost, "/JSON/alert/action/addAlert/", f, keep{})
 	if err != nil {
 		return "", err
 	}
