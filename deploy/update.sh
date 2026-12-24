@@ -524,7 +524,7 @@ switch_to() { # new pair, blame (1, 0 or rollback)
 # made. None is deleted: after a loss, the newest has the wrong root CA.
 saved=""     # the copy of those in use now
 unsaved=""   # set if there should be one, and is none
-damaged=""   # the files in the volume that ZAP won't start with again, or not with the same root CA
+damaged=""   # the files in the volume, or gone from it, without which ZAP won't start again, or not with the same root CA
 
 # The container reads what the whole internet sends it, so a file in its volume
 # can be anything. As a stream that is cut off, it leaves its name, its size and
@@ -574,7 +574,7 @@ no_copy() { # why
   err "warning: no copy of the root CA and the API key in $DIR/backup: $1"
 }
 copy_keys() { # in a run that changes nothing, only see whether they can be copied
-  local from=zap f text now pem="" key=""
+  local from=zap f text now pem="" key="" bad=""
   saved="" unsaved="" damaged=""
   docker inspect zap >/dev/null 2>&1 || from="$from-replaced"   # by install.sh, during a takeover
   docker inspect "$from" >/dev/null 2>&1 || return 0
@@ -603,18 +603,18 @@ copy_keys() { # in a run that changes nothing, only see whether they can be copi
       if [ -z "$now" ] && [ -n "$(root_ca)" ]; then no_copy "docker cp finds none in ZAP's volume, although ZAP has one"; return 0; fi
       damaged=$f
       err "warning: the file $f is gone from ZAP's volume. ZAP makes a new root CA when it starts again, unless \"$DIR/update.sh --restore\" puts a copy back"
-      return 0
+      continue   # to the API key: that one can be damaged, too
     fi
     # Where the root CA itself doesn't say, the certificate that ZAP started with does
     if ! is_whole "$f" "$text" ||
        { [ "$f" != api-key ] && [ -z "$sure" ] && [ -n "$now" ] && [ "$now" != "$(fingerprint <<<"$text")" ]; }; then
-      damaged="${damaged:+$damaged and }$f"
+      damaged="${damaged:+$damaged and }$f" bad="${bad:+$bad and }$f"
     elif [ "$f" = api-key ]; then key=$text; else pem=$text; fi
   done
   [[ "$damaged" != ca/* ]] || key=""   # that alone is not worth a copy, a root CA is
   if [ -n "$changes" ] && [ -n "$pem$key" ]; then store "$pem" "$key"; fi   # "": both are the user's own
-  [ -z "$damaged" ] ||
-    err "warning: ZAP's volume has a damaged $damaged, and ZAP won't start again with that. \"$DIR/update.sh --restore\" can put an older copy back"
+  [ -z "$bad" ] ||
+    err "warning: ZAP's volume has a damaged $bad, and ZAP won't start again with that. \"$DIR/update.sh --restore\" can put an older copy back"
 }
 store() { # texts of a root CA and an API key; one may be empty
   local new=backup/.new ca known d what="the root CA and the API key"
@@ -801,7 +801,8 @@ if [ "$mode" = --restore ]; then
     [ "$name" = backup/ ] || exit 1
     exit 0
   fi
-  [ -n "$cur$pending" ] || { err "nothing is installed here yet"; exit 1; }
+  # .state can be lost with the keys. Then the containers say what runs here
+  [ -n "$cur$pending" ] || docker inspect zap >/dev/null 2>&1 || { err "nothing is installed here yet"; exit 1; }
   what="the root CA and the API key" them=them
   has "$name" api-key || what="the root CA" them=it
   [ -e "$name/ca/zap-root-ca.pem" ] || what="the API key" them=it

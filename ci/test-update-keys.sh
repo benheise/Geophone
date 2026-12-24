@@ -181,12 +181,17 @@ cp -R "$B/$new" "$B/2026-01-07-000000"; echo x >"$B/2026-01-07-000000/api-key"; 
                   expect "once" 1 "a damaged api-key, and" c; copies_are 7 "it has one"; later 8
                   expect "a copy of the root CA with an API key that is damaged, too" 0 "^2026-01-07-000000   root CA .* \(its API key is damaged\)$" c --restore; says "^2026-01-08-000000   root CA .*, in use now$"
                   expect "comes back, with a new API key" 0 "^putting the root CA of 2026-01-07-000000 back$" c --restore 2026-01-07-000000; says "^ZAP gets a new API key"; says "^the proxy works with it$"
-[ "$(cat "$V/ca/zap-root-ca.pem")" = "$whole" ] || fail "the root CA isn't back"; grep -qE '^[0-9a-f]{64}$' "$V/api-key" || fail "ZAP has no new API key"; key=$(cat "$V/api-key")
+[ "$(cat "$V/ca/zap-root-ca.pem")" = "$whole" ] || fail "the root CA isn't back"; grep -qE '^[0-9a-f]{64}$' "$V/api-key" || fail "ZAP has no new API key"
+rm -r "$V/ca"; : >"$V/api-key"
+                  expect "a root CA that is gone, next to a damaged API key" 1 "ca/zap-root-ca.pem is gone from ZAP's volume" c; says "a damaged api-key, and"
+                  expect "that copy helps with both, too" 0 "^the proxy works with it$" c --restore 2026-01-07-000000; says "^ZAP gets a new API key"; key=$(cat "$V/api-key")
                   expect "both have a copy after that" 0 "copied the root CA and the API key" c; later 9
                   expect "without an API key in the copy, a good one stays" 0 "^the proxy works with it$" c --restore 2026-01-08-000000; silent "new API key"; [ "$(cat "$V/api-key")" = "$key" ] || fail "it doesn't"
 rm -r "$B/2026-01-07-000000/ca" "$B"/2026-01-0[89]-000000; cp "$B/$new/api-key" "$B/2026-01-07-000000/"; echo x >"$V/ca/zap-root-ca.pem"
                   expect "an API key alone doesn't help a damaged root CA" 1 "needs a root CA, too, and that copy has none; nothing changed" c --restore 2026-01-07-000000; didnt "restart zap zap-sidecar" "nothing is restarted"
                   expect "both do" 0 "the proxy works with them" c --restore "$new"; rm -r "$B/2026-01-07-000000"; copies_are 5 "as before"
+cp "$t/dir/.state" "$t/state"; : >"$t/dir/.state"; echo x >"$V/ca/zap-root-ca.pem"
+                  expect "and also if the same power cut has emptied .state" 0 "the proxy works with them" c --restore "$new"; same "$B/$new" "$V" "it doesn't"; mv "$t/state" "$t/dir/.state"
 
 # ---- where the user has files of his own, and first starts ----
 rm -r "$V/api-key" "$V/ca" "$B"; echo "$whole" >"$t/own-ca"; docker restart zap; printf '%s\n' ZAP_CA_FILE=/own.pem ZAP_API_KEY_FILE=/key >"$t/env"; : >"$t/notified"
