@@ -737,7 +737,7 @@ if [ "$mode" = --restore ]; then
   err "the proxy doesn't work with them: $why"
   if [ -n "$saved" ]; then
     use_keys "$saved"
-    err "the ones from before are back: ${why:-healthy, pages load}"
+    err "putting the ones from before back: ${why:-done, and the proxy works}"
   fi
   exit 1
 fi
