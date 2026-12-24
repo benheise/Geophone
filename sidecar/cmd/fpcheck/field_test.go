@@ -73,6 +73,49 @@ func TestScanHAR(t *testing.T) {
 	}
 }
 
+// TestScanHARSaysWhere checks the list by which the field test tells a
+// detection on the site from one that it caused itself or that a third party
+// made: address, status and kinds of rule.
+func TestScanHARSaysWhere(t *testing.T) {
+	db, err := detect.ParseTechDB(strings.NewReader(`{"_meta": {}, "technologies": [
+	 {"id": "box", "name": "Box", "category": "VPN", "basis": "docs",
+	  "rules": [{"in": "url", "match": "/remote/login"}, {"in": "header", "key": "server", "match": "^boxd(?:/(?P<v>[\\d.]+))?"}]}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := func(url string, status int, server string) any {
+		e := harEntry(url, server, "text/html", "")
+		e["response"].(map[string]any)["status"] = status
+		return e
+	}
+	b, _ := json.Marshal(map[string]any{"log": map[string]any{"entries": []any{
+		entry("https://vpn.test/", 200, "boxd/7"),
+		entry("https://vpn.test/a", 200, "boxd/7"),
+		entry("https://vpn.test/remote/login", 200, "boxd/7"),
+		entry("https://vpn.test/remote/login?x=1", 302, ""),
+		entry("https://vpn.test/remote/login", 404, "boxd"),
+		entry("https://cdn.other.test/x", 200, "boxd/7"),
+	}}})
+	rep, err := scanHAR(db, bytes.NewReader(b))
+	if err != nil || len(rep.Detections) != 1 {
+		t.Fatalf("%+v, %v", rep, err)
+	}
+	d := rep.Detections[0]
+	want := []harHit{
+		{URL: "https://vpn.test/", Status: 200, In: []string{"header"}, Via: "server: boxd/7", Version: "7", Hits: 2},
+		{URL: "https://vpn.test/remote/login", Status: 200, In: []string{"url", "header"}, Via: "server: boxd/7", Version: "7", Hits: 1},
+		{URL: "https://vpn.test/remote/login?x=1", Status: 302, In: []string{"url"}, Via: "URL", Hits: 1},
+		{URL: "https://vpn.test/remote/login", Status: 404, In: []string{"header"}, Via: "server: boxd", Hits: 1},
+		{URL: "https://cdn.other.test/x", Status: 200, In: []string{"header"}, Via: "server: boxd/7", Version: "7", Hits: 1},
+	}
+	if d.Hits != 6 || !reflect.DeepEqual(d.At, want) {
+		t.Errorf("hits %d, at:", d.Hits)
+		for _, h := range d.At {
+			t.Errorf("  %+v", h)
+		}
+	}
+}
+
 func TestFieldPlan(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "db.json")
 	if err := os.WriteFile(p, []byte(testDB), 0o644); err != nil {

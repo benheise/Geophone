@@ -2,11 +2,14 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
+	"cmp"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -44,11 +47,14 @@ func writeCase(dir, name string, c *detect.CorpusCase) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(c, "", " ")
-	if err != nil {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // for people to read
+	enc.SetIndent("", " ")
+	if err := enc.Encode(c); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, name+".json"), append(b, '\n'), 0o644)
+	return os.WriteFile(filepath.Join(dir, name+".json"), b.Bytes(), 0o644)
 }
 
 // ------------------------------------------------------------------ npm ---
@@ -61,6 +67,29 @@ type Probe struct {
 	Package  string   `json:"package"`
 	Files    []string `json:"files"`
 	Versions []string `json:"versions,omitempty"`
+	// Shows is for a file that names another version than its package's, as
+	// a banner a release behind does: package version -> what the file says.
+	Shows map[string]string `json:"shows,omitempty"`
+	// NoVersion is for files that don't say which version they are: only the
+	// technology is expected.
+	NoVersion bool `json:"no_version,omitempty"`
+}
+
+// maxBody is as much of a body as the sidecar takes (SIDECAR_MAX_BODY_MB).
+const maxBody = 4 << 20
+
+func loadProbes(p string) ([]Probe, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	var probes []Probe
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&probes); err != nil {
+		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	return probes, nil
 }
 
 type packument struct {
@@ -126,9 +155,10 @@ func fetchFiles(tarball string, want map[string]bool) (map[string][]byte, error)
 	return out, nil
 }
 
-// excerpt keeps the start of a file and the text around each version
-// occurrence, enough for the rules to match again in the corpus test.
-func excerpt(body, version string) string {
+// excerpt keeps the start of a file and the text around each occurrence of
+// what (its version, or the text that a rule matched), enough for the rules to
+// match again in the corpus test.
+func excerpt(body, what string) string {
 	const head, around = 1500, 400
 	if len(body) <= head+2*around {
 		return body
@@ -137,7 +167,7 @@ func excerpt(body, version string) string {
 	for i := 0; i < head && i < len(body); i++ {
 		keep[i] = true
 	}
-	for _, loc := range regexp.MustCompile(regexp.QuoteMeta(version)).FindAllStringIndex(body, 20) {
+	for _, loc := range regexp.MustCompile(regexp.QuoteMeta(what)).FindAllStringIndex(body, 20) {
 		for i := max(0, loc[0]-around); i < min(len(body), loc[1]+around); i++ {
 			keep[i] = true
 		}
@@ -173,13 +203,9 @@ func npmProbes(dbPath, probesPath, outDir, only string) error {
 	if err != nil {
 		return err
 	}
-	b, err := os.ReadFile(probesPath)
+	probes, err := loadProbes(probesPath)
 	if err != nil {
 		return err
-	}
-	var probes []Probe
-	if err := json.Unmarshal(b, &probes); err != nil {
-		return fmt.Errorf("%s: %w", probesPath, err)
 	}
 	sel := map[string]bool{}
 	for _, id := range strings.Split(only, ",") {
@@ -222,14 +248,23 @@ func npmProbes(dbPath, probesPath, outDir, only string) error {
 					fmt.Printf("skip %s@%s: no %s\n", p.Package, ver, f)
 					continue
 				}
+				shown := ver
+				if s := p.Shows[ver]; s != "" {
+					shown = s
+				}
+				if p.NoVersion {
+					shown = ""
+				}
 				c := &detect.CorpusCase{
 					Source: "npm:" + p.Package + "@" + ver + " " + f, Captured: today,
 					URL: "https://static.example/" + path.Base(f), Status: 200,
 					Headers: map[string][]string{"Content-Type": {mimeFor(f)}},
-					Body:    string(body), Expect: map[string]string{p.Tech: ver},
+					Body:    string(body[:min(len(body), maxBody)]), Expect: map[string]string{p.Tech: shown},
 				}
 				problems := db.Check(c)
-				c.Body = excerpt(c.Body, ver)
+				if keep := cmp.Or(shown, matched(db, c, p.Tech)); keep != "" {
+					c.Body = excerpt(c.Body, keep)
+				}
 				if len(problems) == 0 {
 					problems = db.Check(c)
 					if len(problems) > 0 {
@@ -258,6 +293,22 @@ func npmProbes(dbPath, probesPath, outDir, only string) error {
 		return fmt.Errorf("%d probe failure(s)", failures)
 	}
 	return nil
+}
+
+// matched returns the start of the text by which a rule for bodies knew the
+// technology, or "".
+func matched(db *detect.TechDB, c *detect.CorpusCase, id string) string {
+	m, err := c.Message()
+	if err != nil {
+		return ""
+	}
+	m.URL = &url.URL{Scheme: "https", Host: "static.example", Path: "/"} // not by the file's name
+	for _, d := range db.Fingerprint(m) {
+		if _, text, ok := strings.Cut(d.Via, ": "); ok && d.Tech.ID == id && !d.Implied {
+			return text[:min(len(text), 40)]
+		}
+	}
+	return ""
 }
 
 // -------------------------------------------------------------- capture ---
@@ -290,7 +341,10 @@ func capture(dbPath, outDir, name, u, expect, source string) error {
 	if err != nil {
 		return err
 	}
-	req, _ := http.NewRequest(http.MethodGet, u, nil)
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
 	noRedirect := &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -299,7 +353,10 @@ func capture(dbPath, outDir, name, u, expect, source string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
+	if err != nil {
+		return fmt.Errorf("%s: %w", u, err)
+	}
 	hdr := map[string][]string{}
 	for k, v := range resp.Header {
 		switch strings.ToLower(k) {
@@ -314,18 +371,32 @@ func capture(dbPath, outDir, name, u, expect, source string) error {
 	if len(c.Body) > 48<<10 {
 		c.Body = c.Body[:48<<10]
 	}
+	m, err := c.Message()
+	if err != nil {
+		return err
+	}
+	var seen []string
+	for _, d := range db.Fingerprint(m) {
+		seen = append(seen, d.Tech.ID+"="+d.Version)
+	}
 	if problems := db.Check(c); len(problems) > 0 {
-		m, _ := c.Message()
-		var seen []string
-		for _, d := range db.Fingerprint(m) {
-			seen = append(seen, d.Tech.ID+"="+d.Version)
-		}
 		return fmt.Errorf("%s: %s (detected: %s)", name, strings.Join(problems, "; "), strings.Join(seen, ", "))
+	}
+	// From here on the page has to show all that it showed now.
+	for _, d := range db.Fingerprint(m) {
+		want, asked := c.Expect[d.Tech.ID]
+		if (asked && want != "*") || (!asked && d.Implied) {
+			continue
+		}
+		c.Expect[d.Tech.ID] = d.Version
+		if len(db.Check(c)) > 0 { // only the address shows it
+			delete(c.Expect, d.Tech.ID)
+		}
 	}
 	if err := writeCase(outDir, name, c); err != nil {
 		return err
 	}
-	fmt.Printf("ok   %s: %s\n", name, expect)
+	fmt.Printf("ok   %s: %s\n", name, strings.Join(seen, ", "))
 	return nil
 }
 

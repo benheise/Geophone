@@ -298,7 +298,8 @@ func (db *TechDB) Tech(id string) *Tech { return db.byID[id] }
 type Detection struct {
 	Tech    *Tech
 	Version string
-	Via     string // what matched, for the evidence field
+	Via     string   // what matched, for the evidence field
+	In      []string // the kinds of rule that matched, "cdn" for the URL of a public CDN; none if implied
 	Implied bool
 }
 
@@ -452,6 +453,13 @@ func extractHTML(body string) (meta map[string][]string, scripts, links []string
 	}
 }
 
+// served reports whether an answer with this status says that the site has the
+// address: a path that isn't there, or a gateway that got no answer, says
+// nothing about the product that such a path belongs to.
+func served(status int) bool {
+	return status != http.StatusNotFound && status != http.StatusGone && status < 500
+}
+
 func (db *TechDB) facts(m *Message) *pageFacts {
 	f := &pageFacts{headers: map[string][]string{}, url: m.URL.String()}
 	for k, v := range m.RespHeader {
@@ -481,11 +489,14 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 	f := db.facts(m)
 	found := map[string]*Detection{}
 	var more []*Detection // other versions of a library
-	note := func(t *Tech, v, via string) {
+	note := func(t *Tech, in, v, via string) {
 		d := found[t.ID]
 		if d == nil {
-			found[t.ID] = &Detection{Tech: t, Version: v, Via: via}
+			found[t.ID] = &Detection{Tech: t, Version: v, Via: via, In: []string{in}}
 			return
+		}
+		if !slices.Contains(d.In, in) {
+			d.In = append(d.In, in)
 		}
 		// A version fills a gap, or refines a shorter one ("11" -> "11.1.2").
 		if v != "" && (d.Version == "" || strings.HasPrefix(v, d.Version+".")) {
@@ -494,14 +505,14 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 	}
 	// A page can load a library twice, in two versions, and the older one is
 	// the one to know about.
-	noteLoaded := func(t *Tech, v, via string) {
-		note(t, v, via)
+	noteLoaded := func(t *Tech, in, v, via string) {
+		note(t, in, v, via)
 		if has := found[t.ID].Version; t.NPM == "" && t.CDNJS == "" || v == "" || strings.HasPrefix(has+".", v+".") {
 			return
 		}
 		same := func(d *Detection) bool { return d.Tech == t && d.Version == v }
 		if len(more) < maxMore && !slices.ContainsFunc(more, same) {
-			more = append(more, &Detection{Tech: t, Version: v, Via: via})
+			more = append(more, &Detection{Tech: t, Version: v, Via: via, In: []string{in}})
 		}
 	}
 	for _, pass := range []bool{false, true} {
@@ -518,7 +529,7 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 				case "header":
 					for _, v := range f.headers[r.Key] {
 						if ok, ver := applyRule(r, v); ok {
-							note(t, ver, r.Key+": "+Truncate(v, 80))
+							note(t, r.In, ver, r.Key+": "+Truncate(v, 80))
 						}
 					}
 				case "cookie":
@@ -527,31 +538,34 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 							continue
 						}
 						if ok, ver := applyRule(r, val); ok {
-							note(t, ver, "cookie "+name)
+							note(t, r.In, ver, "cookie "+name)
 						}
 					}
 				case "meta":
 					for _, v := range f.meta[r.Key] {
 						if ok, ver := applyRule(r, v); ok {
-							note(t, ver, "meta "+r.Key+"="+Truncate(v, 80))
+							note(t, r.In, ver, "meta "+r.Key+"="+Truncate(v, 80))
 						}
 					}
 				case "script":
 					for _, s := range f.scripts {
 						if ok, ver := applyRule(r, s); ok {
-							noteLoaded(t, ver, "script "+Truncate(s, 120))
+							noteLoaded(t, r.In, ver, "script "+Truncate(s, 120))
 						}
 					}
 				case "url":
+					if !served(m.Status) {
+						continue
+					}
 					if ok, ver := applyRule(r, f.url); ok {
-						note(t, ver, "URL")
+						note(t, r.In, ver, "URL")
 					}
 				case "title":
 					if f.title == "" {
 						continue
 					}
 					if ok, ver := applyRule(r, f.title); ok {
-						note(t, ver, "title: "+Truncate(f.title, 80))
+						note(t, r.In, ver, "title: "+Truncate(f.title, 80))
 					}
 				case "html", "js", "css":
 					text := map[string]string{"html": f.html, "js": f.js, "css": f.css}[r.In]
@@ -566,7 +580,7 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 						if loc := r.match.FindStringIndex(text); loc != nil {
 							via = r.In + ": " + Truncate(text[loc[0]:loc[1]], 80)
 						}
-						note(t, ver, via)
+						note(t, r.In, ver, via)
 					}
 				}
 			}
@@ -575,7 +589,7 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 	// Libraries loaded from a public CDN, with the version in the URL.
 	for _, u := range append(append([]string{}, f.scripts...), f.links...) {
 		if t, v := db.fromCDN(u); t != nil {
-			noteLoaded(t, v, "CDN "+Truncate(u, 120))
+			noteLoaded(t, "cdn", v, "CDN "+Truncate(u, 120))
 		}
 	}
 	// Implications, transitively.

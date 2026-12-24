@@ -249,6 +249,57 @@ func TestCorpusMustNotDetect(t *testing.T) {
 	}
 }
 
+const pathDB = `{"_meta": {}, "technologies": [
+ {"id": "box", "name": "Box", "category": "VPN", "basis": "docs",
+  "rules": [{"in": "url", "match": "/remote/login"}, {"in": "header", "key": "server", "match": "^boxd"},
+            {"in": "html", "match": "id=\"box-form\""}]}]}`
+
+func pathOnly(t *testing.T) *TechDB {
+	t.Helper()
+	db, err := ParseTechDB(strings.NewReader(pathDB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// TestURLRuleNeedsThePath checks that an address counts only where the site
+// has it, and that a detection says which kinds of rule matched.
+func TestURLRuleNeedsThePath(t *testing.T) {
+	db := pathOnly(t)
+	for status, want := range map[int]bool{0: true, 200: true, 302: true, 400: true, 401: true, 403: true,
+		404: false, 410: false, 500: false, 502: false, 504: false} {
+		m := msg(t, "https://vpn.example/remote/login", "text/html", nil, "")
+		m.Status = status
+		if got := db.Fingerprint(m); (len(got) == 1) != want {
+			t.Errorf("status %d: detected %v, want %v", status, got, want)
+		}
+	}
+	m := msg(t, "https://vpn.example/remote/login", "text/html", map[string]string{"Server": "boxd"}, `<form id="box-form">`)
+	if got := db.Fingerprint(m); len(got) != 1 || !slices.Equal(got[0].In, []string{"url", "header", "html"}) {
+		t.Errorf("kinds of rule: %+v", got)
+	}
+	m.Status = 404
+	if got := db.Fingerprint(m); len(got) != 1 || !slices.Equal(got[0].In, []string{"header", "html"}) {
+		t.Errorf("the page still counts when the path isn't there: %+v", got)
+	}
+}
+
+// TestCorpusNeedsThePage checks that a case fails when the rules for its page
+// stop matching, though its address still does.
+func TestCorpusNeedsThePage(t *testing.T) {
+	db := pathOnly(t)
+	c := &CorpusCase{URL: "https://vpn.example/remote/login?x=1", Status: 200, Body: `<form id="box-form">`,
+		Headers: map[string][]string{"Content-Type": {"text/html"}}, Expect: map[string]string{"box": ""}}
+	if problems := db.Check(c); len(problems) != 0 {
+		t.Errorf("address and page match: %v", problems)
+	}
+	c.Body = `<form id="new-form">`
+	if problems := db.Check(c); len(problems) != 1 || !strings.Contains(problems[0], "address is left out") {
+		t.Errorf("only the address matches: %v", problems)
+	}
+}
+
 // TestTechCorpus runs the database over every captured response in
 // fingerprints/corpus: library files as published on npm, and pages from
 // products run in scripts/fingerprint-lab.sh.

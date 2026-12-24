@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -71,7 +73,7 @@ var Categories = map[string]bool{
 
 var idRe = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
-func lintFiles(db, verified, field string) ([]string, error) {
+func lintFiles(db, verified, field, probes, corpus string) ([]string, error) {
 	f, err := os.Open(db)
 	if err != nil {
 		return nil, err
@@ -89,7 +91,45 @@ func lintFiles(db, verified, field string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return lint(tdb, v, fr), nil
+	ps, err := loadProbes(probes)
+	if err != nil {
+		return nil, err
+	}
+	cases, err := detect.LoadCorpus(filepath.Join(corpus, "lab"))
+	if err != nil {
+		return nil, err
+	}
+	return append(lint(tdb, v, fr), lintBasis(tdb, ps, cases)...), nil
+}
+
+// lintBasis returns the technologies whose basis nothing backs: "npm" needs a
+// probe, "lab" a page from a running copy.
+func lintBasis(db *detect.TechDB, probes []Probe, lab map[string]*detect.CorpusCase) []string {
+	var out []string
+	backed := map[string]map[string]bool{"npm": {}, "lab": {}}
+	for _, p := range probes {
+		backed["npm"][p.Tech] = true
+		if db.Tech(p.Tech) == nil {
+			out = append(out, p.Tech+": in "+probesPath+" but not in the database")
+		}
+	}
+	for _, c := range lab {
+		for id, want := range c.Expect {
+			if want != "-" {
+				backed["lab"][id] = true
+			}
+		}
+	}
+	for _, t := range db.Techs {
+		switch {
+		case t.Basis == "npm" && !backed["npm"][t.ID]:
+			out = append(out, t.ID+": basis npm needs a probe in "+probesPath)
+		case t.Basis == "lab" && !backed["lab"][t.ID]:
+			out = append(out, t.ID+": basis lab needs a page in "+corpusDir+"/lab that expects it")
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // lint returns the problems ParseTechDB doesn't catch.
@@ -130,8 +170,9 @@ func lint(db *detect.TechDB, v *Verified, f *Field) []string {
 				add(t.ID, "basis field needs %d or more confirmed hosts and no false positives in %s", fieldMinConfirmed, fieldPath)
 			}
 		}
-		if len(t.Rules) == 0 && !implied[t.ID] && t.NPM == "" && t.CDNJS == "" {
-			add(t.ID, "no rules, not implied and no package name: it can never be detected")
+		detects := slices.ContainsFunc(t.Rules, func(r detect.TechRule) bool { return !r.VersionOnly })
+		if !detects && !implied[t.ID] && t.NPM == "" && t.CDNJS == "" {
+			add(t.ID, "no rules but version_only ones, not implied and no package name: it can never be detected")
 		}
 		for _, c := range t.CPE {
 			if v.CPE[c] == "" {
@@ -152,6 +193,12 @@ func lint(db *detect.TechDB, v *Verified, f *Field) []string {
 				if len(r.Match) < 8 {
 					add(t.ID, "%s rule %q is too short to be specific", r.In, r.Match)
 				}
+			}
+			if r.Key != "" && r.In != "header" && r.In != "cookie" && r.In != "meta" {
+				add(t.ID, "a %s rule has no use for key %q", r.In, r.Key)
+			}
+			if r.In == "cookie" && !strings.HasPrefix(strings.TrimPrefix(r.Key, "(?i)"), "^") {
+				add(t.ID, "cookie name %q must start with ^, or it matches the end of other names", r.Key)
 			}
 			if strings.Contains(r.Match, "(?P<") && !strings.Contains(r.Match, "(?P<v>") {
 				add(t.ID, "named groups other than v are not used")

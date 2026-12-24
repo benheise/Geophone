@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"regexp/syntax"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -306,7 +308,42 @@ type harDetection struct {
 	Via      string   `json:"via"`
 	URL      string   `json:"url"`
 	Implied  bool     `json:"implied,omitempty"`
-	Hits     int      `json:"hits"` // responses it was detected in
+	Hits     int      `json:"hits"`         // responses it was detected in
+	At       []harHit `json:"at,omitempty"` // which ones, unless it was only implied
+}
+
+// harHit is a response that shows a technology. Responses that differ in
+// nothing but their path are listed once.
+type harHit struct {
+	URL     string   `json:"url"` // of the first one
+	Status  int      `json:"status"`
+	In      []string `json:"in"` // the kinds of rule that matched
+	Via     string   `json:"via"`
+	Version string   `json:"version,omitempty"`
+	Hits    int      `json:"hits"`
+}
+
+// maxAt is how many responses are listed for a technology.
+const maxAt = 100
+
+func (d *harDetection) at(u *url.URL, status int, det detect.Detection) {
+	for i := range d.At {
+		h := &d.At[i]
+		same := h.Status == status && h.Version == det.Version && slices.Equal(h.In, det.In)
+		if same && slices.Contains(h.In, "url") {
+			same = h.URL == u.String()
+		} else if same {
+			o, err := url.Parse(h.URL)
+			same = err == nil && o.Host == u.Host
+		}
+		if same {
+			h.Hits++
+			return
+		}
+	}
+	if len(d.At) < maxAt {
+		d.At = append(d.At, harHit{URL: u.String(), Status: status, In: det.In, Via: det.Via, Version: det.Version, Hits: 1})
+	}
 }
 
 type harReport struct {
@@ -326,9 +363,10 @@ func scanHAR(db *detect.TechDB, r io.Reader) (harReport, error) {
 	}
 	rep := harReport{Entries: len(doc.Log.Entries), Detections: []harDetection{}}
 	found := map[string]*harDetection{}
+	last := map[string]int{} // the response a technology was last counted for
 	var order []string
 	for i := range doc.Log.Entries {
-		m, err := doc.Log.Entries[i].Message(1 << 20)
+		m, err := doc.Log.Entries[i].Message(maxBody)
 		if err != nil {
 			rep.Skipped++
 			continue
@@ -340,9 +378,13 @@ func scanHAR(db *detect.TechDB, r io.Reader) (harReport, error) {
 				found[d.Tech.ID] = h
 				order = append(order, d.Tech.ID)
 			}
-			h.Hits++
+			if last[d.Tech.ID] != i+1 { // two versions in one response are two detections
+				last[d.Tech.ID] = i + 1
+				h.Hits++
+			}
 			if !d.Implied {
 				h.Implied = false
+				h.at(m.URL, m.Status, d)
 			}
 			if d.Version == "" {
 				continue
@@ -351,7 +393,7 @@ func scanHAR(db *detect.TechDB, r io.Reader) (harReport, error) {
 			case h.Version == "" || strings.HasPrefix(d.Version, h.Version+"."):
 				h.Version, h.Via, h.URL = d.Version, d.Via, m.URL.String()
 			case d.Version != h.Version && !strings.HasPrefix(h.Version, d.Version+"."):
-				if !contains(h.Versions, d.Version) {
+				if !slices.Contains(h.Versions, d.Version) {
 					h.Versions = append(h.Versions, d.Version)
 				}
 			}
@@ -360,7 +402,7 @@ func scanHAR(db *detect.TechDB, r io.Reader) (harReport, error) {
 	for _, id := range order {
 		h := found[id]
 		if len(h.Versions) > 0 {
-			if !contains(h.Versions, h.Version) {
+			if !slices.Contains(h.Versions, h.Version) {
 				h.Versions = append(h.Versions, h.Version)
 			}
 			sort.Strings(h.Versions)
@@ -368,15 +410,6 @@ func scanHAR(db *detect.TechDB, r io.Reader) (harReport, error) {
 		rep.Detections = append(rep.Detections, *h)
 	}
 	return rep, nil
-}
-
-func contains(list []string, s string) bool {
-	for _, x := range list {
-		if x == s {
-			return true
-		}
-	}
-	return false
 }
 
 func harScan(dbPath string, files []string, w io.Writer) error {

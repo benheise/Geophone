@@ -738,5 +738,43 @@
    "font/bootstrap-icons.min.css",
    "font/bootstrap-icons.css"
   ]
+ },
+ {
+  "tech": "mermaid",
+  "package": "mermaid",
+  "files": [
+   "dist/mermaid.min.js"
+  ],
+  "versions": [
+   "12.4.1",
+   "11.4.1",
+   "10.9.1",
+   "9.4.3"
+  ],
+  "no_version": true
+ },
+ {
+  "tech": "prismjs",
+  "package": "prismjs",
+  "files": [
+   "prism.js"
+  ],
+  "versions": [
+   "1.23.0"
+  ],
+  "no_version": true
+ },
+ {
+  "tech": "stimulus",
+  "package": "@hotwired/stimulus",
+  "files": [
+   "dist/stimulus.js"
+  ],
+  "versions": [
+   "3.2.0"
+  ],
+  "shows": {
+   "3.2.2": "3.2.1"
+  }
  }
 ]

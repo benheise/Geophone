@@ -33,15 +33,20 @@ import argparse
 import base64
 import dataclasses
 import datetime as dt
+import email.utils
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -106,6 +111,31 @@ def redact(text: str, secrets: list[str]) -> str:
     return text
 
 
+class SameOrigin(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect only to the same origin: urllib would send the
+    headers, and with them an API key, along to another one."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old, new = urllib.parse.urlsplit(req.full_url), urllib.parse.urlsplit(newurl)
+        if (old.scheme, old.netloc) != (new.scheme, new.netloc):
+            raise ProviderError(f"HTTP {code}: redirects to {new.scheme}://{new.hostname}; not followed, "
+                                "because the API key would go there")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def retry_after(value: str | None, default: int) -> int:
+    """The seconds a Retry-After header asks for (it holds a number or a date), at most five minutes."""
+    wait = 0.0
+    try:
+        wait = float(value or 0)
+    except ValueError:
+        try:
+            wait = email.utils.parsedate_to_datetime(value).timestamp() - time.time()
+        except (TypeError, ValueError):
+            pass
+    return min(int(wait) if wait >= 1 else default, 300)
+
+
 def http_json(method: str, url: str, headers: dict[str, str] | None = None, body: Any = None,
               secrets: list[str] | None = None, timeout: int = 60, retries: int = 2) -> Any:
     """One API call with retries on 429/5xx. Keys never appear in errors."""
@@ -116,15 +146,16 @@ def http_json(method: str, url: str, headers: dict[str, str] | None = None, body
     if body is not None:
         data = json.dumps(body).encode()
         hdrs["Content-Type"] = "application/json"
+    opener = urllib.request.build_opener(SameOrigin)
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with opener.open(req, timeout=timeout) as r:
                 raw = r.read(64 << 20)
         except urllib.error.HTTPError as e:
             text = e.read(2048).decode("utf-8", "replace")
             if e.code in (429, 500, 502, 503, 504) and attempt < retries:
-                wait = min(int(e.headers.get("Retry-After", "0") or 0) or 20 * (attempt + 1), 300)
+                wait = retry_after(e.headers.get("Retry-After"), 20 * (attempt + 1))
                 log(f"    HTTP {e.code}; retrying in {wait}s")
                 time.sleep(wait)
                 continue
@@ -724,16 +755,43 @@ DOD_NETS = [ipaddress.ip_network(f"{n}.0.0.0/8") for n in (6, 7, 11, 21, 22, 26,
 ORG_DEFAULT = r"(?i)\b(?:government|ministry|ministerio|defen[cs]e|military|armed forces|DoD Network)\b"
 
 
+LOCAL = re.compile(r"(?:^|\.)(?:localhost|local|internal|lan|home\.arpa)$")
+NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+_addresses: dict[str, frozenset] = {}
+
+
+def addresses(host: str) -> frozenset:
+    """The addresses of a host, by this machine's resolver at this moment; an
+    IPv4 address inside an IPv6 one as that IPv4 address. Empty if there are
+    none."""
+    if host not in _addresses:
+        found = set()
+        try:
+            for a in [host] if is_ip(host) else {ai[4][0] for ai in socket.getaddrinfo(host, None)}:
+                ip = ipaddress.ip_address(a.split("%")[0])
+                if ip.version == 6:
+                    ip = (ip.ipv4_mapped or ip.sixtofour
+                          or (ipaddress.ip_address(int(ip) & 0xFFFFFFFF) if ip in NAT64 else ip))
+                found.add(ip)
+        except (OSError, ValueError):  # UnicodeError is a ValueError
+            pass
+        _addresses[host] = frozenset(found)
+    return _addresses[host]
+
+
 class Exclusions:
-    """Hosts never visited: government and military names and networks
-    (unless --include-gov), addresses that aren't public, honeypots, and
-    the domains, addresses and networks in the exclude file."""
+    """Hosts never visited, and never contacted for a page either: government
+    and military names and networks (unless --include-gov), addresses that
+    aren't public, and the domains, addresses and networks in the exclude
+    file. Honeypots and organizations are known from the engine's data only."""
 
     def __init__(self, path: Path | None = None, include_gov: bool = False, org: str = ORG_DEFAULT):
         self.include_gov = include_gov
         self.org = re.compile(org) if org else None
         self.domains: list[str] = []
         self.nets = [] if include_gov else list(DOD_NETS)
+        self.known: dict[str, str | None] = {}
         if path and path.exists():
             for line in path.read_text().splitlines():
                 item = line.split("#", 1)[0].strip().lower()
@@ -744,56 +802,57 @@ class Exclusions:
                 except ValueError:
                     self.domains.append(item.lstrip("*."))
 
+    def _name(self, name: str) -> str | None:
+        if not self.include_gov and GOV.search(name):
+            return f"government or military name {name}"
+        for d in self.domains:
+            if name == d or name.endswith("." + d):
+                return f"excluded domain {d}"
+        return None
+
+    def _address(self, ip: Any, private: bool = False) -> str | None:
+        if not private and (not ip.is_global or ip.is_multicast):
+            return f"{ip} is not a public address"
+        for net in self.nets:
+            if ip.version == net.version and ip in net:
+                return f"{ip} is in excluded network {net}"
+        return None
+
     def why(self, hit: Hit, listed: bool = False) -> str | None:
+        """Why a hit must not be visited, from what the engine says about it."""
         for n in [hit.host] + hit.names:
             n = n.lower().rstrip(".")
-            if not n or is_ip(n):
-                continue
-            if not self.include_gov and GOV.search(n):
-                return f"government or military name {n}"
-            for d in self.domains:
-                if n == d or n.endswith("." + d):
-                    return f"excluded domain {d}"
-        for a in {hit.ip, hit.host if is_ip(hit.host) else ""} - {""}:
-            ip = ipaddress.ip_address(a.strip("[]"))
-            if not ip.is_global and not listed:
-                return f"{a} is not a public address"
-            for net in self.nets:
-                if ip.version == net.version and ip in net:
-                    return f"{a} is in excluded network {net}"
+            if n and not is_ip(n) and (reason := self._name(n)):
+                return reason
+        for a in sorted({hit.ip, hit.host if is_ip(hit.host) else ""} - {""}):
+            for ip in addresses(a.strip("[]")):
+                if reason := self._address(ip, listed):
+                    return reason
         if hit.honeypot:
             return "tagged as a honeypot"
         if self.org and hit.org and self.org.search(hit.org) and not self.include_gov:
             return f"organization {hit.org!r}"
         return None
 
-
-_resolved: dict[str, bool] = {}
-
-
-def public_host(host: str) -> bool:
-    """True when every address the name resolves to is public. Run before a
-    visit and on every request the page makes, so a public name pointing at
-    your LAN (or a redirect to 192.168.x.x) is not fetched. The answer is
-    this machine's resolver's, at this moment: ZAP resolves the name again
-    when it connects, and a hostile name can answer differently then. Run
-    the field-test ZAP with ZAP_EGRESS_PUBLIC_ONLY=true (README), whose guard
-    checks the address it actually connects to."""
-    host = host.strip("[]").lower()
-    if host in _resolved:
-        return _resolved[host]
-    ok = False
-    if host and host != "localhost" and not host.endswith((".local", ".internal", ".lan", ".home.arpa")):
-        try:
-            if is_ip(host):
-                ok = ipaddress.ip_address(host).is_global
+    def why_host(self, host: str) -> str | None:
+        """Why nothing may be sent to a host, from its name and every address
+        it has. Asked before a visit and for whatever a page loads or leads
+        to. ZAP resolves the name again when it connects, and a hostile name
+        can answer differently then: the field-test ZAP must refuse private
+        addresses itself (check_proxy)."""
+        host = host.strip("[]").lower().rstrip(".")
+        if host not in self.known:
+            if not host or LOCAL.search(host):
+                reason: str | None = "not a public name"
             else:
-                addrs = {ai[4][0] for ai in socket.getaddrinfo(host, None)}
-                ok = bool(addrs) and all(ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs)
-        except (OSError, ValueError, UnicodeError):
-            ok = False
-    _resolved[host] = ok
-    return ok
+                reason = None if is_ip(host) else self._name(host)
+                ips = () if reason else addresses(host)
+                if not reason and not ips:
+                    reason = "has no address"
+                for ip in ips:
+                    reason = reason or self._address(ip)
+            self.known[host] = reason
+        return self.known[host]
 
 
 # ------------------------------------------------------------- searching -----
@@ -890,7 +949,7 @@ def gather(tech: dict, queries: list[Query], searcher: Searcher, excl: Exclusion
         a = c.hit.ip or (c.hit.host if is_ip(c.hit.host) else "")
         if a and ":" not in a:
             return ".".join(a.split(".")[:3])
-        return ".".join(c.hit.host.lower().split(".")[-2:])
+        return domain(c.hit.host)
 
     ranked = sorted(seen.values(), key=lambda c: c.hit.seen, reverse=True)
     ranked.sort(key=lambda c: ORACLE_RANK.get(c.oracle, 9))  # stable: recency kept within a rank
@@ -905,83 +964,228 @@ def gather(tech: dict, queries: list[Query], searcher: Searcher, excl: Exclusion
 
 # ------------------------------------------------------------- visiting -----
 
+class FilterProxy(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """A proxy on this machine between the browser and ZAP. Playwright's
+    request filter doesn't see the next hops of a redirect, nor WebSockets
+    and WebRTC in every case; all of them have to come through here. It
+    refuses by destination and, for plain HTTP, by method (inside a tunnel
+    the method can't be seen)."""
+
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, upstream: tuple[str, int], refuse: Callable[[str, str], bool]):
+        self.upstream, self.refuse = upstream, refuse
+        super().__init__(("127.0.0.1", 0), FilterConnection)
+        self.url = f"http://127.0.0.1:{self.server_address[1]}"
+        threading.Thread(target=self.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.shutdown()
+        self.server_close()
+
+
+class FilterConnection(socketserver.BaseRequestHandler):
+    """One connection of the browser: a tunnel, or one plain HTTP request.
+    The answer to that says that the connection closes, and whatever else the
+    browser sends on it goes nowhere, so no request passes unseen."""
+
+    def handle(self) -> None:
+        try:
+            self.request.settimeout(60)
+            head, rest = self.head(self.request)
+            method, target = head.split(b"\r\n", 1)[0].decode("latin-1").split(" ")[:2]
+            tunnel = method == "CONNECT"
+            host = urllib.parse.urlsplit(f"//{target}" if tunnel else target).hostname or ""
+            if self.server.refuse(host, "GET" if tunnel else method):
+                if tunnel:
+                    self.request.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return  # without an answer that the HAR would show as the site's
+            with socket.create_connection(self.server.upstream, timeout=60) as zap:
+                if tunnel:
+                    zap.sendall(head + rest)
+                    self.relay(zap, tunnel=True)
+                    return
+                length = re.search(rb"\r\ncontent-length:\s*(\d+)", head, re.I)
+                left = int(length.group(1)) if length else 0
+                zap.sendall(self.closing(head) + rest[:left])
+                left -= len(rest)
+                while left > 0 and (data := self.request.recv(min(left, 65536))):
+                    zap.sendall(data)
+                    left -= len(data)
+                head = b"HTTP/1.1 100"
+                rest = b""
+                while head.split(b" ", 2)[1][:1] == b"1":  # interim answers, then the answer
+                    head, rest = self.head(zap, rest)
+                    self.request.sendall(self.closing(head))
+                self.request.sendall(rest)
+                self.relay(zap, tunnel=False)
+        except (OSError, ValueError, IndexError):
+            pass  # either end has gone, or this isn't HTTP
+
+    @staticmethod
+    def head(sock: socket.socket, buf: bytes = b"") -> tuple[bytes, bytes]:
+        """The head of a request or an answer, and what has come after it."""
+        while (end := buf.find(b"\r\n\r\n")) < 0:
+            data = sock.recv(65536)
+            if not data or len(buf) > 1 << 20:
+                raise ValueError("no HTTP head")
+            buf += data
+        return buf[:end + 4], buf[end + 4:]
+
+    @staticmethod
+    def closing(head: bytes) -> bytes:
+        first, *headers = head[:-4].split(b"\r\n")
+        ends = (b"connection:", b"proxy-connection:", b"keep-alive:")
+        return b"\r\n".join([first, *(h for h in headers if not h.lower().startswith(ends)),
+                              b"Connection: close", b"", b""])
+
+    def relay(self, zap: socket.socket, tunnel: bool) -> None:
+        while ready := select.select([self.request, zap], [], [], 600)[0]:
+            for sock in ready:
+                data = sock.recv(65536)
+                if not data:
+                    return
+                if sock is zap:
+                    self.request.sendall(data)
+                elif tunnel:
+                    zap.sendall(data)
+
+
+# Gathers WebRTC candidates with a STUN server on this machine that answers
+# nothing; a browser that keeps to its proxy sends it nothing.
+WEBRTC_TEST = """async (port) => {
+  if (!self.RTCPeerConnection) return;
+  const pc = new RTCPeerConnection({iceServers: [{urls: `stun:127.0.0.1:${port}`}]});
+  pc.createDataChannel("x");
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise((done) => {
+    const check = () => { if (pc.iceGatheringState === "complete") done(); };
+    pc.onicegatheringstatechange = check; check(); setTimeout(done, 3000);
+  });
+  pc.close();
+}"""
+
+
 class Browser:
     """A Playwright browser whose traffic goes through ZAP. Each host gets a
-    fresh context (no cookies carried over) that records a HAR. Requests to
-    names that don't resolve to public addresses are blocked, and so are
-    methods other than GET and HEAD unless allow_posts."""
+    fresh context (no cookies carried over) that records a HAR. Nothing goes
+    to a host that the exclusions leave out, and only GET and HEAD unless
+    allow_posts. That is checked twice: in the browser, which sees the method
+    of what pages, frames and their workers ask for, and in FilterProxy, which
+    sees every connection."""
 
-    warned_ws = False
+    # What sends requests that Playwright's filter doesn't see: off.
+    ARGS = ["--disable-blink-features=SharedWorker,FetchLaterAPI",
+            # WebRTC's own packets go around any proxy. Two names of a flag.
+            "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+    PREFS = {"media.peerconnection.enabled": False}  # Firefox
+    INIT = 'for (const n of ["SharedWorker", "fetchLater"]) delete self[n];'
 
-    def __init__(self, proxy: str, kind: str, headless: bool, timeout: int, settle: float,
-                 allow_posts: bool, executable: str | None):
+    def __init__(self, zap: tuple[str, int], kind: str, headless: bool, timeout: int, settle: float,
+                 allow_posts: bool, executable: str | None, excl: Exclusions):
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
             die("visiting needs Playwright: pip install playwright && python -m playwright install chromium")
-        self.timeout, self.settle, self.allow_posts = timeout, settle, allow_posts
+        self.timeout, self.settle, self.allow_posts, self.excl = timeout, settle, allow_posts, excl
+        self.allowed: set[str] = set()
+        self.blocked: list[str] = []
+        self.filter = FilterProxy(zap, self.refuse)
         self.pw = sync_playwright().start()
-        opts: dict[str, Any] = {"headless": headless, "proxy": {"server": proxy}}
+        opts: dict[str, Any] = {"headless": headless, "proxy": {"server": self.filter.url}}
+        if kind == "firefox":
+            opts["firefox_user_prefs"] = self.PREFS
+        else:
+            opts["args"] = self.ARGS
         if executable:
             opts["executable_path"] = executable
         self.browser = getattr(self.pw, kind).launch(**opts)
+        if self.webrtc_leaks():
+            self.close()
+            die("this browser sends WebRTC packets around its proxy, so a page could reach your network. "
+                "Use Playwright's own browser, or another version with --browser-path.")
 
     def close(self) -> None:
         try:
             self.browser.close()
         finally:
             self.pw.stop()
+            self.filter.close()
+
+    def webrtc_leaks(self) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stun:
+            stun.bind(("127.0.0.1", 0))
+            page = self.browser.new_page()
+            page.evaluate(WEBRTC_TEST, stun.getsockname()[1])
+            page.close()
+            return bool(select.select([stun], [], [], 0)[0])
+
+    def refuse(self, host: str, method: str, what: str = "") -> bool:
+        """Whether a request must not be made. The visit's list says why."""
+        host = host.strip("[]").lower().rstrip(".")
+        why = None if host in self.allowed else self.excl.why_host(host)
+        if not why and method not in ("GET", "HEAD") and not self.allow_posts:
+            why = method
+        note = f"{host}{what}: {why}"
+        if why and note not in self.blocked:
+            self.blocked.append(note)
+        return bool(why)
 
     def visit(self, urls: list[str], har: Path, allow_private: set[str],
               while_open: Callable[[Any], str | None] | None = None) -> dict:
+        """Open the URLs in turn. Returns the first page's error; what was
+        blocked; the last page's title and while_open's answer; pages, every
+        address the window was at or was redirected through; and first, every
+        address asked for before the second URL was opened."""
         har.parent.mkdir(parents=True, exist_ok=True)
+        self.allowed, self.blocked = {h.strip("[]").lower() for h in allow_private}, []
         ctx = self.browser.new_context(ignore_https_errors=True, record_har_path=str(har),
                                        record_har_content="embed", service_workers="block",
                                        accept_downloads=False, viewport={"width": 1280, "height": 900},
                                        locale="en-US")
         ctx.set_default_navigation_timeout(self.timeout * 1000)
-        blocked: list[str] = []
+        result: dict[str, Any] = {"error": None, "blocked": self.blocked, "answer": None, "title": "",
+                                  "pages": [], "first": []}
+        ctx.add_init_script(self.INIT)
 
         def guard(route: Any, request: Any) -> None:
             url = request.url
-            host = urllib.parse.urlsplit(url).hostname or ""
-            if url.startswith(("data:", "blob:")):
-                route.continue_()
-            elif host.lower() not in allow_private and not public_host(host):
-                blocked.append(f"non-public {host}")
-                route.abort("blockedbyclient")
-            elif request.method not in ("GET", "HEAD") and not self.allow_posts:
-                blocked.append(f"{request.method} {url[:120]}")
+            if not url.startswith(("data:", "blob:")) and self.refuse(
+                    urllib.parse.urlsplit(url).hostname or "", request.method):
                 route.abort("blockedbyclient")
             else:
                 route.continue_()
 
-        # WebSockets do not pass through route(): without this a page could
-        # open ws://192.168.1.1/ through ZAP whatever guard() says.
+        # WebSockets don't pass through route().
         def ws_guard(ws: Any) -> None:
-            host = urllib.parse.urlsplit(ws.url).hostname or ""
-            if host.lower() not in allow_private and not public_host(host):
-                blocked.append(f"non-public {host} (websocket)")
+            if self.refuse(urllib.parse.urlsplit(ws.url).hostname or "", "GET", " (websocket)"):
                 ws.close()
             else:
                 ws.connect_to_server()
 
+        def requested(request: Any) -> None:  # each hop of a redirect, too
+            if opened == 0:
+                result["first"].append(request.url)
+            try:
+                if request.is_navigation_request() and request.frame == page.main_frame:
+                    result["pages"].append(request.url)
+            except Exception:  # a window that is gone, or not there yet
+                pass
+
         ctx.route("**/*", guard)
-        if hasattr(ctx, "route_web_socket"):
+        if hasattr(ctx, "route_web_socket"):  # Playwright 1.48; FilterProxy sees them anyway
             ctx.route_web_socket("**/*", ws_guard)
-        elif not Browser.warned_ws:
-            Browser.warned_ws = True
-            log("warning: this Playwright cannot filter WebSockets (needs 1.48 or newer); "
-                "run ZAP with ZAP_EGRESS_PUBLIC_ONLY=true so it refuses private addresses itself")
-        page = ctx.new_page()
+        page, opened = ctx.new_page(), 0
         ctx.on("page", lambda p: p.close() if p != page else None)  # no pop-ups
-        result: dict[str, Any] = {"error": None, "blocked": blocked, "answer": None, "title": ""}
+        ctx.on("request", requested)
         try:
-            for i, url in enumerate(urls):
+            for opened, url in enumerate(urls):
                 try:
                     page.goto(url, wait_until="load")
                 except Exception as e:  # timeouts, DNS, refused: the HAR still has what loaded
-                    if i == 0:
+                    if opened == 0:
                         result["error"] = str(e).splitlines()[0][:200]
                 page.wait_for_timeout(int(self.settle * 1000))
             try:
@@ -995,23 +1199,40 @@ class Browser:
         return result
 
 
-def har_evidence(har: Path) -> dict:
-    """What the main document showed, for the report (local only)."""
+def hostname(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def har_evidence(har: Path, pages: list[str] | None = None) -> dict:
+    """What the first page that answered showed, for the report (local
+    only). pages are the addresses the window was at; other documents are
+    frames."""
     try:
         entries = json.loads(har.read_text(encoding="utf-8"))["log"]["entries"]
     except (OSError, ValueError, KeyError):
         return {}
-    doc = None
-    for e in entries:
+
+    def document(e: dict) -> bool:
+        if pages and e.get("request", {}).get("url") not in pages:
+            return False
         mime = (e.get("response", {}).get("content", {}).get("mimeType") or "").lower()
-        if e.get("_resourceType") == "document" or (e.get("_resourceType") is None and "html" in mime):
-            status = e.get("response", {}).get("status", 0)
-            if doc is None or 300 <= doc["response"].get("status", 0) < 400:
-                doc = e
-            if status and not 300 <= status < 400:
-                break
-    if not doc:
+        return e.get("_resourceType") == "document" or (e.get("_resourceType") is None and "html" in mime)
+
+    def rank(e: dict) -> int:
+        status = e.get("response", {}).get("status") or 0
+        if status <= 0:
+            return 3  # no answer
+        if 300 <= status < 400:
+            return 2  # a redirect to nowhere
+        return int(status in GATEWAY)  # ZAP or its guard says why it got none
+
+    docs = [e for e in entries if document(e)]
+    if not docs:
         return {"entries": len(entries)}
+    doc = min(docs, key=rank)  # the first of the best
     resp = doc["response"]
     hdrs: dict[str, str] = {}
     for h in resp.get("headers") or []:
@@ -1046,6 +1267,56 @@ def har_evidence(har: Path) -> dict:
     return ev
 
 
+# What ZAP and its guard answer with when a site can't be reached.
+GATEWAY = (502, 504)
+# Rules for code that a page loads, from wherever it loads it.
+CLIENT_SIDE = {"js", "css", "script", "cdn"}
+
+
+def vendor_domains(tech: dict) -> set[str]:
+    """The domains that a technology's rules for scripts and addresses name:
+    what a page loads from there is the product."""
+    return {d for r in tech.get("rules") or [] if r["in"] in ("script", "url")
+            for lit in r.get("literals") or [] for d in domains_in(lit)}
+
+
+def domain(host: str) -> str:
+    """The domain a host name belongs to, near enough: www.a.example.com and
+    b.example.com share example.com, a.co.uk and b.co.uk nothing."""
+    labels = host.lower().split(".")
+    second_level = len(labels) > 2 and len(labels[-1]) == 2 and len(labels[-2]) <= 3
+    return ".".join(labels[-3 if second_level else -2:])
+
+
+def same_place(a: str, b: str) -> bool:
+    """Whether a host that the browser was led to can be the one visited: the
+    same domain or the same address."""
+    if a == b or (not is_ip(a) and not is_ip(b) and domain(a) == domain(b)):
+        return True
+    return bool(addresses(a) & addresses(b))
+
+
+def counted(tech: dict, detection: dict, hosts: set[str], added: list[str], first: set[str]) -> list[dict]:
+    """The responses that show the product on the visited hosts, of all those
+    it was detected in (fpcheck har). Left out are answers about a site rather
+    than from it; the server of a third party; and an address that only
+    matches because this script asked for it (added: paths it opened by
+    itself; first: what was asked for before that)."""
+    domains = vendor_domains(tech)
+    out = []
+    for h in detection.get("at") or []:
+        if h["status"] <= 0 or h["status"] in GATEWAY:
+            continue
+        kinds, host = set(h["in"]), hostname(h["url"])
+        if h["url"] not in first and any(p in h["url"] for p in added):
+            kinds.discard("url")
+        if host not in hosts and not any(host == d or host.endswith("." + d) for d in domains):
+            kinds &= CLIENT_SIDE
+        if kinds:
+            out.append(h)
+    return out
+
+
 def classify(row: dict, strict: bool = False) -> str:
     """The outcome of one visit, from the facts recorded for it."""
     if row.get("skipped"):
@@ -1056,8 +1327,9 @@ def classify(row: dict, strict: bool = False) -> str:
         independent = True
     ev = row.get("evidence") or {}
     status = ev.get("status")
-    reached = isinstance(status, int) and status > 0 and not ev.get("guard")
-    if not detected and not reached:
+    reached = isinstance(status, int) and status > 0 and not 300 <= status < 400 and status not in GATEWAY
+    # A redirect that led nowhere may show the product all the same ("at").
+    if not reached and not (detected and row.get("at")):
         return "unreachable"
     if human == "no":
         return "false_positive" if detected else "not_product"
@@ -1108,43 +1380,54 @@ class Results:
 
     def __init__(self, work: Path):
         self.path = work / "results.jsonl"
-        self.rows: list[dict] = []
+        self.by_tech: dict[str, list[dict]] = {}
         if self.path.exists():
             for line in self.path.read_text(encoding="utf-8").splitlines():
                 if line.strip():
                     try:
-                        self.rows.append(json.loads(line))
-                    except ValueError:
+                        row = json.loads(line)
+                        self.by_tech.setdefault(row["tech"], []).append(row)
+                    except (ValueError, KeyError, TypeError):
                         pass
 
     def add(self, row: dict) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row, sort_keys=True) + "\n")
-        self.rows.append(row)
+        self.by_tech.setdefault(row["tech"], []).append(row)
 
-    def latest(self, strict: bool = False) -> dict[str, dict[str, dict]]:
-        """tech -> host -> the latest visit that reached the host (or the
-        latest visit, when none did)."""
-        out: dict[str, dict[str, dict]] = {}
-        for r in sorted(self.rows, key=lambda r: r.get("time", "")):
-            r = dict(r, outcome=classify(r, strict))
-            hosts = out.setdefault(r["tech"], {})
-            prev = hosts.get(r["host"])
+    def hosts(self, tech: str, strict: bool = False) -> dict[str, dict]:
+        """host -> the latest visit that reached the host (or the latest
+        visit, when none did). What a person said about a host holds for
+        later visits, until one says something else."""
+        out: dict[str, dict] = {}
+        said: dict[str, str] = {}
+        for r in sorted(self.by_tech.get(tech, []), key=lambda r: r.get("time", "")):
+            host = r["host"]
+            if r.get("human"):
+                said[host] = r["human"]
+            r = dict(r, human=said.get(host))
+            r["outcome"] = classify(r, strict)
+            prev = out.get(host)
             if prev is None or r["outcome"] not in NOT_REACHED or prev["outcome"] in NOT_REACHED:
-                hosts[r["host"]] = r
+                out[host] = r
         return out
 
-    def visited(self, tech: str) -> set[str]:
-        return {r["host"] for r in self.rows if r.get("tech") == tech}
+    def latest(self, strict: bool = False) -> dict[str, dict[str, dict]]:
+        """tech -> host -> the visit that counts (hosts)."""
+        return {tech: self.hosts(tech, strict) for tech in self.by_tech}
 
-    def confirmed(self, tech: str) -> int:
-        return sum(1 for r in self.latest().get(tech, {}).values() if r["outcome"] == "confirmed")
+    def visited(self, tech: str) -> set[str]:
+        return {r["host"] for r in self.by_tech.get(tech, [])}
+
+    def confirmed(self, tech: str, strict: bool = False) -> int:
+        return sum(1 for r in self.hosts(tech, strict).values() if r["outcome"] == "confirmed")
 
 
 def summarize(results: Results, field_path: Path, report_path: Path, db: dict, strict: bool) -> dict:
-    """Recompute field.json for the technologies with results (others are
-    kept) and write the local report."""
+    """Recompute field.json for the technologies with results and write the
+    local report. A technology whose hosts were never reached keeps its
+    record, unless the record comes from visits that no longer count."""
     names = {t["id"]: t for t in db["technologies"]}
     field = {"techs": {}}
     if field_path.exists():
@@ -1170,6 +1453,10 @@ def summarize(results: Results, field_path: Path, report_path: Path, db: dict, s
                 sources.add(r.get("source") or "")
                 oracles.add("human" if r.get("human") == "yes" else r.get("oracle") or "")
         if not any(rec.values()):
+            if tech in techs and any(o in count_as for r in results.by_tech[tech]
+                                     for o in (r.get("outcome"), classify(r, strict))):
+                del techs[tech]
+                log(f"{tech}: none of its visits counts any more; its record is gone from {field_path.name}")
             continue
         rec.update(versions=sorted(versions)[:12], sources=sorted(sources - {""}),
                    oracles=sorted(oracles - {""}), last=last)
@@ -1209,7 +1496,8 @@ def write_report(latest: dict, names: dict, path: Path) -> None:
             lines.append(f"- **{t}** {r['outcome']} at `{r.get('url')}` ({r.get('source')}/{r.get('oracle')}): "
                          f"status {ev.get('status')}, title {ev.get('title')!r}, server {ev.get('server')!r}, "
                          f"powered-by {ev.get('powered_by')!r}, generator {ev.get('generator')!r}, "
-                         f"cookies {', '.join(ev.get('cookies') or []) or '-'}")
+                         f"cookies {', '.join(ev.get('cookies') or []) or '-'}"
+                         + (f"; detected only at {', '.join(r['elsewhere'])}" if r.get("elsewhere") else ""))
     for t in sorted(latest):
         tech = names.get(t, {"name": t})
         lines += ["", f"## {tech['name']} (`{t}`)", "", "| outcome | host | source | oracle | version | status | title | server |",
@@ -1250,7 +1538,7 @@ def apply_field(db_path: Path, field_path: Path, min_confirmed: int) -> list[str
 
 
 def dump_db(db: dict) -> str:
-    return json.dumps(db, indent=1, ensure_ascii=False) + "\n"
+    return json.dumps(db, indent=1) + "\n"
 
 
 # ------------------------------------------------------------------- CLI -----
@@ -1274,7 +1562,7 @@ def read_targets(path: Path) -> list[tuple[str, str]]:
     return out
 
 
-def select(techs: list[dict], args: argparse.Namespace, results: Results) -> list[dict]:
+def pick(techs: list[dict], args: argparse.Namespace, results: Results) -> list[dict]:
     ids = {x.strip() for x in (args.tech or "").split(",") if x.strip()}
     cats = {x.strip().lower() for x in (args.category or "").split(",") if x.strip()}
     known = {t["id"] for t in techs}
@@ -1283,7 +1571,7 @@ def select(techs: list[dict], args: argparse.Namespace, results: Results) -> lis
     out = [t for t in techs if (not ids or t["id"] in ids) and (not cats or t["category"].lower() in cats)
            and any(not r.get("version_only") for r in t["rules"])]
     if not args.redo:
-        out = [t for t in out if results.confirmed(t["id"]) < args.want]
+        out = [t for t in out if results.confirmed(t["id"], getattr(args, "strict", False)) < args.want]
     out.sort(key=lambda t: (not t.get("cpe"), t["id"]))
     return out[: args.limit] if args.limit else out
 
@@ -1315,13 +1603,14 @@ def run_field(args, techs, providers, curated, fp: FPCheck, mode: str) -> None:
                       "" if args.include_gov else args.exclude_org)
     searcher = Searcher({p.name: p for p in providers}, work / "cache", args.cache_days, args.budget,
                         offline=(mode == "visit"), per_query=args.per_query)
+    targets = read_targets(Path(args.targets)) if getattr(args, "targets", None) else None
+    strict = getattr(args, "strict", False)
     browser = None
     if mode != "search":
-        check_proxy(args.proxy)
-        browser = Browser(args.proxy, args.browser, args.headless, args.timeout, args.settle,
-                          args.allow_posts, args.browser_path)
+        zap = check_proxy(args.proxy, public_only=targets is None and not args.unguarded_proxy)
+        browser = Browser(zap, args.browser, args.headless, args.timeout, args.settle,
+                          args.allow_posts, args.browser_path, excl)
     visits, stats, stop = 0, {}, False
-    targets = read_targets(Path(args.targets)) if getattr(args, "targets", None) else None
     try:
         for i, tech in enumerate(techs, 1):
             if stop:
@@ -1340,7 +1629,7 @@ def run_field(args, techs, providers, curated, fp: FPCheck, mode: str) -> None:
             else:
                 cands = gather(tech, plan_queries(tech, providers, cur), searcher, excl, done,
                                args.per_tech * 3, stats)
-            have = results.confirmed(tech["id"])
+            have = results.confirmed(tech["id"], strict)
             by_src = {}
             for c in cands:
                 by_src[c.hit.source] = by_src.get(c.hit.source, 0) + 1
@@ -1356,6 +1645,8 @@ def run_field(args, techs, providers, curated, fp: FPCheck, mode: str) -> None:
                 row = visit_one(tech, c, cur, browser, fp, work, args)
                 quit_now = row.pop("quit", False)
                 results.add(row)
+                if row["outcome"] == "skipped":
+                    continue
                 made += 1
                 visits += 1
                 if row["outcome"] == "confirmed":
@@ -1387,8 +1678,9 @@ def visit_one(tech: dict, c: Candidate, cur: dict, browser: Browser, fp: FPCheck
     row: dict[str, Any] = {"time": now(), "tech": tech["id"], "host": hit.key, "url": hit.url(),
                            "source": hit.source, "oracle": c.oracle, "query": c.query.q, "why": c.query.why}
     listed = c.oracle == "listed"
-    if not listed and not public_host(hit.host):
-        row.update(skipped=True, error="resolves to an address that isn't public")
+    reason = None if listed else browser.excl.why_host(hit.host)
+    if reason:
+        row.update(skipped=True, error=reason)
         row["outcome"] = classify(row)
         log(f"    skipped     {hit.url()}  ({row['error']})")
         return row
@@ -1422,30 +1714,56 @@ def visit_one(tech: dict, c: Candidate, cur: dict, browser: Browser, fp: FPCheck
     except (RuntimeError, ValueError) as e:
         rep = {"detections": [], "error": str(e)}
     found = {d["id"]: d for d in rep.get("detections") or []}
-    d = found.get(tech["id"])
+    d = found.get(tech["id"]) or {}
+    # The host itself, and what it led the window to if that can be the same
+    # place, or if you looked at the page and said it is the product.
+    hosts = {hit.host.lower()} | {h for h in map(hostname, nav.get("pages") or [])
+                                  if h and (answer == "yes" or same_place(h, hit.host.lower()))}
+    at = counted(tech, d, hosts, paths[1:3], set(nav.get("first") or []))
+    best = max(at, key=lambda h: len(h.get("version") or ""), default={})
     row.update(paths=paths[:3], human=answer, error=nav.get("error") or rep.get("error"),
-               detected=bool(d) and not d.get("implied"), implied=bool(d) and bool(d.get("implied")),
-               version=(d or {}).get("version") or "", via=(d or {}).get("via") or "",
+               detected=bool(at), implied=bool(d.get("implied")),
+               version=best.get("version") or "", via=best.get("via") or "", at=[h["url"] for h in at][:5],
+               elsewhere=[f"{h['url'][:120]} (status {h['status']}, {h['via'][:80]})"
+                          for h in d.get("at") or [] if h not in at][:5],
                also=sorted(f"{x['id']} {x.get('version') or ''}".strip() for x in found.values() if x["id"] != tech["id"])[:20],
-               blocked=nav.get("blocked")[:20], evidence=har_evidence(har),
+               blocked=nav.get("blocked")[:20], evidence=har_evidence(har, nav.get("pages")),
                har=str(har.relative_to(work)) if har.exists() else "")
-    row["outcome"] = classify(row)
+    row["outcome"] = classify(row, getattr(args, "strict", False))
     ev = row["evidence"]
     detail = (f"{tech['id']} {row['version']} via {row['via']}".strip() if row["detected"]
               else f"status {ev.get('status')} title {ev.get('title')!r} server {ev.get('server')!r}"
               + (" (implied only)" if row["implied"] else "") + (f" [{row['error']}]" if row.get("error") else "")
-              + (f" [{ev['guard']}]" if ev.get("guard") else ""))
+              + (f" [{ev['guard']}]" if ev.get("guard") else "")
+              + (f" [detected only at {row['elsewhere'][0]}]" if row["elsewhere"] else ""))
     log(f"    {row['outcome']:12} {hit.url()}  {hit.source}/{c.oracle}  {detail}")
     return row
 
 
-def check_proxy(proxy: str) -> None:
+def check_proxy(proxy: str, public_only: bool) -> tuple[str, int]:
+    """The host and port of the field-test ZAP. With public_only, stop unless
+    it refuses private addresses itself: only its guard sees the address that
+    a name has at the moment of the connection."""
     u = urllib.parse.urlsplit(proxy)
+    if u.scheme != "http" or not u.hostname:
+        die(f"--proxy {proxy}: expected http://HOST:PORT")
+    zap = (u.hostname, u.port or 8090)
+    start = "Start the field-test ZAP as in README.md, \"Field-testing fingerprints\""
     try:
-        socket.create_connection((u.hostname or "127.0.0.1", u.port or 8090), timeout=5).close()
-    except OSError as e:
-        die(f"nothing is listening on the proxy {proxy} ({e}). Start the field-test ZAP first (README.md, "
-            f"\"Field-testing fingerprints\").")
+        socket.create_connection(zap, timeout=5).close()
+        if not public_only:
+            return zap
+        # Nothing listens there, so a proxy without that setting only fails.
+        conn = http.client.HTTPConnection(*zap, timeout=30)
+        conn.request("GET", "http://127.0.0.1:9/", headers={"Host": "127.0.0.1:9"})
+        answer = conn.getresponse().read(1 << 20)
+        conn.close()
+    except (OSError, http.client.HTTPException) as e:
+        die(f"no proxy answers at {proxy} ({e}). {start}.")
+    if b"ZAP_EGRESS_PUBLIC_ONLY is set" not in answer:
+        die(f"the proxy {proxy} does not refuse private addresses, so a page could reach your network through it. "
+            f"{start} (ZAP_EGRESS_PUBLIC_ONLY=true), or go on with --unguarded-proxy.")
+    return zap
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1474,6 +1792,8 @@ def main(argv: list[str] | None = None) -> None:
 
     vis = argparse.ArgumentParser(add_help=False)
     vis.add_argument("--proxy", default="http://127.0.0.1:8090", help="the field-test ZAP (default %(default)s)")
+    vis.add_argument("--unguarded-proxy", action="store_true", help="use a proxy that doesn't refuse private "
+                     "addresses itself (without this, only --targets may)")
     vis.add_argument("--browser", default="chromium", choices=("chromium", "firefox"))
     vis.add_argument("--browser-path", help="browser executable to use instead of Playwright's own")
     vis.add_argument("--headless", action="store_true", help="don't show the browser")
@@ -1538,7 +1858,7 @@ def main(argv: list[str] | None = None) -> None:
         args.basis = "all"
     if getattr(args, "confirm", "off") != "off" and args.headless:
         die("--confirm needs the browser on screen: drop --headless")
-    techs = select(fp.plan(args.basis), args, Results(work))
+    techs = pick(fp.plan(args.basis), args, Results(work))
     if args.cmd == "plan":
         cmd_plan(args, techs, providers, curated)
         return
