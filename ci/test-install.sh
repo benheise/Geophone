@@ -16,6 +16,7 @@ export T=$t PAGE_WAIT_SECONDS=1 CHECK_URLS=https://page.test/ PATH="$t/bin:$PATH
 # A world is a folder, $S:
 #   c/NAME.json  the containers, as "docker inspect" shows them
 #   img/, net/   images and networks
+#   vol/NAME/    what ZAP keeps of the keys in a volume, made at the first look
 #   latest       the newest build: "number age-in-hours"
 #   mixed        exists: the sidecar's tag is still on the build before
 #   unsigned     exists: nothing verifies
@@ -41,6 +42,16 @@ hit() { # up, pull or stop: does a signal come now?
   [ "$sig" != KILL ] || kill -KILL "$PPID" 2>/dev/null
 }
 broken() { [ -e "$S/broken" ] && jq -e "$(cat "$S/broken")" "$(file "$1")" >/dev/null; }
+volume() { # container: the folder of what it has at /home/zap
+  local name dir
+  name=$(jq -r '.Mounts[] | select(.Destination == "/home/zap") | .Name' "$(file "$1")") dir=$S/vol/$name
+  if [ ! -e "$dir" ]; then
+    mkdir -p "$dir/ca"; echo "the-key-of-$name" >"$dir/api-key"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$name" -keyout "$S/key" -out "$dir/ca/zap-root-ca.crt" 2>/dev/null
+    cat "$dir/ca/zap-root-ca.crt" "$S/key" >"$dir/ca/zap-root-ca.pem"
+  fi
+  echo "$dir"
+}
 args=("$@"); last=${args[-1]}
 case "$*" in
   info | version | "compose version" | "buildx version") ;;
@@ -65,14 +76,14 @@ case "$*" in
   "ps --filter publish=8090"*) ;;
   "port zap") has zap && jq -r '.HostConfig.PortBindings | to_entries[] | .key as $k | .value[] | "\($k) -> \(.HostIp):\(.HostPort)"' "$(file zap)" ;;
   "exec zap zap-launcher ca") has zap && jq -r '"CA of \(.Mounts[] | select(.Destination == "/home/zap") | .Name)"' "$(file zap)" ;;
-  "cp "*:/home/zap/*" -") name=${2%%:*} f=${2##*/}; has "$name" || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
-    volume=$(jq -r '.Mounts[] | select(.Destination == "/home/zap") | .Name' "$(file "$name")"); d=$(mktemp -d)
-    pem() { printf -- '-----BEGIN %s-----\n%s\n-----END %s-----\n' "$1" "$(base64 <<<"$volume")" "$1"; }
-    case "$f" in api-key) echo "the-key-of-$volume" ;; *) pem CERTIFICATE; [ "$f" = zap-root-ca.crt ] || pem "PRIVATE KEY" ;; esac >"$d/$f"
-    tar -c -C "$d" "$f"; rm -r "$d" ;;
+  "cp "*:/home/zap/*" -") name=${2%%:*}; has "$name" || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
+    tar -c -C "$(volume "$name")" "${2#*:/home/zap/}" ;;
+  "cp - zap:/home/zap") tar -x --no-same-owner -C "$(volume zap)" ;;
+  "restart "*) log "$*" ;;
   inspect*) has "$last" || { echo "Error: No such object: $last" >&2; exit 1; }
     f=$(file "$last")
     case "$*" in
+      *"{{.State.ExitCode}}"*) jq -r '"\(.Config.Image) \(.State.Status) 0 "' "$f" ;;
       *"{{.Config.Image}}"*) jq -r .Config.Image "$f" ;;
       *"{{.Image}}"*) jq -r .Image "$f" ;;
       *working_dir*) jq -r '.Config.Labels["com.docker.compose.project.working_dir"]' "$f" ;;
@@ -246,6 +257,21 @@ what="run again with a new compose file and a setting that the proxy doesn't wor
 expect 1 "works neither with" "${install[@]}" --dir "$DIR"
 is zap '.HostConfig.PidsLimit == 300' "the compose file from before is back"
 
+world "run again while ZAP's root CA is damaged"
+expect 0 "is running" "${install[@]}" --dir "$DIR" --listen 192.168.1.3
+sed -i 's/pids_limit: 256/pids_limit: 300/' "$t/src/deploy/portainer-stack.yml"
+cp "$DIR/docker-compose.yml" "$S/compose.yml"; echo x >"$S/vol/geophone_zap-data/ca/zap-root-ca.pem"
+note="a restart would be the end of it" expect 1 "not touched. Put a copy of the keys back first" "${install[@]}" --dir "$DIR"
+cmp -s "$S/compose.yml" "$DIR/docker-compose.yml" || fail "$what: the compose file from before is not back"
+! grep -q '^up' "$S/log" 2>/dev/null || fail "$what: it is started again"
+what="the night after that"
+expect 1 "is damaged" "$DIR/update.sh"; grep -q "works: healthy" "$S/out" || fail "$what: the proxy isn't looked at"
+what="a copy is put back"
+expect 0 "the proxy works with them" "$DIR/update.sh" --restore "$(ls "$DIR/backup")"
+what="and then the installer"
+expect 0 "is running" "${install[@]}" --dir "$DIR"
+is zap '.HostConfig.PidsLimit == 300' "the new compose file is in use"
+
 world "the timer"
 cat >"$t/timer.sh" <<'E'
 # With folders for systemd that only this process sees
@@ -285,11 +311,13 @@ for c in zap zap-sidecar; do   # the stack's defaults aside, all is as before; i
   [ "$same" = true ] || fail "$what: the $c container's settings changed"
 done
 [ ! -e "$S/c/zap-replaced.json" ] || fail "$what: the old container is still there"
-grep -qx "$(base64 <<<zap_zap-data)" "$DIR"/backup/*/ca/zap-root-ca.pem || fail "$what: no copy of the root CA, or another one"
+cmp -s "$S/vol/zap_zap-data/ca/zap-root-ca.pem" "$DIR"/backup/*/ca/zap-root-ca.pem || fail "$what: no copy of the root CA, or another one"
 
 world "a takeover by a build that doesn't work"; portainer; echo '.Config.Image | endswith("11")' >"$S/broken"
 expect 1 "putting the previous containers back" "${install[@]}" --dir "$DIR"; back
 world "a takeover by images that don't verify"; portainer; touch "$S/unsigned"
+expect 1 "The running container was not touched" "${install[@]}" --dir "$DIR"; untouched
+world "a takeover of a proxy whose root CA is damaged"; portainer; mkdir -p "$S/vol/zap_zap-data/ca"; echo x | tee "$S/vol/zap_zap-data/ca/zap-root-ca.pem" >"$S/vol/zap_zap-data/api-key"
 expect 1 "The running container was not touched" "${install[@]}" --dir "$DIR"; untouched
 world "a takeover while a publish is under way"; portainer; echo "5 20" >"$S/latest"; touch "$S/mixed"
 expect 1 "The running container was not touched" "${install[@]}" --dir "$DIR"; untouched

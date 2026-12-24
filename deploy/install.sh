@@ -261,6 +261,7 @@ installed() { grep -q '^CURRENT=.' "$DIR/.state" 2>/dev/null; }
 # the files as they are now. The nightly runs then try again, and fail.
 unproven() { grep -q '^UNPROVEN=.' "$DIR/.state" 2>/dev/null; }
 KEPT=$DIR/docker-compose.yml.previous   # the last one that worked, until the new one does
+marked=""   # did this run set that mark?
 if [ "$OLD" = ours ] && [ -e "$DIR/docker-compose.yml" ]; then
   new=(-f "$TMPD/docker-compose.yml")
   [ ! -e "$OVERRIDE" ] || new+=(-f "$OVERRIDE")
@@ -272,7 +273,7 @@ if [ "$OLD" = ours ] && [ -e "$DIR/docker-compose.yml" ]; then
     cp -p "$DIR/docker-compose.yml" "$KEPT.new"
     mv -f "$KEPT.new" "$KEPT"
   fi
-  if installed && ! unproven; then echo "UNPROVEN=1" >>"$DIR/.state"; fi
+  if installed && ! unproven; then echo "UNPROVEN=1" >>"$DIR/.state"; marked=1; fi
 fi
 install -m 0755 "$TMPD/deploy/update.sh" "$TMPD/scripts/verify-image.sh" "$DIR/"
 install -m 0644 "$TMPD/docker-compose.yml" "$DIR/docker-compose.yml"
@@ -439,8 +440,14 @@ updater() { # fails when update.sh does (pipefail)
 if [ "$OLD" = ours ] && installed; then
   step "Starting the build that runs here with the new files"
   was=$(docker inspect -f '{{.State.Health.Status}}' zap 2>/dev/null) || was=missing
-  if updater --apply; then
+  rc=0; updater --apply || rc=$?
+  if [ "$rc" = 0 ]; then
     :
+  elif [ "$rc" = 3 ]; then
+    # ZAP would not come back from a restart, so the files from before stay, too
+    [ ! -e "$KEPT" ] || mv -f "$KEPT" "$DIR/docker-compose.yml"
+    [ -z "$marked" ] || sed -i '/^UNPROVEN=/d' "$DIR/.state"
+    die "the running containers were not touched. Put a copy of the keys back first (above), then run this again."
   elif [ -e "$KEPT" ] && ! cmp -s "$KEPT" "$DIR/docker-compose.yml"; then
     note "trying it with the docker-compose.yml from before"
     cp -p "$KEPT" "$DIR/docker-compose.yml"

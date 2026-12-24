@@ -1,10 +1,11 @@
 # shellcheck shell=bash
 # The world that the tests of deploy/update.sh run in, with stand-ins for
 # docker, cosign, curl and verify-image.sh: no containers, no network. Sourced
-# by ci/test-update.sh and ci/test-update-check.sh.
+# by the ci/test-update*.sh.
 root=$(cd "$(dirname "$0")/.." && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 mkdir "$t/bin" "$t/dir"
+limit=$(command -v timeout)
 export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 
 # The world. Builds have one-letter names; a build's digest is its letter in
@@ -31,17 +32,23 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 #   die       exists: update.sh is killed after the next "up", or during the
 #             next "docker restart", which leaves the containers stopped. If it
 #             holds anything, after the "up" that follows
+#   diecp     exists: it is killed after the next "docker cp" into the volume
 #   term      exists: update.sh is told to stop during the next "up"
-#   log       what was done: up, down, pull, rm, verify, ping, cp, restart
+#   log       what was done: up, down, pull, rm, verify, ping, cp, restart, stop
 #   notified  the notifications
 #   running   the containers' images; started how Docker fared with them, and
 #             sidecar-started, if it exists, with the sidecar
 #   volume    what ZAP's volume has of the keys. An "up" without one makes them,
-#             and every start writes the certificate that ZAP uses into it
+#             and every start writes the certificate that ZAP uses into it. As
+#             compose does, an "up" leaves alone what runs already
 #   own-ca    exists: the root CA that ZAP uses in place of the one in there
 #   env       the variables of ZAP's container
 #   lock      exists: until the proxy is looked at while no update.sh has the lock
 #   cpfails   exists: "docker cp" fails with these words
+#   cplater   exists: so it does after the next "up"
+#   cphangs   exists: "docker cp" stops after the first bytes of a file
+#   theirs    exists: chown and chmod may not change anything
+#   full      exists: the disk is
 #   says      exists: what the health checks answer, as a line of JSON
 #   justnow   exists: the line comes back as soon as someone asks for a page
 #             without the proxy
@@ -49,6 +56,7 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 #   lost      exists: the next "up" loses the volume
 #   keyslater exists: ZAP makes its keys while someone waits for its health
 #   nodocker  exists: Docker's service gives no answer
+#   dockerdies  exists: it gives one more
 cat >"$t/bin/docker" <<'S'
 #!/usr/bin/env bash
 name() { [ -z "$1" ] || printf "\\x${1: -2}"; }   # of a digest or reference
@@ -60,6 +68,8 @@ start() {
     sed '/END CERT/q' >"$T/crt"
   if [ -s "$T/crt" ]; then mkdir -p "$T/volume/ca"; mv "$T/crt" "$T/volume/ca/zap-root-ca.crt"; else rm "$T/crt"; fi
 }
+[ "$1" != version ] || [ ! -e "$T/dockerdies" ] || { mv "$T/dockerdies" "$T/nodocker"; exit 0; }
+[ ! -e "$T/nodocker" ] || [ "$1" = buildx ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
 case "$*" in
   "inspect -f {{.Config.Image}} "*)
     c=z; [ "${*: -1}" = zap ] || c=s
@@ -70,14 +80,17 @@ case "$*" in
     if grep -q "^$c " "$T/running" 2>/dev/null && grep -q running "$T/started"; then echo true; else echo false; fi ;;
   "inspect -f {{.RestartCount}}"*) cat "$T/restarts" ;;
   "inspect zap-replaced" | "inspect zap-sidecar-replaced") [ -e "$T/replaced" ] || exit 1 ;;
-  version) [ ! -e "$T/nodocker" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; } ;;
+  version) ;;
   "inspect zap") grep -q '^z ' "$T/running" 2>/dev/null || exit 1 ;;
   "inspect -f {{with .State.Health}}"*) [ ! -e "$T/says" ] || { cat "$T/says"; exit; }; printf '%s\n' '"unhealthy: a minute ago\n"' '"healthy: queue 0\nmore\n"' "" ;;
   "inspect -f {{range .Config.Env}}"*) cat "$T/env" 2>/dev/null ;;
   "exec zap zap-launcher ca")
     [ ! -e "$T/lock" ] || flock -n "$T/dir/.update.lock" rm "$T/lock" || true
     cat "$T/volume/ca/zap-root-ca.crt" ;;
-  "cp - zap:/home/zap") [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }; tee "$T/tar" | tar -x --no-same-owner -C "$T/volume" ;;
+  "cp - zap:/home/zap")
+    [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }
+    tee "$T/tar" | tar -x --no-same-owner -C "$T/volume"
+    [ ! -e "$T/diecp" ] || { rm "$T/diecp"; kill -KILL "$(cat "$T/pid")"; } ;;
   "cp zap"*:/home/zap/*" -")
     [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }
     f=${2#*:/home/zap/}; echo "cp ${2%%:*}" >>"$T/log"
@@ -86,6 +99,7 @@ case "$*" in
   "restart "*) shift; echo "restart $*" >>"$T/log"
     [ ! -e "$T/die" ] || { rm "$T/die"; echo "exited 0 " >"$T/started"; kill -KILL "$(cat "$T/pid")"; exit; }
     start; echo "running 0 " >"$T/started" ;;
+  "stop "*) shift; echo "stop $*" >>"$T/log"; echo "exited 0 " >"$T/started" ;;
   inspect*) # health
     [ -s "$T/running" ] || { echo; exit 1; }
     [ ! -e "$T/keyslater" ] || { rm "$T/keyslater"; "$T/keys"; start; }
@@ -95,16 +109,17 @@ case "$*" in
     echo "$k" >"$T/restarts"; echo "$st" ;;
   "port zap") echo "8090/tcp -> 0.0.0.0:8090" ;;
   compose*config*) [ ! -e "$T/badconfig" ] || { cat "$T/badconfig" >&2; exit 1; } ;;
-  compose*logs*) echo "zap  | egress guard: visited.example: certificate verification failed" ;;
+  compose*logs*) printf 'zap  | %s\n' "egress guard: visited.example: certificate verification failed" "5 [main] INFO  AbstractParam - Setting config api.key = the-key was null" ;;
   compose*up*)
     [ ! -e "$T/upfails" ] || { echo "Error response from daemon: $(cat "$T/upfails")" >&2; exit 1; }
-    before=$(grep '^s ' "$T/running" 2>/dev/null)
+    before=$(grep '^s ' "$T/running" 2>/dev/null) zap=$(grep '^z ' "$T/running" 2>/dev/null)
     { sed -n 's/^GEOPHONE_IMAGE=/z /p; s/^GEOPHONE_SIDECAR_IMAGE=/s /p' "$T/dir/.env"; } >"$T/running"
     if [ -e "$T/half" ]; then sed -i '/^s /d' "$T/running"; [ ! -s "$T/half" ] || echo "$before" >>"$T/running"; fi
     echo "up $(running)" >>"$T/log"
     [ ! -e "$T/lost" ] || rm -r "$T/lost" "$T/volume"
     [ -e "$T/volume" ] || "$T/keys"
-    start
+    [ "$zap" = "$(grep '^z ' "$T/running")" ] && grep -q running "$T/started" || start
+    [ ! -e "$T/cplater" ] || mv "$T/cplater" "$T/cpfails"
     [ ! -e "$T/term" ] || { rm "$T/term"; kill -TERM "$(cat "$T/pid")"; }
     echo "running 0 " >"$T/started"
     ! is norun || echo 'created 127 exec: "/usr/bin/zap-launcher": no such file or directory' >"$T/started"
@@ -145,9 +160,24 @@ S
 cat >"$t/keys" <<'S'
 #!/usr/bin/env bash
 mkdir -p "$T/volume/ca"
-pem() { printf -- '-----BEGIN %s-----\n%s\n-----END %s-----\n' "$1" "$(date "+$1 %N" | base64)" "$1"; }
-{ pem CERTIFICATE; pem "PRIVATE KEY"; } >"$T/volume/ca/zap-root-ca.pem"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=$(date +%s-%N)" -keyout "$T/key" -out "$T/cert" 2>/dev/null
+cat "$T/cert" "$T/key" >"$T/volume/ca/zap-root-ca.pem"
 date +a-key-made-at-%s-%N >"$T/volume/api-key"
+S
+cat >"$t/bin/timeout" <<'S'
+#!/usr/bin/env bash
+case "$*" in *" docker cp zap"*) [ ! -e "$T/cphangs" ] || { "${@:2}" 2>/dev/null | head -c 700; exit 124; } ;; esac
+exec "${@:2}"
+S
+cat >"$t/bin/chmod" <<'S'
+#!/usr/bin/env bash
+if [ -e "$T/theirs" ]; then echo "Operation not permitted" >&2; exit 1; fi
+PATH=/usr/bin:/bin exec "$(basename "$0")" "$@"
+S
+cp "$t/bin/chmod" "$t/bin/chown"
+cat >"$t/bin/df" <<'S'
+#!/bin/sh
+if [ -e "$T/full" ]; then printf 'Avail\n    0\n'; else PATH=/usr/bin:/bin exec df "$@"; fi
 S
 printf '#!/bin/sh\n' >"$t/bin/cosign"
 printf '#!/bin/sh\n' >"$t/bin/sleep"
@@ -157,7 +187,7 @@ n=$(printf "\\x${1: -2}"); echo "verify $n" >>"$T/log"
 [ -z "${SKIP_PROVENANCE:-}${COSIGN_KEY:-}${WORKFLOW_REF:-}" ] || { echo "the caller's settings came through"; exit 1; }
 ! grep -qx "$n" "$T/unsigned" 2>/dev/null || { echo "FAIL cosign signature"; exit 1; }
 S
-chmod +x "$t"/bin/* "$t/dir/verify-image.sh" "$t/keys"
+/bin/chmod +x "$t"/bin/* "$t/dir/verify-image.sh" "$t/keys"
 echo 0 >"$t/restarts"
 touch "$t/dir/docker-compose.yml"
 cat >"$t/dir/.env" <<'E'
@@ -166,19 +196,23 @@ NOTIFY_URL='https://notify.test/a&b'
 HEALTHCHECK_URL=https://hc.test/id # and with a comment
 E
 
-n=0
+n=0 B=$t/dir/backup
 fail() { echo "FAIL  $1"; sed 's/^/      /' "$t/out"; exit 1; }
 expect() { # what, wanted exit code, wanted output (regex), wanted running build, args...
   local what=$1 rc=$2 re=$3 run=$4 got=0 now; shift 4
   : >"$t/log"
   # The pid file is for the stand-in that kills update.sh; exec keeps the pid
   # shellcheck disable=SC2016
-  { timeout 60 bash -c 'echo $$ >"$T/pid"; exec "$0" "$@"' "$root/deploy/update.sh" "$@" >"$t/out" 2>&1 || got=$?; } 2>/dev/null
+  { "$limit" 60 bash -c 'echo $$ >"$T/pid"; exec "$0" "$@"' "$root/deploy/update.sh" "$@" >"$t/out" 2>&1 || got=$?; } 2>/dev/null
   now=$(sed -n 's/^GEOPHONE_IMAGE=//p' "$t/dir/.env")
   [ -z "$now" ] || now=$(printf "\\x${now: -2}")
   if [ "$got" != "$rc" ] || { [ -n "$re" ] && ! grep -Eq "$re" "$t/out"; } || [ "$now" != "$run" ]; then fail "$what (exit $got, running '$now')"; fi
   n=$((n + 1)); echo "PASS  $what"
 }
+told() { grep -q "$1" "$t/notified" || fail "nobody is told \"$1\": $(cat "$t/notified")"; }
+says() { grep -Eq "$1" "$t/out" || fail "it doesn't say \"$1\""; }
+silent() { ! grep -Eq "$1" "$t/out" || fail "it says \"$1\""; }
+silence() { [ ! -s "$t/notified" ] || fail "someone is told: $(cat "$t/notified")"; }
 did() { grep -qx "$1" "$t/log" || fail "$2: no \"$1\" in: $(paste -sd, "$t/log")"; }
 didnt() { ! grep -qx "$1" "$t/log" || fail "$2: \"$1\" in: $(paste -sd, "$t/log")"; }
 ago() { echo $(($(date +%s) - $1 * 3600)); }   # hours
@@ -186,6 +220,7 @@ built() { # name age-hours commit [sidecar-commit [sidecar-age]]; CI builds the 
   echo "$1 $(ago "$2") $3 $(ago "${5:-$(($2 - 1))}") ${4:-$3}" >>"$t/builds"
 }
 latest() { built "$@"; echo "$1" >"$t/latest"; }
+newest() { find "$B" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort | tail -n 1; }
 pair() { printf 'ghcr.io/benheise/geophone@sha256:%064x ghcr.io/benheise/geophone-sidecar@sha256:%064x\n' "'$1" "'$1"; }   # build
 hours_pass() { awk -v s="$(awk "BEGIN {print int($1 * 3600)}")" '/^SEEN=/ { $3 -= s } 1' "$t/dir/.state" >"$t/s" && cp "$t/s" "$t/dir/.state"; }
 fresh() { # build age-hours commit: a machine where it was just installed
