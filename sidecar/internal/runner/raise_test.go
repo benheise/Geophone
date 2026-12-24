@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,6 +178,54 @@ func TestLimitsOfAPage(t *testing.T) {
 	}
 	if b := findings(dir); n != 5 || strings.Count(b, `"Finding Limit Reached"`) != 2 {
 		t.Errorf("%d more of the hostile site are recorded", n)
+	}
+}
+
+// Any page can make requests to a site without saying who it is, and with
+// addresses of its choice. That leaves room for what the site's own pages do.
+func TestLeaksAreCountedByPage(t *testing.T) {
+	rules, err := detect.ParseSecretRules("[[rules]]\nid = \"a\"\nregex = '''\\ba{40}\\b'''\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := &Set{Message: []detect.Detector{detect.NewLeaksDetector(rules, []byte("k"))}}
+	dir := t.TempDir()
+	s := NewSink(dir, "", 60, nil)
+	s.setLimits(20)
+	if err := s.SetSession("x"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	recorded := func(address, body string, headers map[string]string) int {
+		before, _, _, _ := s.Stats()
+		m := testMsg(1, address, "", "")
+		m.ReqBody = []byte(body)
+		for name, value := range headers {
+			m.ReqHeader.Set(name, value)
+		}
+		set.Inspect(context.Background(), m, s.Emit)
+		after, _, _, _ := s.Stats()
+		return after - before
+	}
+	n := 0
+	for i := range 10 {
+		q := url.Values{}
+		for j := range 5 {
+			q.Add("u", fmt.Sprintf("https://x.example/?a%d_token=1a2b3c4d5e6f7a8b9c%02d", 10*i+j, j))
+		}
+		n += recorded("https://shop.test/?"+q.Encode(), "", map[string]string{"Sec-Fetch-Site": "cross-site"})
+	}
+	if n != 21 {
+		t.Errorf("%d findings of unknown pages are recorded", n)
+	}
+	const password = `{"password":"hunter22"}`
+	for _, page := range []string{"shop.test", "news.example"} {
+		if n := recorded("https://t.tracker.example/c", password, map[string]string{"Origin": "https://" + page}); n != 1 {
+			t.Errorf("%d findings about %s are recorded", n, page)
+		}
+	}
+	if n := recorded("https://t.tracker.example/c", password, map[string]string{"Sec-Fetch-Site": "cross-site"}); n != 1 {
+		t.Errorf("%d findings of an unknown page are recorded about another site", n)
 	}
 }
 

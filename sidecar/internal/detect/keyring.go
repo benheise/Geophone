@@ -63,14 +63,15 @@ func (c *credential) usedBy(page string) bool {
 	return c.owner != "" && (page == "" || slices.Contains(c.pages, page))
 }
 
-// at reports whether a site has the credential anyway.
-func (c *credential) at(site string) bool {
-	return c.owner == site || slices.Contains(c.from, site) || namedIn(c.value, site)
+// at reports whether a site has the credential anyway, or is to have it at one
+// of its hosts.
+func (c *credential) at(site, host string) bool {
+	return c.owner == site || slices.Contains(c.from, site) || namedIn(c.value, site, host)
 }
 
 // namedIn reports whether a JSON Web Token says that it comes from a site, or
-// is meant for it.
-func namedIn(token, site string) bool {
+// is meant for it, or for the project at Google that a host belongs to.
+func namedIn(token, site, host string) bool {
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
 		return false
@@ -91,8 +92,18 @@ func namedIn(token, site string) bool {
 		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
 			s = u.Hostname()
 		}
-		return s != "" && serviceOf(s) == site
+		return s != "" && (serviceOf(s) == site || ofProject(s, strings.ToLower(host)))
 	})
+}
+
+// ofProject reports whether a host is that of the database or of a function of
+// a project at Firebase, whose name its tokens are for.
+func ofProject(name, host string) bool {
+	if host == name+".firebaseio.com" || strings.HasSuffix(host, "-"+name+".cloudfunctions.net") {
+		return true
+	}
+	rest, ok := strings.CutPrefix(host, name+"-default-rtdb.")
+	return ok && (rest == "firebaseio.com" || strings.HasSuffix(rest, ".firebasedatabase.app"))
 }
 
 // serviceOf is SiteOf for the site that a credential goes to or comes from.
@@ -100,6 +111,8 @@ func namedIn(token, site string) bool {
 // sites of their own, because the names beside them are given to customers.
 func serviceOf(host string) string {
 	h := strings.TrimSuffix(strings.ToLower(host), ".")
+	// AWS AppSync has a second host for each API, for its subscriptions.
+	h = strings.Replace(h, ".appsync-realtime-api.", ".appsync-api.", 1)
 	switch {
 	case strings.HasSuffix(h, ".googleapis.com") && h != "storage.googleapis.com" && !strings.HasSuffix(h, ".storage.googleapis.com"):
 		return "google.com" // whose accounts and securetoken give out the tokens
@@ -140,7 +153,8 @@ func (k *keyring) touch(c *credential) {
 
 // add remembers a credential. When there are too many, one of the same site
 // goes, or of the site that has the most, so that no site can push out what is
-// known of the others: the one that wasn't seen for longest.
+// known of the others: one that nobody was seen to use, or else the one that
+// wasn't seen for longest.
 func (k *keyring) add(c *credential) {
 	count := map[string]int{}
 	for _, o := range k.all {
@@ -151,7 +165,7 @@ func (k *keyring) add(c *credential) {
 			count = map[string]int{c.site(): own}
 		}
 		k.drop(slices.MinFunc(k.all, func(a, b *credential) int {
-			return cmp.Or(cmp.Compare(count[b.site()], count[a.site()]), cmp.Compare(a.used, b.used))
+			return cmp.Or(cmp.Compare(count[b.site()], count[a.site()]), cmp.Compare(min(len(a.pages), 1), min(len(b.pages), 1)), cmp.Compare(a.used, b.used))
 		}))
 	}
 	if k.byTail == nil {
@@ -186,8 +200,14 @@ func (k *keyring) in(text string, found func(c *credential, at int)) {
 	compared := 0
 	for end := tailLen; end <= len(text) && compared < maxCompare; end++ {
 		for _, c := range k.byTail[text[end-tailLen:end]] {
-			if compared += len(c.value); strings.HasSuffix(text[:end], c.value) {
-				found(c, end-len(c.value))
+			// From the end, and counted only as far as they are alike: a site
+			// can have many long ones with the same end
+			n := 0
+			for n < len(c.value) && n < end && c.value[len(c.value)-1-n] == text[end-1-n] {
+				n++
+			}
+			if compared += n + 1; n == len(c.value) {
+				found(c, end-n)
 			}
 		}
 	}
@@ -206,12 +226,16 @@ func tokenValue(s string) string {
 // publicValue matches keys that are public (of Stripe, Mapbox and Braintree),
 // and the names of payments at Stripe and PayPal, which are of use only to
 // whoever has the secret key as well.
-var publicValue = regexp.MustCompile(`^(?:pk[_.]|cs_(?:live|test)_|(?:production|sandbox)_[0-9a-z]{8}_[0-9a-z]{16}$|(?:EC|BA)-[0-9A-Z]{17}$)`)
+var publicValue = regexp.MustCompile(`^(?:pk[_.]|cs_(?:live|test)_|(?:production|sandbox)_[0-9a-z]{8}_[0-9a-z]{16}$|(?:(?:EC|BA)-)?[0-9A-Z]{17}$)`)
 
 // isToken reports whether a value looks like a credential, and not like a
 // word, a number, a time or an address.
 func isToken(s string) bool {
-	if len(s) < minToken || len(s) > maxToken || strings.Contains(s, "://") || strings.Contains(s, "@") || publicValue.MatchString(s) {
+	if len(s) < minToken || len(s) > maxToken || strings.Contains(s, "://") || publicValue.MatchString(s) {
+		return false
+	}
+	// WordPress has user|time|token|hash, and a user can go by an address.
+	if strings.Contains(s, "@") && strings.Count(s, "|") != 3 {
 		return false
 	}
 	letters, digits := 0, 0
@@ -226,10 +250,14 @@ func isToken(s string) bool {
 	return letters > 3 && digits > 0 && shannon(s) >= 3
 }
 
+// pieces matches the number of a piece: name.0, or nameC1.
+const pieces = `(?:\.\d{1,2}|C\d{1,2})?`
+
 var (
 	// sessionCookie matches the names of cookies by which a site can know who
-	// is signed in, for those that it sets itself.
-	sessionCookie = regexp.MustCompile(`(?i)(?:sess(?:ion)?(?:[_.-]?(?:id|key|token))?|sid|auth|token|jwt|remember(?:[_.-]?me)?|identity(?:\.application)?)$` +
+	// is signed in, for those that it sets itself. Some are too long for one
+	// cookie, and come in pieces that are numbered.
+	sessionCookie = regexp.MustCompile(`(?i)(?:sess(?:ion)?(?:[_.-]?(?:id|key|token))?|sid|auth|token|jwt|remember(?:[_.-]?me)?|identity(?:\.application)?|\.aspnetcore\.cookies)` + pieces + `$` +
 		`|^(?:aspsessionid|wordpress_(?:logged_in|sec)_|remember_|s?sess[0-9a-f]{20})\w+$`)
 	// knownCookie matches the names that frameworks and proxies for signing in
 	// give them, and those that say so themselves. Others that a browser sends
@@ -237,7 +265,7 @@ var (
 	knownCookie = regexp.MustCompile(`(?i)^(?:__(?:host|secure)-)?(?:phpsessid|jsessionid|asp\.net_sessionid|aspsessionid\w+|\.aspxauth|connect\.sid|sessionid|session|ci_session|moodlesession\w*` +
 		`|_\w+_session|user_session|(?:laravel|grafana|authelia|authentik)_session|remember_user_token|remember_web_\w+|(?:next-?auth|authjs)\.session-token` +
 		`|\.aspnetcore\.(?:cookies|session|identity\.application)|wordpress_logged_in_\w+|s?sess[0-9a-f]{20}\w+|keycloak_identity|cf_authorization|_oauth2_proxy` +
-		`|(?:auth|access|refresh|id|session)[_-]?token|jwt)$`)
+		`|(?:auth|access|refresh|id|session)[_-]?token|jwt)` + pieces + `$`)
 	// shownCookie matches those with the ID of a session that a service for
 	// signing in tells the applications, so that they know when it ends.
 	shownCookie = regexp.MustCompile(`(?i)^(?:__(?:host|secure)-)?(?:idsrv\.session|(?:auth_session_id|keycloak_session)(?:_legacy)?)$`)
@@ -318,7 +346,7 @@ func (k *keyring) learn(m *Message, page, site string, cross bool) {
 		if c := k.get(value); c == nil {
 			n++
 			k.add(&credential{value: value, from: addSite(nil, site)})
-		} else if !c.at(site) {
+		} else if !c.at(site, "") {
 			c.from = addSite(c.from, site)
 		}
 	}
@@ -328,7 +356,16 @@ func (k *keyring) learn(m *Message, page, site string, cross bool) {
 		}
 	}
 	if to := decode(m.RespHeader.Get("Location")).text; to != "" {
-		byName(to, func(p span) { gives(to[p.from:p.to]) })
+		// What the request had in its address is not from there: any page can
+		// make requests that are sent on with all that they have
+		asked, looked := normal(m.URL.RequestURI()), 0
+		byName(to, func(p span) {
+			if value := tokenValue(to[p.from:p.to]); looked < maxLearnt && isToken(value) {
+				if looked++; !strings.Contains(asked, value) {
+					gives(value)
+				}
+			}
+		})
 	}
 	if strings.Contains(m.MIME, "json") && len(m.RespBody) <= maxTokenAnswer {
 		if low := m.LowerText(); strings.Contains(low, "token") || strings.Contains(low, "jwt") {

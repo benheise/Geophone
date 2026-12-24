@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // LeaksDetector reports credentials in requests to another site than that of
@@ -88,11 +89,14 @@ type sent struct {
 	page, site string
 	seen       map[string]bool // values and names that were found
 	n          int             // findings
+	addresses  int             // those of them that are about addresses
 	emit       Emit
 }
 
-// maxLeaks is how many findings there can be about one request.
-const maxLeaks = 20
+const (
+	maxLeaks         = 20 // findings about one request
+	maxLeakAddresses = 10 // those of them that are about addresses
+)
 
 func (r *sent) first(what string) bool {
 	if r.seen[what] {
@@ -141,10 +145,14 @@ func (r *sent) hide(p *place, value string) {
 	}
 }
 
-// browsersHeader matches the headers that browsers fill in themselves, and so
-// do not have anything of the page in them, but for "Cookie": in that is what
-// the other site has set.
-var browsersHeader = regexp.MustCompile(`^(?:Accept.*|Cache-Control|Connection|Content-.*|Cookie|Dnt|Host|If-.*|Origin|Pragma|Priority|Range|Referer|Sec-(?:Ch|Fetch|Gpc).*|Te|Upgrade.*|User-Agent)$`)
+var (
+	// browsersHeader matches the headers that browsers fill in themselves, and
+	// so do not have anything of the page in them, but for "Cookie": in that is
+	// what the other site has set.
+	browsersHeader = regexp.MustCompile(`^(?:Accept-(?:Charset|Encoding)|Cache-Control|Connection|Content-(?:Encoding|Length)|Cookie|Dnt|Host|If-.*|Origin|Pragma|Priority|Range|Referer|Sec-(?:Ch|Fetch|Gpc).*|Te|Upgrade.*|User-Agent)$`)
+	// freeHeader matches those of the others that a page can send to any site.
+	freeHeader = regexp.MustCompile(`^(?:Accept|Accept-Language|Content-Language|Content-Type|Sec-.*)$`)
+)
 
 // form matches the beginning of a body with names and values.
 var form = regexp.MustCompile(`^[\w.%\[\]-]{1,100}=`)
@@ -157,6 +165,7 @@ func (r *sent) places() []*place {
 	}
 	list := []*place{
 		{name: "address", text: decode(address), address: true},
+		{name: "host name", text: decode(r.URL.Hostname())},
 		{name: "Referer header", text: decode(r.ReqHeader.Get("Referer"))},
 		{name: "body", text: decode(body), form: form.MatchString(body)},
 	}
@@ -165,7 +174,9 @@ func (r *sent) places() []*place {
 			continue
 		}
 		for _, v := range r.ReqHeader[name] {
-			list = append(list, &place{name: name + " header", text: decode(v), allowed: !strings.HasPrefix(name, "Sec-")})
+			if len(v) >= minToken {
+				list = append(list, &place{name: name + " header", text: decode(v), allowed: !freeHeader.MatchString(name)})
+			}
 		}
 	}
 	for _, p := range list {
@@ -178,40 +189,63 @@ func (r *sent) places() []*place {
 
 type encoded struct{ text, base64 string }
 
-// begins are what they begin with: a "{" or a "[" that a quote, white space or
-// another one of the two comes after (the last character has two bits of the
-// next one), or "http".
-var begins = []struct{ first, then string }{
-	{"ey", "ABCDIJKL"}, {"ew", "klmnopqr0123"}, {"Wy", "ABCDIJKL"}, {"Ww", "klmnopqr0123"}, {"W3", "stuv"}, {"W1", "stuv"}, {"aHR0c", "DH"},
+// notAlnum64 are the characters of base64 that are no letters or digits, those
+// of its variant for addresses included.
+const notAlnum64 = "+/-_"
+
+var fromURL64 = strings.NewReplacer("-", "+", "_", "/")
+
+func fromBase64(s string) string {
+	if len(s)%4 == 1 { // six bits are not a byte
+		s = s[:len(s)-1]
+	}
+	b, _ := base64.RawStdEncoding.DecodeString(fromURL64.Replace(s))
+	return string(b)
 }
 
-// inBase64 returns the JSON objects and lists, and the addresses, that a text
-// has in base64, as some scripts send them.
+// inBase64 returns the texts that a text has in base64, as some scripts send
+// what they collect. Anything can be read as base64, but the result is hardly
+// ever text.
 func inBase64(text string) []encoded {
 	var list []encoded
-	for _, begin := range begins {
-		for at := 0; len(list) < maxTokens; {
-			i := strings.Index(text[at:], begin.first)
+	is64 := func(c byte) bool { return isAlnum(rune(c)) || strings.IndexByte(notAlnum64, c) >= 0 }
+	for end := 0; end < len(text) && len(list) < maxTokens; {
+		from := end
+		for from < len(text) && !is64(text[from]) {
+			from++
+		}
+		end = from
+		for end < len(text) && is64(text[end]) {
+			end++
+		}
+		// It can begin after a "/" or a "-", which don't have to belong to it.
+		for from+minToken <= end {
+			if isText(fromBase64(text[from : from+minToken])) {
+				list = append(list, encoded{fromBase64(text[from:end]), text[from:end]})
+				break
+			}
+			i := strings.IndexAny(text[from:end], notAlnum64)
 			if i < 0 {
 				break
 			}
-			at += i
-			s := text[at:]
-			if len(s) < minToken || strings.IndexByte(begin.then, s[len(begin.first)]) < 0 {
-				at += len(begin.first)
-				continue
-			}
-			if i := strings.IndexFunc(s, func(c rune) bool { return !isAlnum(c) && !strings.ContainsRune("+/-_", c) }); i >= 0 {
-				s = s[:i]
-			}
-			at += len(s)
-			b, err := base64.RawURLEncoding.DecodeString(strings.NewReplacer("+", "-", "/", "_").Replace(s[:len(s)-len(s)%4]))
-			if err == nil && len(b) > minToken {
-				list = append(list, encoded{string(b), s})
-			}
+			from += i + 1
 		}
 	}
 	return list
+}
+
+// isText reports whether the beginning of a text looks like one: it has no
+// control characters, and is valid but for a last character that is cut.
+func isText(s string) bool {
+	for i, r := range s {
+		switch {
+		case r == utf8.RuneError:
+			return !utf8.FullRuneInString(s[i:])
+		case r < ' ' && r != '\t' && r != '\n' && r != '\r', 0x7f <= r && r < 0xa0:
+			return false
+		}
+	}
+	return true
 }
 
 func (d *LeaksDetector) look(r *sent) {
@@ -226,7 +260,7 @@ func (d *LeaksDetector) look(r *sent) {
 			r.hide(p, c.value)
 			is, ok := leaked[c]
 			if !ok {
-				is = c.usedBy(r.page) && !c.at(r.site) && !strings.Contains(own, c.value)
+				is = c.usedBy(r.page) && !c.at(r.site, r.URL.Hostname()) && !strings.Contains(own, c.value)
 				leaked[c] = is
 			}
 			if is && !handedOver.MatchString(plain[max(0, at-40):at]) && r.first(c.value) {
@@ -273,7 +307,8 @@ func (d *LeaksDetector) report(r *sent, p *place, key, value string, f Finding) 
 		return
 	}
 	b := Base(d.Name(), r.Message, fmt.Sprintf("%s:%d:%s:%s", f.Name, f.Risk, r.page, key))
-	b.Source = cmp.Or(r.page, r.site)
+	// Any page can make such requests to a site without saying who it is
+	b.Source = cmp.Or(r.page, "unknown pages that send to "+r.site)
 	b.Name, b.Risk, b.Confidence, b.Param, b.Description, b.Solution = f.Name, f.Risk, f.Confidence, f.Param, f.Description, f.Solution
 	b.CWE, b.WASC = 201, 13
 	b.References = []string{"https://cwe.mitre.org/data/definitions/201.html"}
@@ -304,13 +339,17 @@ func (d *LeaksDetector) known(r *sent, p *place, c *credential) {
 		what = fmt.Sprintf("the value of the cookie %q, by which %s knows who is signed in,", c.name, c.owner)
 	}
 	f.Description = fmt.Sprintf("%s sent %s to %s, in the %s of a request. Whoever has it can use it at %s, as a rule in the user's name, until it expires.", r.sender(), what, r.site, p.name, c.owner)
+	low := func(why string) {
+		f.Risk, f.Confidence = Low, ConfLow
+		f.Description += why
+	}
 	switch {
 	case p.allowed:
-		f.Risk, f.Confidence = Low, ConfLow
-		f.Description += fmt.Sprintf(" A page can send this header only if %s allows it (CORS), so that can be one of the application's own services. Then each site that accepts the token can use it at the others.", r.site)
+		low(fmt.Sprintf(" A page can send this header only if %s allows it (CORS), so that can be one of the application's own services. Then each site that accepts the token can use it at the others. If one of the two is not, that one should not have it, whichever was sent it first.", r.site))
 	case r.page == "":
-		f.Risk, f.Confidence = Low, ConfLow
-		f.Description += " The browser didn't say which page that was. One of another site can have the same value for a reason of its own."
+		low(" The browser didn't say which page that was. One of another site can have the same value for a reason of its own.")
+	case strings.Contains(c.owner, ".execute-api.") && strings.Contains(r.site, ".execute-api."):
+		low(" Both are APIs at Amazon's API Gateway, where each has a name of its own, so that can be one application's.")
 	default:
 		f.Description += intended
 	}
@@ -331,7 +370,7 @@ func (r *sent) isOwn(host string) bool {
 var (
 	// usedOnce matches the names of codes that the page has turned in for
 	// something else by the time that it loads scripts, as a rule.
-	usedOnce = regexp.MustCompile(`(?i)^(?:code|ticket)$`)
+	usedOnce = regexp.MustCompile(`(?i)^(?:code|ticket|oauth_token)$`)
 	// oftenAnID matches names that are used for credentials, but also for
 	// numbers that a statistic counts visits by, or that can do little.
 	oftenAnID = regexp.MustCompile(`(?i)^(?:sid|session_?id|\w*client_secret)$`)
@@ -341,6 +380,9 @@ var (
 // that this is one that sites send by mail, and opens that the request was made
 // to show the answer as a page.
 func (d *LeaksDetector) address(r *sent, p *place, name, value string, link, opens bool) {
+	if r.addresses++; r.addresses > maxLeakAddresses {
+		return
+	}
 	f := Finding{Name: "Page Address With a Credential Sent to Another Site", Risk: Medium, Confidence: ConfMedium, Param: name}
 	whose := "an address of its own site"
 	if r.page == "" {
@@ -351,6 +393,10 @@ func (d *LeaksDetector) address(r *sent, p *place, name, value string, link, ope
 	case name == "":
 		f.Confidence = ConfLow
 		what = "what looks like the credential of a link for a new password, a confirmation or an invitation in its path"
+		if uuid.MatchString(value) {
+			f.Risk = Low
+			what += ", if it isn't the number of something"
+		}
 	case usedOnce.MatchString(name) && !link:
 		f.Risk = Low
 		what = fmt.Sprintf("the parameter %q of a sign-in in it, which can be used once", name)
@@ -394,23 +440,27 @@ func (d *LeaksDetector) serverKey(r *sent, p *place, h SecretHit) {
 var (
 	// notSecret matches names of parameters that are credentials for the mask,
 	// but do little harm at another site: signatures, keys that name a
-	// customer, and tokens against forged requests or for the next page of a
-	// list. Passwords are left to fields.
-	notSecret = regexp.MustCompile(csrfName.String() + `|sig$|signature$|key$|^x-|` + passwordName + `$` +
-		`|(?:page|next|prev|previous|continu\w*|sync|cursor|scroll|list|pagination)[_.-]?token$`)
+	// customer, and tokens against forged requests (Laravel's is "_token"), for
+	// the next page of a list, or for an order that waits to be paid. Passwords
+	// are left to fields.
+	notSecret = regexp.MustCompile(csrfName.String() + `|^_token$|sig$|signature$|key$|^x-|` + passwordName + `$` +
+		`|(?:page|next|prev|previous|continu\w*|sync|cursor|scroll|list|pagination|order|checkout|payment|cart|basket)[_.-]?token$`)
 
 	// linkToken matches further names of what a link from a mail opens an
-	// account with, and linkWord what the path of such a link has in it.
+	// account with, and linkWord what the path of such a link has in it, where
+	// a word begins: "presets" has another meaning.
 	linkToken = regexp.MustCompile(`(?i)(?:token|(?:reset|verification|confirmation|activation|invite|invitation)[_-]?code|clerk_ticket)$`)
-	linkWord  = regexp.MustCompile(`(?i)reset|password|recover|confirm|verif|activat|invit|unlock|magic[_-]?(?:link|login)`)
+	linkWord  = regexp.MustCompile(`(?:^|[^A-Za-z]|(?i:forgot|lost|new|change|set|create|e?mail|account|user|member|team|accept))(?i:reset|password(?:[^s]|$)|recover|confirm|verif|activat|invit|unlock|magic[_-]?(?:link|login))` +
+		`|[a-z](?:Reset|Password(?:[^s]|$)|Recover|Confirm|Verif|Activat|Invit|Unlock|Magic(?:Link|Login))`)
 	// longPart matches a credential in the path. Words with "-" between them
 	// have no parts as long.
 	longPart = regexp.MustCompile(`(?i)^[\w.=~+:-]*(?:[0-9a-z]{20}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})[\w.=~+:-]*$`)
+	uuid     = regexp.MustCompile(`(?i)^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 	// wayBack matches the names of parameters for an address that the browser
 	// is to be sent back to after a payment or a sign-in, or that the other
 	// site is to call.
-	wayBack = regexp.MustCompile(`(?i)(?:return|redirect|redir|success|cancel|callback|back|next|continue|service|failure|webhook|notif|confirm|complet|abort|term_?url|relay_?state` +
+	wayBack = regexp.MustCompile(`(?i)(?:return|redirect|redir|success|cancel|(?:^|[\W_]|call|post|go|send|url)back|next|continue|service|failure|webhook|notif|confirm|complet|abort|term_?url|relay_?state` +
 		`|(?:accept|decline|exception|error|pending)[_-]?url|url[_-]?(?:ok|ko|accept|decline|error|pending))[\w.-]{0,20}\]?$`)
 )
 

@@ -309,8 +309,8 @@ why_unhealthy() { # pair
   done
   state=$(page_loads_within "${PAGE_WAIT_SECONDS:-90}") || echo "the proxy is healthy but $state"
 }
-# What the containers say, for this service's log only (see err). The builds
-# before 2026-12-25 have ZAP's API key in theirs
+# What the containers say, for this service's log only (see err). Older builds
+# have ZAP's API key in theirs
 show_logs() {
   { says zap; says zap-sidecar; docker compose logs --no-color --tail 8 2>/dev/null; } | printable |
     sed -E 's/^/   /; s/( api\.key = )[^ ]+/\1(hidden)/' >&2 || true

@@ -41,10 +41,11 @@ applying, so every waiver is revisited.
   frame from the browser. ZAP restarts with its session intact.
 - **The API key** crosses the network only inside TLS (`https://zap/`). It
   is a master key: it reads every captured request and can reconfigure ZAP,
-  including its upstream proxy and root CA. Builds before 2026-12-25 have it
-  in the container's log, where ZAP writes its options at every start. If
-  others could read that log (Portainer users, a log collector), replace the
-  key: stop ZAP, delete `api-key` from its volume, and start it again.
+  including its upstream proxy and root CA. Older builds have it in the
+  container's log, where ZAP writes its options at every start; since then,
+  `docker logs zap 2>&1 | grep api.key` shows `(hidden)`. If others could read
+  a log with the key (Portainer users, a log collector), replace it: stop ZAP,
+  delete `api-key` from its volume, and start it again.
 - **The volume** at `/home/zap` holds the root CA's private key and the
   recorded sessions (the newest `ZAP_SESSION_KEEP`), decrypted. Anyone who can
   read it, a backup or a Portainer admin included, can impersonate any site
@@ -69,7 +70,8 @@ applying, so every waiver is revisited.
   doesn't tell even that of a password). A secret it finds in a message is
   also taken out of the URL and text of every finding about that message, and
   so are the values of parameters and of fields in JSON that are named like a
-  credential, and user names and passwords in URLs. Findings keep the rest
+  credential, and user names and passwords in URLs. Any site can have a text
+  taken out this way by using it as a session cookie. Findings keep the rest
   of the URL, query string included: a credential that no rule knows, in the
   path or in a parameter with an ordinary name, is in them as it is in ZAP's
   own session. So is the beginning of a user name and password in an address

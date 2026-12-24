@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -29,16 +30,18 @@ var (
 	fieldName = regexp.MustCompile(`^(?i:` + passwordName + `|client_secret)`)
 
 	// What stands between the name of a field and its value: in a form or an
-	// address, in JSON (also if the field has a list or an object), and in the
-	// parts of a form. The group is the backslashes before the quotes: there
-	// are more, the more often a text was quoted. In a form, a "+" is a space.
+	// address, in JSON (also if the field has a list or an object) and what
+	// writes names without quotes, such as GraphQL, and in the parts of a form.
+	// The group is the backslashes before the quotes: there are more, the more
+	// often a text was quoted. In a form, a "+" is a space.
 	inForm = regexp.MustCompile(`^\]{0,3}=`)
-	inJSON = regexp.MustCompile(`^\]{0,3}\\*["']` + colon + `(?:\[[\s+]{0,9}|\{(?:[^{}]{0,200}\W)?value\\*["']` + colon + `)?(\\*)["']`)
+	inJSON = regexp.MustCompile(`^\]{0,3}(?:\\*["'])?` + colon + `(?:\[[\s+]{0,9}|\{(?:[^{}]{0,200}\W)?value\\*["']` + colon + `)?(\\*)["']`)
 	inPart = regexp.MustCompile(`^\]{0,3}"[^\r\n]{0,200}\r?\n(?:[\w-]{1,40}:[^\r\n]{0,200}\r?\n){0,5}\r?\n`)
 
-	// The name can also be a value itself: {"name": "password", "value": "x"}.
-	namesField  = regexp.MustCompile(`(?i)(?:name|id|key|type|field|input|label|element|autocomplete)\\*["']?` + colon + `\\*["']$`)
-	valueAfter  = regexp.MustCompile(`^\\*["'](?:[^{}<>]{0,200}\})?(?:[^{}<>]{0,200}[^\w{}<>])?value\\*["']?` + colon + `(\\*)["']`)
+	// The name can also be a value itself: {"name": "password", "value": "x"},
+	// also as user[password].
+	namesField  = regexp.MustCompile(`(?i)(?:name|id|key|type|field|input|label|element|autocomplete)\\*["']?` + colon + `\\*["'](?:[\w.-]{0,40}\[(?:[\w.-]{0,40}\]\[){0,3})?$`)
+	valueAfter  = regexp.MustCompile(`^\]{0,3}\\*["'](?:[^{}<>]{0,200}\})?(?:[^{}<>]{0,200}[^\w{}<>])?value\\*["']?` + colon + `(\\*)["']`)
 	valueBefore = regexp.MustCompile(`(?:^|\W)value\\*["']?` + colon + `(\\*)["']`)
 	plainWord   = regexp.MustCompile(`^[a-z _-]*$`)
 
@@ -51,8 +54,10 @@ var (
 	// address of a page.
 	notPassword = regexp.MustCompile(`(?i)^(?:true|false|null|none|undefined|yes|required|optional|string|text|hidden|visible|enabled|disabled|(?:in)?valid|filled|empty|focus(?:ed)?|blur(?:red)?` +
 		`|touched|dirty|error|missing|weak|medium|good|strong|changed?|reset|(?:un)?set|success|failed|incorrect|wrong|click(?:ed)?|input|submit(?:ted)?)$` +
-		`|^\D*(?:pass|pwd)\D*$|redacted|filtered|masked|^.?[*•x.]+$|^[\[{(<%].*[\]})>%]$|://|^/[\w./-]*$` +
+		`|^\D*(?:pass|pwd)\D*$|redacted|filtered|masked|^.?[*•x.]+$|^(?:\[.*\]|\{.*\}|\(.*\)|<.*>|%[\w.-]*%)$|://|^/[\w./-]*$` +
 		`|\s(?:must|required|at least|characters?|invalid|incorrect|too|match)\b|^(?:must|please|enter|invalid|incorrect|wrong|too)\s`)
+	// inLetters matches words, but not those with a capital letter inside.
+	inLetters = regexp.MustCompile(`^(?:(?:\pL[\p{Ll}\p{Lm}\p{Lo}\pM]*|[\p{Lu}\p{Lo}\pM]+)(?:\s+|$))+$`)
 
 	otpSecret = regexp.MustCompile(`(?i)otpauth://[^\s"'<>]*?[?&]secret=([a-z2-7]{16,200})`)
 )
@@ -109,6 +114,12 @@ func (d *LeaksDetector) fields(r *sent, p *place, opens bool) {
 			return
 		}
 		if !isPassword(s, sure) {
+			return
+		}
+		// A list can have what is wrong with the field, and a pass can be a
+		// ticket.
+		list := strings.HasSuffix(strings.TrimRight(text[name.to:max(name.to, value.from)], "\\\"' +\t\r\n"), "[")
+		if (list || strings.EqualFold(what, "pass")) && inWords(s) {
 			return
 		}
 		r.hide(p, s)
@@ -198,8 +209,11 @@ func (d decoded) valueOf(name span) (value span, sure, ok bool) {
 		return span{from, d.endOfString(from, min(len(d.text), from+maxPassword), m[3]-m[2])}
 	}
 	if m := inForm.FindStringIndex(rest); m != nil {
-		from := name.to + m[1]
-		return span{from, d.endOfParam(from)}, true, true
+		// A quote that isn't escaped more often than the "=" is around the
+		// value, and not a part of it
+		if from := name.to + m[1]; !strings.HasPrefix(d.text[from:], `"`) || d.depth(from) > d.depth(from-1) {
+			return span{from, d.endOfParam(from)}, true, true
+		}
 	}
 	if m := inJSON.FindStringSubmatchIndex(rest); m != nil {
 		return quoted(name.to, m), true, true
@@ -256,14 +270,34 @@ func (d decoded) next(c string, from int) int {
 // one, words don't count.
 func isPassword(s string, sure bool) bool {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "+", " "))
-	return s != "" && !notPassword.MatchString(s) && strings.Trim(s, string([]rune(s)[:1])) != "" && (sure || !plainWord.MatchString(s))
+	if s == "" || notPassword.MatchString(s) || strings.Trim(s, string([]rune(s)[:1])) == "" || !sure && plainWord.MatchString(s) {
+		return false
+	}
+	// Labels and messages are in all languages. With an accent or in another
+	// alphabet, words are more often one of those.
+	return !strings.ContainsFunc(s, func(c rune) bool { return c > unicode.MaxASCII && unicode.IsLetter(c) }) || !inLetters.MatchString(s)
+}
+
+// inWords reports whether a value is a sentence, or a name of a few words: at
+// least half of it are words, and not a single one.
+func inWords(s string) bool {
+	noLetter := func(c rune) bool { return !unicode.IsLetter(c) && !unicode.IsMark(c) }
+	parts := strings.FieldsFunc(s, func(c rune) bool { return c == ' ' || c == '+' })
+	n := 0
+	for _, p := range parts {
+		if !strings.ContainsFunc(strings.TrimRight(p, ".,:;!?"), noLetter) {
+			n++
+		}
+	}
+	return len(parts) > 1 && 2*n >= len(parts)
 }
 
 var (
 	// signsIn matches the words of addresses that passwords are sent to on
-	// purpose, and hasUsers those that can be of such a one.
-	signsIn  = regexp.MustCompile(` (?:o?auth[0-9nz]?|authenticat\w*|authori[sz]\w*|log ?in|logon|sign ?(?:in|up|on)|sso|saml2?|pass(?:words?|wd|codes?)|passwordless|identity\w*|idp|regist(?:er|rations?)|credentials?|cognito) `)
-	hasUsers = regexp.MustCompile(` (?:users?|accounts?|customers?|members?|profiles?|sessions?|graphql) `)
+	// purpose, and hasUsers those that can be of such a one. Others have
+	// sessions and tokens, too, but with more after that than a verb.
+	signsIn  = regexp.MustCompile(` (?:o?auth[0-9nz]?|authenticat\w*|authori[sz]\w*|log ?in|logon|sign ?(?:in|up|on)|sso|saml2?|pass(?:words?|wd|codes?)|passwordless|identity\w*|idp|regist(?:er|rations?)|credentials?|cognito) | (?:sessions?|tokens?)(?: (?:new|create|obtain|pair))? *$`)
+	hasUsers = regexp.MustCompile(` (?:users?|accounts?|customers?|members?|profiles?|graphql) `)
 )
 
 // words returns the words of an address in lower case, with a space around

@@ -298,6 +298,11 @@ func (f *Finding) Shorten() {
 // choose much of this text, and it ends up in logs, terminals and reports).
 func (f *Finding) Scrub(k *Mask) {
 	f.URL = k.cleanURL(f.URL)
+	if host := k.clean(f.Host, maxURL, true); host != f.Host { // https://<token>.evil.example
+		// With a hash, or a site that has the names of others taken for
+		// secrets could use up what is recorded for them
+		f.Host = strings.ReplaceAll(host, redacted, "redacted-"+shortHash(f.Host))
+	}
 	f.Name = CleanText(f.Name)
 	f.texts(func(s string, limit int) string { return k.clean(s, limit, false) })
 }

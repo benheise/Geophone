@@ -230,6 +230,13 @@ func TestMaskByName(t *testing.T) {
 		"/x?d=%7B%22jwt%22%3A%22a%2522b%255C%2522c%22%2C%22e%22%3A1%7D&f=%22": "/x?d=%7B%22jwt%22%3A%22[redacted]%22%2C%22e%22%3A1%7D&f=%22",
 		`"{\"token\":\"a" "b" <a href="/x?d=%22token%22:%22c">"d"`:            `"{\"token\":\"[redacted]" "b" <a href="/x?d=%22token%22:%22[redacted]">"d"`,
 		"{&quot;secret&quot;:&quot;a&amp;b&quot;,&quot;c&quot;:1}":            "{&quot;secret&quot;:&quot;[redacted]&quot;,&quot;c&quot;:1}",
+		// All of a list, and nothing after it
+		`{"token":["a","b" , "c\"]"],"d":["e","f"]}`:                    `{"token":["[redacted]","[redacted]" , "[redacted]"],"d":["e","f"]}`,
+		`{"a":"{\"jwt\":[\"b\",\"c\"],\"d\":\"e\"}","jwt":"f","g":"h"}`: `{"a":"{\"jwt\":[\"[redacted]\",\"[redacted]\"],\"d\":\"e\"}","jwt":"[redacted]","g":"h"}`,
+		// An "&" that is escaped once more than those between the parameters
+		// is part of the value.
+		"/?u=%2Fr%3Fpassword%3Da%2526b%2526c%26d%3De&f=g":                     "/?u=%2Fr%3Fpassword%3D[redacted]%26d%3De&f=g",
+		"/r?password=a%26b&c=d /r;jsessionid=a/c?token=%26":                   "/r?password=[redacted]&c=d /r;jsessionid=[redacted]/c?token=[redacted]",
 		"\"token\":\"a… \"b\":\"c\" \"token\":\"d\n\"e\":\"f\" \"token\":\"g": "\"token\":\"[redacted]… \"b\":\"c\" \"token\":\"[redacted]\n\"e\":\"f\" \"token\":\"[redacted]",
 	} {
 		if got := none.clean(in, 1000, false); got != want {
@@ -353,6 +360,18 @@ func TestMaskHostileTexts(t *testing.T) {
 		}
 	}
 	t.Logf("%d findings in %s", 3*len(texts), time.Since(start).Round(time.Millisecond))
+}
+
+// Texts in which names of parameters are looked for can be much longer than
+// what is shown of them.
+func TestByNameInLongTexts(t *testing.T) {
+	start := time.Now()
+	for _, part := range []string{"?", "?a", "#a=", ";/"} {
+		byName(strings.Repeat(part, fewer(4<<20)/len(part)), func(span) {})
+	}
+	if took := time.Since(start); took > 30*time.Second { // minutes, if each "?" is followed to the end
+		t.Errorf("four texts took %s", took)
+	}
 }
 
 // One message can have many findings, each with the message's URL. To take

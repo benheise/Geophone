@@ -251,7 +251,14 @@ func (d decoded) named(isURL, cut bool, found func(span)) {
 			}
 		}
 		d.users(at, end, cut, found)
-		byName(d.text[at:end], func(p span) { found(span{at + p.from, at + p.to}) })
+		byName(d.text[at:end], func(p span) {
+			p = span{at + p.from, at + p.to}
+			// An "&" that is escaped more often than the "=" is the value's own
+			if p.to < end && d.text[p.to] == '&' && d.depth(p.to) > d.depth(p.from-1) {
+				p.to = min(end, d.endOfParam(p.from))
+			}
+			found(p)
+		})
 		at = end + 1
 	}
 }
@@ -260,6 +267,9 @@ func (d decoded) named(isURL, cut bool, found func(span)) {
 // value, up to the quote before that and the backslashes before the quote,
 // which it has if the JSON itself is in a string. In a form, a "+" is a space.
 var stringInJSON = regexp.MustCompile(`^:[\s+]{0,9}(?:\[[\s+]{0,9})?(\\*)["']`)
+
+// nextInList matches what stands between two strings of a list.
+var nextInList = regexp.MustCompile(`^\\*["'][\s+]{0,9},[\s+]{0,9}(\\*)["']`)
 
 // fieldsNamed calls found with the places of the strings in JSON that are
 // credentials by the name of the field.
@@ -279,11 +289,17 @@ func (d decoded) fieldsNamed(found func(span)) {
 		if !isCredential(name[strings.LastIndexFunc(name, func(c rune) bool { return !isAlnum(c) && !strings.ContainsRune("_.-[]", c) })+1:]) {
 			continue
 		}
-		if m := stringInJSON.FindStringSubmatchIndex(d.text[at:]); m != nil {
+		m := stringInJSON.FindStringSubmatchIndex(d.text[at:])
+		list := m != nil && strings.Contains(d.text[at:at+m[1]], "[")
+		for m != nil {
 			from := at + m[1]
 			if at = d.endOfString(from, len(d.text), m[3]-m[2]); at > from {
 				found(span{from, at})
 			}
+			if !list {
+				break
+			}
+			m = nextInList.FindStringSubmatchIndex(d.text[at:])
 		}
 	}
 }
