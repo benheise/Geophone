@@ -12,7 +12,7 @@ Measured 2026-12-06 on amd64 with the scanners pinned in `ci/scan.sh`. Vulnerabi
 
 | | `zaproxy/zap-stable:latest` (ZAP 2.17.1) | Geophone (ZAP 2.17.1) |
 |---|---|---|
-| Base | Debian 12, 522 deb packages | Wolfi packages only, 29 apk packages |
+| Base | Debian 12, 522 deb packages | Wolfi packages only, 34 apk packages (2026-12-24) |
 | Java | OpenJDK 17 | OpenJDK 25 (LTS), headless |
 | Contents | Firefox ESR, Xvfb, x11vnc, xterm, gcc and make, Python and pip, Webswing, 54 add-ons | ZAP core and 13 pinned add-ons |
 | Shell, package manager | bash, apt | none |
@@ -489,7 +489,7 @@ After `--apply`, rebuild, run the smoke test and re-scan before publishing.
 | Publish (environment `release`) | — | after approval: for each image, index, sign, attest; verify both, then move tags |
 | Pinned versions | — | report which pins have newer releases (`scripts/bump-versions.sh`); a failure shows, but doesn't fail the run |
 
-A newer run on `main` ends the builds of an older one. Publishing runs one at a time and is never cut short, and an older run (one that somebody re-runs, for example) can't take the tags back from a newer one.
+A newer run on `main` ends the builds of an older one. Publishing runs one at a time and is never cut short, and an older run (one that somebody re-runs, for example) can't take the tags back from a newer one. Don't re-run an older run while a newer one still builds, though: GitHub lets the last one started win, so that would end the newer one's builds.
 
 The smoke test (`ci/smoke-test.sh`) needs no internet. It starts a local target (`ci/target`) that serves HTTP and HTTPS responses built to trip passive rules, then runs the image read-only with no capabilities and checks:
 

@@ -14,7 +14,10 @@ export PATH="$t/bin:$PATH" SOURCE=https://github.com/benheise/Geophone SHA=01234
 unset GITHUB_OUTPUT GITHUB_TOKEN GITHUB_REPOSITORY
 
 # The registry is a folder: $S/tags/NAME holds a digest, $S/index/DIGEST an
-# index. $S/log lists what was done.
+# index. $S/log lists what was done. What goes wrong, as regular expressions:
+#   $S/unreadable   tags that the registry gives no answer for
+#   $S/stays        tags that don't move
+#   $S/other        exists: an index names images that were not tested
 cat >"$t/bin/docker" <<'E'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -37,16 +40,21 @@ case $cmd in
         | {digest: .value, platform: {os: "linux", architecture: (["amd64", "arm64"][.key])}}]}' --args "${refs[@]}" >"$S/new"
       digest=sha256:$(sha256sum "$S/new" | cut -c1-64); mv "$S/new" "$S/index/$digest"
     fi
-    for n in "${tags[@]}"; do echo "$digest" >"$(tag "$n")"; echo "tag ${n##*/}" >>"$S/log"; done ;;
+    for n in "${tags[@]}"; do
+      [ -e "$S/stays" ] && [[ "$n" =~ $(cat "$S/stays") ]] || echo "$digest" >"$(tag "$n")"
+      echo "tag ${n##*/}" >>"$S/log"
+    done ;;
   inspect)
-    case $1 in *@*) d=${1#*@} ;; *) d=$(cat "$(tag "$1")") ;; esac
-    case "$*" in *--raw*) cat "$S/index/$d" ;; *) echo "{\"digest\":\"$d\"}" ;; esac ;;
+    if [ -e "$S/unreadable" ] && [[ "$1" =~ $(cat "$S/unreadable") ]]; then echo "ERROR: unexpected status 503" >&2; exit 1; fi
+    case $1 in *@*) d=${1#*@} ;; *) d=$(cat "$(tag "$1")" 2>/dev/null) || { echo "ERROR: $1: not found" >&2; exit 1; } ;; esac
+    case "$*" in *--raw*) if [ -e "$S/other" ]; then sed 's/sha256:0*1"/sha256:9"/' "$S/index/$d"; else cat "$S/index/$d"; fi ;;
+      *) echo "{\"digest\":\"$d\"}" ;; esac ;;
 esac
 E
 cat >"$t/bin/cosign" <<'E'
 #!/usr/bin/env bash
 ref=${*: -1}; ref=${ref##*/}
-case "$1" in sign | attest) echo "$1 $ref" >>"$S/log"; exit 0 ;; esac
+case "$1" in sign | attest) echo "${*:1:$#-1} $ref" >>"$S/log"; exit 0 ;; esac
 if [ -e "$S/unsigned" ] && [[ "$ref" == $(cat "$S/unsigned")@* ]]; then exit 1; fi
 case "$*" in
   *slsaprovenance1*) echo "provenance of $ref by cosign" >>"$S/log"
@@ -106,9 +114,17 @@ rm scans/scan-amd64/digest
 run 1 "no digest of a tested amd64 image" index
 [ -z "$(tags)" ] || fail "tags: $(tags)"
 
-world; what="signing"; index 7
+world; what="an index with an image that was not tested"; touch other
+run 1 "index manifests differ from the scanned digests" index
+
+world; what="signing"; index 7; : >log
 run 0 "" sign "${zap#*@}"
-[ "$(grep -c '^attest geophone@' log)" = 4 ] || fail "an attestation is missing: $(paste -sd, log)"
+{ echo "sign --yes --recursive ${zap##*/}"
+  for a in amd64 arm64; do
+    echo "attest --yes --type spdxjson --predicate scans/scan-$a/sbom.spdx.json geophone@$(cat "scans/scan-$a/digest")"
+    echo "attest --yes --type vuln --predicate scans/scan-$a/trivy.cosign-vuln.json geophone@$(cat "scans/scan-$a/digest")"
+  done; } >wanted
+diff wanted log >out || fail "what was signed and attested differs"
 
 what="both images get their tags"; : >log
 run 0 "tags=latest $day sha-0123456789ab zap-$ver" promote "$zap" "$side"
@@ -122,10 +138,21 @@ what="an older run does not take the tags back"; cp -R tags before
 index 6; cp before/* tags/; : >log
 run 1 "latest is from run 7, which is newer than this one (6)" promote "$zap" "$side"
 diff -r before tags >/dev/null || fail "a tag moved"
+what="nor if only the sidecar is from a newer one"; rm tags/*_geophone:latest; cp -R tags without
+run 1 "geophone-sidecar:latest is from run 7" promote "$zap" "$side"
+diff -r without tags >/dev/null || fail "a tag moved"
+for tag in geophone:latest geophone-sidecar:latest; do
+  what="nor if the registry can't say what $tag is"; echo "/$tag" >unreadable
+  run 1 "can't read $IMG${tag#geophone}, so a newer run may have published it: ERROR: unexpected status 503" promote "$zap" "$side"
+  diff -r without tags >/dev/null || fail "a tag moved"
+done
+rm unreadable
 what="a newer run does, on the same day"
 index 8
 run 0 "tags=latest" promote "$zap" "$side"
 [ "$(cat tags/*_geophone:latest)" = "${zap#*@}" ] || fail "latest did not move"
+what="a tag that didn't move is noticed"; index 9; echo '-sidecar:latest' >stays
+run 1 "geophone-sidecar:latest resolves to" promote "$zap" "$side"
 
 for bad in geophone geophone-sidecar; do
   world; what="no tag moves when $bad does not verify"; index 7; echo "$bad" >unsigned

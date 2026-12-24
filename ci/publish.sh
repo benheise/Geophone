@@ -31,11 +31,16 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 out() { [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$1" >> "$GITHUB_OUTPUT"; echo "$1"; }
 die() { echo "::error::$*" >&2; exit 1; }
 digest_of() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r '.digest'; }
-run_of() { # tag; the number of the workflow run it was published by, 0 if unknown
-  local n
-  n=$(docker buildx imagetools inspect "$1" --raw 2>/dev/null | jq -r '.annotations["dev.geophone.build.run"] // 0') || n=0
-  [[ "$n" =~ ^[0-9]+$ ]] || n=0
-  echo "$n"
+run_of() { # tag; the number of the workflow run that published it, 0 if there is no such tag yet or it doesn't say
+  local index problem
+  problem=$(mktemp)
+  if index=$(docker buildx imagetools inspect "$1" --raw 2>"$problem"); then
+    jq -r '.annotations["dev.geophone.build.run"] // 0 | tonumber' <<<"$index"
+  elif grep -q ': not found$' "$problem"; then
+    echo 0
+  else
+    die "can't read $1, so a newer run may have published it: $(<"$problem")"
+  fi
 }
 # Sets dirs and digests: the scans of the images that were tested, one for
 # each platform. Not a function that prints them: "die" would end only the
