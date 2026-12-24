@@ -39,6 +39,12 @@ type position struct {
 	// Marks are the first message and the last few, to recognise the history
 	// by (checkHistory).
 	Marks []mark `json:"marks,omitempty"`
+	// Begun is how often the message after LastID was begun, and AlertBegun
+	// how often the alert NextAlert was, without an end (begin).
+	Begun      int `json:"begun,omitempty"`
+	AlertBegun int `json:"alert_begun,omitempty"`
+	// Later says that an alert had to be left for later (inspectAlert).
+	Later bool `json:"alerts_later,omitempty"`
 }
 
 // mark is a message's ID and time (Unix milliseconds).
@@ -55,6 +61,12 @@ func (p *position) mark(id int, at time.Time) {
 	}
 	p.Marks = append(p.Marks, mark{id, at.UnixMilli()})
 }
+
+// past moves the position to after a message.
+func (p *position) past(id int) { p.LastID, p.Begun = id, 0 }
+
+// rewind has the alerts read from the first one again.
+func (p *position) rewind() { p.NextAlert, p.AlertOffset, p.AlertBegun, p.Later = 0, 0, 0, false }
 
 // state is what state.json holds.
 type state struct {
@@ -133,6 +145,7 @@ func (r *Runner) openSession(loc string) {
 func (r *Runner) newHistory() {
 	r.hosts = map[string]hostMsg{}
 	r.unreadable, r.readable = 0, 0
+	r.careful = r.st.LastID + perPoll
 	r.gate.reset()
 }
 
@@ -177,7 +190,8 @@ func (r *Runner) checkHistory(ctx context.Context) error {
 		}
 		if i < len(p.Marks)-1 {
 			log.Printf("message %d is not in ZAP's history; reading it from message %d", p.LastID, p.Marks[i].ID)
-			p.LastID, p.Marks = p.Marks[i].ID, p.Marks[:i+1]
+			p.past(p.Marks[i].ID)
+			p.Marks = p.Marks[:i+1]
 		}
 		return nil
 	}
@@ -277,15 +291,24 @@ func (r *Runner) skippable(ctx context.Context, id int) bool {
 	return r.readable > 0
 }
 
-// reached records, before the detectors read a message, that they got to it.
-// If one of them exhausts the memory on it, the restarted sidecar then goes on
-// after it, instead of dying on it again and again. That is done for large
-// messages, and for all of them in the first poll after a start: a message
-// that kills the sidecar is reached in that one the next time.
-func (r *Runner) reached(m *detect.Message) {
-	if !r.proven || m.Size() >= 128<<10 {
-		r.saveState()
+// perPoll is how many messages are read in one poll.
+const perPoll = 1000
+
+// begin records in state.json that the detectors are about to read something,
+// and reports whether they should. *begun is where the position counts that.
+//
+// What exhausts the memory in them does so each time it is read, and would
+// end the sidecar at every start. But a power cut ends it, too, or a want of
+// memory elsewhere. So what the sidecar was reading when it ended is read once
+// more after the restart, and left out if that ends it again.
+func (r *Runner) begin(begun *int, what string) bool {
+	if *begun >= 2 {
+		log.Printf("WARNING: the sidecar ended twice while it read %s; the detectors leave it out", what)
+		return false
 	}
+	*begun++
+	r.saveState()
+	return true
 }
 
 // pollMessages walks message IDs upward and inspects each one. ZAP's list of
@@ -293,7 +316,7 @@ func (r *Runner) reached(m *detect.Message) {
 // skipped only when a later one is known to exist.
 func (r *Runner) pollMessages(ctx context.Context) error {
 	later := 0 // a message known to exist
-	for n := 0; n < 1000 && ctx.Err() == nil; n++ {
+	for n := 0; n < perPoll && ctx.Err() == nil; n++ {
 		id := r.st.LastID + 1
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		e, err := r.api.MessageHAR(cctx, id)
@@ -309,11 +332,11 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 				}
 				continue // ZAP may have stored both just now: ask for it again
 			}
-			r.st.LastID = id // a gap
+			r.st.past(id) // a gap
 			continue
 		case errors.Is(err, zapapi.ErrTooLarge):
 			log.Printf("message %d is larger than SIDECAR_MAX_HAR_MB; skipped", id)
-			r.st.LastID = id
+			r.st.past(id)
 			continue
 		case err != nil:
 			if !r.skippable(ctx, id) {
@@ -321,33 +344,38 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 			}
 			log.Printf("message %d can't be read and is skipped: %v", id, err)
 			r.unreadable = 0
-			r.st.LastID = id
+			r.st.past(id)
 			continue
 		}
-		r.st.LastID = id
 		r.alive()
 		zid, typ := e.ZAP()
 		if typ == 0 || e.Response.Status == 0 {
-			continue // a placeholder in ZAP's site tree
+			r.st.past(id) // a placeholder in ZAP's site tree
+			continue
 		}
 		m, err := e.Message(r.c.MaxBody)
 		if err != nil {
 			log.Printf("message %d: %v", zid, err)
+			r.st.past(id)
 			continue
 		}
 		m.ID = zid
-		r.st.mark(id, e.Time())
 		r.messages++
 		r.look.soon()
 		r.list.soon()
 		r.alerts.soon()
-		r.reached(m)
-		r.set.Inspect(ctx, m, r.emit)
-		// After the detectors: the URL is kept without what they redact.
-		if len(r.hosts) >= 20000 {
-			clear(r.hosts)
+		// If the sidecar ended while it read a message, that is one of the
+		// first perPoll after the position that it goes on from.
+		if id > r.careful || r.begin(&r.st.Begun, fmt.Sprintf("message %d", id)) {
+			r.set.Inspect(ctx, m, r.emit)
+			// After the detectors: the URL is kept without what they redact.
+			if len(r.hosts) >= 20000 {
+				clear(r.hosts)
+			}
+			r.hosts[m.Host()] = hostMsg{id: zid, at: m.Time, url: detect.Truncate(m.SafeURL(), 1000)}
 		}
-		r.hosts[m.Host()] = hostMsg{id: zid, at: m.Time, url: detect.Truncate(m.SafeURL(), 1000)}
+		r.st.past(id)
+		r.st.mark(id, e.Time())
 	}
 	return nil
 }
@@ -360,9 +388,11 @@ func (r *Runner) pollAlerts(ctx context.Context) error {
 		return nil // ZAP's alerts wait for the feeds
 	}
 	p := &r.st.position
-	if feeds := r.set.Enrich.Status(); feeds != p.Feeds {
-		// Alerts from before can be about a CVE that is listed only now.
-		p.Feeds, p.NextAlert, p.AlertOffset = feeds, 0, 0
+	// Alerts from before can be about a CVE that is listed only now, or have
+	// been left for later.
+	if feeds := r.set.Enrich.Status(); feeds != p.Feeds || p.Later && r.later.due() {
+		p.Feeds = feeds
+		p.rewind()
 		r.alerts.now()
 	}
 	if !r.alerts.due() {
@@ -409,19 +439,18 @@ func (r *Runner) pollAlerts(ctx context.Context) error {
 			alerts = alerts[1:]
 		}
 		for _, a := range alerts {
-			offset, next := p.AlertOffset, p.NextAlert
+			if id := alertID(a); id >= p.NextAlert { // not read before
+				if id > p.NextAlert {
+					p.NextAlert, p.AlertBegun = id, 0
+				}
+				found = true
+				if err := r.inspectAlert(ctx, a); err != nil {
+					r.alerts.asked(time.Since(start), true)
+					return fmt.Errorf("alert %d: %w", id, err)
+				}
+				p.NextAlert, p.AlertBegun = id+1, 0
+			}
 			p.AlertOffset++
-			id := alertID(a)
-			if id < next {
-				continue // read before
-			}
-			p.NextAlert = id + 1
-			found = true
-			if err := r.inspectAlert(ctx, a); err != nil {
-				p.AlertOffset, p.NextAlert = offset, next // it is read again
-				r.alerts.asked(time.Since(start), true)
-				return fmt.Errorf("alert %d: %w", id, err)
-			}
 		}
 		if !more {
 			break
@@ -429,6 +458,9 @@ func (r *Runner) pollAlerts(ctx context.Context) error {
 		size = min(2*size, most)
 	}
 	r.alerts.asked(time.Since(start), found)
+	if !p.Later {
+		r.later.wait = 0
+	}
 	return nil
 }
 
@@ -475,6 +507,13 @@ func (r *Runner) inspectAlert(ctx context.Context, a zapapi.Alert) error {
 		if r.maskTries++; r.maskTries < 5 || ctx.Err() != nil {
 			return err
 		}
+		// Those after it must not wait for ever.
+		if r.later.wait < r.later.most {
+			log.Printf("message %d, which ZAP has an alert about, can't be read: %s; trying again later", mid, oneLine(err))
+			r.maskTries, r.st.Later = 0, true
+			r.later.asked(0, false)
+			return nil
+		}
 	}
 	r.maskTries = 0
 	if mask == nil {
@@ -488,23 +527,27 @@ func (r *Runner) inspectAlert(ctx context.Context, a zapapi.Alert) error {
 		f.Key = key
 	}
 	if f.MessageTime = at; err != nil {
-		f.MessageID = 0 // it is recorded, but there is no message to raise it on
+		f.MessageID = 0
 	}
 	f.Scrub(mask)
+	if err != nil {
+		log.Printf("message %d can't be read: %s; what ZAP's alert about it led to is in findings.jsonl only: %s", mid, oneLine(err), f.Name)
+	}
 	r.sink.Emit(f)
 	return nil
 }
 
-// maskOf returns the mask for the secrets of a message, and when it was sent.
-// The mask is nil if ZAP has the message and can't give it now: it can be
-// larger than SIDECAR_MAX_HAR_MB.
+// maskOf returns the mask for the secrets of an alert's message, and when that
+// was sent. The mask is nil if ZAP has the message and can't give it: it can
+// be larger than SIDECAR_MAX_HAR_MB. So it is if the sidecar can't read it
+// (begin).
 func (r *Runner) maskOf(ctx context.Context, id int) (*detect.Mask, time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	e, err := r.api.MessageHAR(ctx, id)
 	if err == nil {
-		if m, err := e.Message(r.c.MaxBody); err == nil {
-			r.reached(m)
+		m, err := e.Message(r.c.MaxBody)
+		if err == nil && r.begin(&r.st.AlertBegun, fmt.Sprintf("message %d for an alert about it", id)) {
 			return r.set.Mask(ctx, m), e.Time(), nil
 		}
 		return nil, e.Time(), nil

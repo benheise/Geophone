@@ -213,13 +213,14 @@ type Runner struct {
 	stateTrouble repeated
 	opened       bool               // a session was opened in this process
 	checked      bool               // the history was checked since ZAP last failed to answer
-	proven       bool               // a whole poll was done since the start (reached)
 	lastCheck    time.Time          // and when
+	careful      int                // up to which message begin is asked
 	unreadable   int                // failed tries at the next message
 	readable     int                // a later one that ZAP could give (skippable)
 	look, list   pacer              // for messages after a gap (laterMessage)
 	alerts       pacer              // for ZAP's alerts
 	maskTries    int                // failed tries at the message of the next one (inspectAlert)
+	later        pacer              // for those left for later
 	hosts        map[string]hostMsg // scheme://host:port -> newest message
 	pending      []pendingOrigin
 	origins      *os.File
@@ -247,6 +248,7 @@ func New(c *Config, set *Set) *Runner {
 		look:   pacer{least: c.Poll, most: time.Minute, share: 20},
 		list:   pacer{least: time.Minute, most: 30 * time.Minute, share: 50},
 		alerts: pacer{least: c.Poll, most: 30 * time.Minute, share: 20},
+		later:  pacer{least: time.Minute, most: 30 * time.Minute, share: 20},
 		hosts:  map[string]hostMsg{}, gate: newEnrichGate(), enrichQ: make(chan lookup, 2000), started: time.Now()}
 }
 
@@ -348,6 +350,7 @@ func (r *Runner) tick(ctx context.Context) error {
 		if err := r.checkHistory(ctx); err != nil {
 			return fmt.Errorf("history: %w", err)
 		}
+		r.careful = min(r.careful, r.st.LastID+perPoll) // it can have gone back
 		if !r.checked {
 			r.look.now()
 			r.list.now()
@@ -368,7 +371,6 @@ func (r *Runner) tick(ctx context.Context) error {
 	}
 	errO := r.pollOrigins(ctx)
 	r.saveState()
-	r.proven = r.proven || ctx.Err() == nil
 	return errors.Join(errM, errA, errO)
 }
 

@@ -460,7 +460,10 @@ var errOtherSession = errors.New("ZAP is on another session")
 func (s *Sink) check(ctx context.Context, session string, a queued) error {
 	// ZAP reads the whole message for this, so for the next alerts about it
 	// the session is enough, for less time than ZAP takes to start: 5 s on a
-	// fast PC.
+	// fast PC. A ZAP that goes on running has a new history in the same place
+	// only if somebody makes one through its API. Within that time, and in
+	// the moment between this check and raise, an alert can then land on an
+	// unrelated message.
 	id := a.Alert.MessageID
 	known := id == s.last.id && a.At == s.last.at && time.Since(s.last.looked) < 3*time.Second
 	for again := false; ; again = true {

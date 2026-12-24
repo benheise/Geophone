@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -255,28 +255,70 @@ func TestAlertWithoutItsMessage(t *testing.T) {
 }
 
 // If ZAP goes away while an alert is looked at, the alert is looked at again.
-// But one whose message ZAP never sends doesn't hold up those after it.
+// One whose message ZAP doesn't send for a while doesn't hold up those after
+// it, and isn't forgotten.
 func TestAlertWaitsForItsMessage(t *testing.T) {
-	z := newFakeZAP(t)
-	z.message(1, "https://a.example/?token=s3cretvalue", "text/html", "x")
-	z.message(2, "https://b.example/", "text/html", "x")
-	z.do(func() {
-		z.alerts = []string{zapAlert(0, "10003", "1", "https://a.example/?token=s3cretvalue", "CVE-2020-11023"), zapAlert(1, "10003", "2", "https://b.example/", "CVE-2020-11023")}
-	})
-	r := follower(t, z, nil)
-	withFeeds(t, r)
-	r.st.LastID = 2
-	z.do(func() { z.msgs[1] = "!cut" })
-	for try := 1; try <= 6; try++ {
-		r.alerts = pacer{}
-		err := r.pollAlerts(t.Context())
-		n := strings.Count(findings(r.c.DataDir), "\n")
-		if want := map[bool]int{true: 2}[try >= 5]; n != want || (err != nil) != (try < 5) {
-			t.Errorf("poll %d: %d findings (%v)", try, n, err)
+	for _, comesBack := range []bool{true, false} {
+		logged := captureLog(t)
+		z := newFakeZAP(t)
+		z.message(1, "https://a.example/?token=s3cretvalue", "text/html", "x")
+		z.message(2, "https://b.example/", "text/html", "x")
+		good := ""
+		z.do(func() {
+			good, z.msgs[1] = z.msgs[1], "!cut"
+			z.alerts = []string{zapAlert(0, "10003", "1", "https://a.example/?token=s3cretvalue", "CVE-2020-11023"), zapAlert(1, "10003", "2", "https://b.example/", "CVE-2020-11023")}
+		})
+		r := follower(t, z, nil)
+		withFeeds(t, r)
+		r.st.LastID = 2
+		found := func() string {
+			var where []string
+			for _, rec := range records(t, r.c.DataDir) {
+				where = append(where, fmt.Sprint(rec.MessageID, " ", rec.URL))
+			}
+			return strings.Join(where, ", ")
 		}
-	}
-	if strings.Contains(findings(r.c.DataDir), "s3cretvalue") {
-		t.Errorf("a secret: %s", findings(r.c.DataDir))
+		poll := func(polls int) {
+			t.Helper()
+			for try := 1; try <= polls; try++ {
+				r.alerts = pacer{}
+				if err := r.pollAlerts(t.Context()); (err != nil) != (try < polls) {
+					t.Errorf("poll %d of %d: %v", try, polls, err)
+				}
+			}
+		}
+		poll(5)
+		if got := found(); got != "2 https://b.example/" || !r.st.Later || r.later.due() || !strings.Contains(logged.String(), "trying again later") {
+			t.Errorf("found %q, later %v; log:\n%s", got, r.st.Later, logged)
+		}
+		poll(1) // it isn't later yet
+		if n := z.requests("har:1"); n != 5 {
+			t.Errorf("ZAP was asked for the message %d times", n)
+		}
+		if comesBack {
+			z.do(func() { z.msgs[1] = good })
+			r.later.next = time.Time{}
+			poll(1)
+			if got := found(); got != "2 https://b.example/, 1 https://a.example/?token=[redacted]" || r.st.Later || r.later.wait != 0 {
+				t.Errorf("found %q, later %v", got, r.st.Later)
+			}
+			continue
+		}
+		waits := []time.Duration{r.later.wait}
+		for r.st.Later && len(waits) < 20 {
+			r.later.next = time.Time{}
+			poll(5)
+			if waits = append(waits, r.later.wait); strings.Contains(found(), "a.example") == r.st.Later {
+				t.Errorf("after %v: found %q, later %v", waits, found(), r.st.Later)
+			}
+		}
+		// After an hour or so, it is recorded, for what it is worth.
+		if got := found(); got != "2 https://b.example/, 0 https://a.example/" || !strings.Contains(logged.String(), "is in findings.jsonl only") || r.later.wait != 0 {
+			t.Errorf("waits %v, found %q; log:\n%s", waits, got, logged)
+		}
+		if n := len(waits); n != 7 || waits[0] != time.Minute || waits[n-2] != 30*time.Minute {
+			t.Errorf("waited %v", waits)
+		}
 	}
 }
 
@@ -299,38 +341,126 @@ func TestMessageStoredAfterTheQuestion(t *testing.T) {
 	}
 }
 
-// deadly records what state.json said when it was given each message: that is
-// where the sidecar would go on if it died there.
-type deadly struct {
-	dir     string
-	reached map[int]int
+// mortal stands for detectors that end the sidecar on some messages.
+type mortal struct {
+	dir  string
+	ends map[int]int // message ID -> how often it does
+	seen string      // the messages read, "+" for each time it ended
+	dead bool
 }
 
-func (deadly) Name() string { return "deadly" }
+func (*mortal) Name() string { return "mortal" }
 
-func (d deadly) Inspect(_ context.Context, m *detect.Message, _ detect.Emit) {
-	var st state
-	b, _ := os.ReadFile(filepath.Join(d.dir, "state.json"))
-	json.Unmarshal(b, &st)
-	d.reached[m.ID] = st.LastID
-}
-
-// A message that kills the sidecar must not do it at every start.
-func TestDeadlyMessage(t *testing.T) {
-	z := newFakeZAP(t)
-	d := deadly{t.TempDir(), map[int]int{}}
-	r := New(testConfig(z, d.dir), &Set{Message: []detect.Detector{d}})
-	for id := range 3 {
-		z.message(id+1, "https://a.example/", "text/html", "x")
+func (d *mortal) Inspect(_ context.Context, m *detect.Message, _ detect.Emit) {
+	d.seen += strconv.Itoa(m.ID)
+	if d.ends[m.ID] > 0 {
+		d.ends[m.ID]--
+		d.seen += "+"
+		d.dead = true
+		runtime.Goexit() // nothing that comes after this in the poll is done
 	}
-	tick(t, r)
-	z.message(4, "https://a.example/", "text/html", "x")
-	z.message(5, "https://a.example/?"+strings.Repeat("x", 200<<10), "text/html", "x")
-	z.message(6, "https://a.example/", "text/html", strings.Repeat("x", 200<<10))
-	tick(t, r)
-	// In the first poll, all of them; then, only large ones.
-	if want := map[int]int{1: 1, 2: 2, 3: 3, 4: 3, 5: 5, 6: 6}; !maps.Equal(d.reached, want) {
-		t.Errorf("the sidecar would go on after: %v", d.reached)
+}
+
+// lives starts a sidecar again and again on the same data directory, until one
+// does its polls to the end. prepare is called with each before its first poll.
+func (d *mortal) lives(t *testing.T, z *fakeZAP, polls int, prepare func(life int, r *Runner)) {
+	t.Helper()
+	for life := 1; life < 10; life++ {
+		c := testConfig(z, d.dir)
+		c.Poll = 0
+		r := New(c, &Set{Message: []detect.Detector{d}})
+		r.loadState()
+		prepare(life, r)
+		d.dead = false
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			for range polls {
+				r.tick(t.Context())
+			}
+		}()
+		<-ended
+		r.sink.Close()
+		if !d.dead {
+			return
+		}
+	}
+	t.Fatalf("it ends at every start: read %s", d.seen)
+}
+
+// A message that ends the sidecar must not do it at every start. But one that
+// it was reading when the power failed is read again.
+func TestDeadlyMessages(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ends    map[int]int
+		broken  int  // a message that ZAP can't give
+		later   bool // the first sidecar has been at it for long
+		seen    string
+		leftOut string
+	}{
+		{"power cut", map[int]int{3: 1}, 0, false, "123+345", ""},
+		{"power cut, later", map[int]int{3: 1}, 0, true, "123+12345", ""},
+		{"two of them", map[int]int{2: 1, 3: 1}, 0, false, "12+23+345", ""},
+		{"deadly", map[int]int{3: 9}, 0, false, "123+3+45", "message 3;"},
+		{"deadly, later", map[int]int{3: 9}, 0, true, "123+123+3+45", "message 3;"},
+		{"deadly, after one that ZAP can't give", map[int]int{3: 9}, 2, false, "13+3+45", "message 3;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logged := captureLog(t)
+			z := newFakeZAP(t)
+			for id := 1; id <= 5; id++ {
+				z.message(id, fmt.Sprintf("https://%d.example/", id), "text/html", "x")
+			}
+			if tc.broken > 0 {
+				z.do(func() { z.msgs[tc.broken] = "!internal_error" })
+			}
+			d := &mortal{dir: t.TempDir(), ends: tc.ends}
+			d.lives(t, z, 8, func(life int, r *Runner) {
+				if life > 1 || !tc.later {
+					return
+				}
+				d.ends = nil
+				tick(t, r)
+				r.careful, r.st.LastID, r.st.Marks = 0, 0, nil // as if these five were new
+				d.ends, d.seen = tc.ends, ""
+				os.Remove(filepath.Join(d.dir, "state.json"))
+				r.saveState()
+			})
+			if last := savedState(t, d.dir).LastID; d.seen != tc.seen || last != 5 {
+				t.Errorf("read %s, want %s; at message %d", d.seen, tc.seen, last)
+			}
+			if got := strings.Contains(logged.String(), "ended twice while it read"); got != (tc.leftOut != "") || !strings.Contains(logged.String(), tc.leftOut) {
+				t.Errorf("logged:\n%s", logged)
+			}
+		})
+	}
+}
+
+// The same for the message of an alert. What the alert says is reported all
+// the same, without the texts that can hold a secret.
+func TestDeadlyAlert(t *testing.T) {
+	for _, ends := range []int{1, 9} {
+		z := newFakeZAP(t)
+		z.message(1, "https://a.example/lib/jquery.js", "text/html", "x")
+		z.do(func() {
+			z.alerts = []string{zapAlert(0, "10003", "1", "https://a.example/lib/jquery.js", "CVE-2020-11023")}
+		})
+		d := &mortal{dir: t.TempDir(), ends: map[int]int{1: ends}}
+		d.lives(t, z, 2, func(life int, r *Runner) {
+			withFeeds(t, r)
+			r.set.Message = []detect.Detector{d}
+			if life == 1 {
+				r.st.Session, r.st.LastID = "/s/w52", 1
+			}
+		})
+		want, seen := "https://a.example/lib/jquery.js", "1+1"
+		if ends > 1 {
+			want, seen = "https://a.example/", "1+1+"
+		}
+		if recs := records(t, d.dir); len(recs) != 1 || recs[0].URL != want || recs[0].MessageID != 1 || d.seen != seen {
+			t.Errorf("ends %d times: read %s, found %+v", ends, d.seen, recs)
+		}
 	}
 }
 
