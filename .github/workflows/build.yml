@@ -86,7 +86,7 @@ jobs:
       - name: Launcher, sidecar and test target vet and tests
         run: >-
           docker run --rm -v "$PWD:/src" -w /src --entrypoint /bin/sh "$GO_IMAGE"
-          -c 'cd launcher && go vet ./... && go test ./... && cd ../sidecar && go vet ./... && go test ./... && cd ../ci/target && go vet ./...'
+          -c 'cd launcher && go vet ./... && go test -race ./... && cd ../sidecar && go vet ./... && go test -race ./... && cd ../ci/target && go vet ./...'
 
       - name: Field-test script tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py'

@@ -288,9 +288,7 @@ func TestGuardCapsAndDecodes(t *testing.T) {
 }
 
 func TestBudgetBoundsConcurrentResponses(t *testing.T) {
-	old := budgetWait
-	budgetWait = 5 * time.Second
-	defer func() { budgetWait = old }()
+	budgetTimes(t, 5*time.Second, stallGrace)
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprint(900<<10))
 		_, _ = w.Write(make([]byte, 900<<10))

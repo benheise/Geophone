@@ -57,7 +57,8 @@ func rootCA(notAfter time.Time) []byte {
 
 // fakeZAP never returns. Files in dir steer it: with "hold" it does not
 // listen yet, with "deaf" it ignores the shutdown call and SIGTERM, with
-// "exit" it ends with status 3. It appends every API call to "calls".
+// "hang" it answers only the calls that waitReady and the healthcheck make,
+// with "exit" it ends with status 3. It appends every API call to "calls".
 func fakeZAP(dir string, args []string) {
 	arg := func(name string) string {
 		if i := slices.Index(args, name); i >= 0 && i+1 < len(args) {
@@ -113,6 +114,8 @@ func fakeZAP(dir string, args []string) {
 				_, _ = io.WriteString(w, `{"version":"2.17.1-fake"}`)
 			case strings.HasSuffix(r.URL.Path, "/recordsToScan/"):
 				_, _ = io.WriteString(w, `{"recordsToScan":"7"}`)
+			case exists("hang"):
+				<-r.Context().Done()
 			case strings.HasSuffix(r.URL.Path, "/shutdown/") && !exists("deaf"):
 				_, _ = io.WriteString(w, `{"Result":"OK"}`)
 				go func() { os.Exit(0) }()
@@ -238,6 +241,9 @@ func TestRunFromStartToStop(t *testing.T) {
 			old, _ := rotatedSessions(SessionDir, "passive")
 			return strings.Contains(contents(fake, "calls"), "excludeFromProxy") && len(old) == 3
 		})
+		if left := optionFiles(); len(left) != 0 {
+			t.Errorf("the options file, with the API key in it, is still there while ZAP runs: %v", left)
+		}
 		if c := Healthcheck(); c != 0 {
 			t.Errorf("healthcheck: %d", c)
 		}
@@ -321,6 +327,54 @@ func TestStopKillsAHangingZAP(t *testing.T) {
 	}
 	if took > 8*time.Second {
 		t.Errorf("the stop took %s, want 5.5 s", took)
+	}
+}
+
+// ZAP answers nothing after its start, neither what the launcher asks it to do
+// then nor the call to shut down: that is no reason for a longer stop.
+func TestStopWhileZAPDoesNotAnswer(t *testing.T) {
+	fake := world(t)
+	touch(t, fake, "hang")
+	touch(t, fake, "deaf")
+	t.Setenv("ZAP_STOP_TIMEOUT", "5")
+	t.Setenv("ZAP_PASSTHROUGH", "bank.example")
+	killAfter = 500 * time.Millisecond
+	var took time.Duration
+	out := captureStderr(t, func() {
+		wait := start(t)
+		eventually(t, "the first call after the start", func() bool { return strings.Contains(contents(fake, "calls"), "disableScanners") })
+		begin := time.Now()
+		terminate(t)
+		wait()
+		took = time.Since(begin)
+	})
+	if took > 8*time.Second {
+		t.Errorf("the stop took %s, want 5.5 s", took)
+	}
+	if strings.Contains(out, "WARNING") {
+		t.Errorf("calls that the stop cut short are reported as failures:\n%s", out)
+	}
+}
+
+// Without its guard ZAP can't fetch anything, so the launcher ends, and Docker
+// starts the container again.
+func TestTheGuardsEndEndsTheLauncher(t *testing.T) {
+	world(t)
+	guards := make(chan *Guard, 1)
+	launchGuard = func(c *Config) (*Guard, error) {
+		g, err := StartGuard(c)
+		guards <- g
+		return g, err
+	}
+	t.Cleanup(func() { launchGuard = StartGuard })
+	var code int
+	out := captureStderr(t, func() {
+		wait := start(t)
+		(<-guards).tunnels.Close()
+		code = wait()
+	})
+	if code != 1 || !strings.Contains(out, "the egress guard ended") {
+		t.Errorf("exit code %d\n%s", code, out)
 	}
 }
 

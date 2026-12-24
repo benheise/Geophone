@@ -817,10 +817,10 @@ func (g *Guard) checkUpgrade(resp *http.Response) error {
 	l := &wsLimiter{ReadWriteCloser: rwc, host: host, max: g.maxBody, budget: g.inflight}
 	l.ticket = g.inflight.register(host, func() { rwc.Close() })
 	resp.Body = l
-	// ReverseProxy has checks of its own after this one (a Connection header
-	// that doesn't say Upgrade, for example) and answers 502 when one fails,
-	// without closing the connection. The request's context ends with the
-	// exchange, however it ends.
+	// ReverseProxy has checks of its own after this one (it refuses a protocol
+	// name with a non-breaking space at its end, for example) and answers 502
+	// when one fails, without closing the connection. The request's context
+	// ends with the exchange, however it ends.
 	context.AfterFunc(resp.Request.Context(), func() { l.Close() })
 	return nil
 }

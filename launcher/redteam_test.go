@@ -89,6 +89,16 @@ func TestLogHasNoControlCharacters(t *testing.T) {
 }
 
 // budgetReaches waits until the in-flight budget is as ok wants it.
+// budgetTimes changes how long the budget waits. To be called before a guard
+// is started: the old values come back once that has ended, because its
+// goroutines read them.
+func budgetTimes(t *testing.T, wait, grace time.Duration) {
+	t.Helper()
+	oldWait, oldGrace := budgetWait, stallGrace
+	budgetWait, stallGrace = wait, grace
+	t.Cleanup(func() { budgetWait, stallGrace = oldWait, oldGrace })
+}
+
 func budgetReaches(t *testing.T, b *budget, what string, ok func(used int64, active int) bool) {
 	t.Helper()
 	var used int64
@@ -109,12 +119,42 @@ func budgetEmpties(t *testing.T, b *budget) {
 	budgetReaches(t, b, "nothing left", func(used int64, active int) bool { return used == 0 && active == 0 })
 }
 
+// A response that waits for room gets it as soon as there is some, and not
+// only when the budget next looks for stalled ones.
+func TestBudgetWakesWhoeverWaits(t *testing.T) {
+	budgetTimes(t, time.Minute, time.Minute)
+	b := newBudget(10)
+	for _, freed := range []string{"done", "release"} {
+		first, holding, waiting := b.register("a", func() {}), b.register("b", func() {}), b.register("c", func() {})
+		if !b.acquire(first, 1) || !b.acquire(holding, 9) {
+			t.Fatal("no room in an empty budget")
+		}
+		got := make(chan bool, 1)
+		go func() { got <- b.acquire(waiting, 5) }()
+		eventually(t, "a response to wait", func() bool { b.mu.Lock(); defer b.mu.Unlock(); return b.waiters == 1 })
+		if freed == "done" {
+			b.done(holding)
+		} else {
+			b.release(holding, 9)
+		}
+		select {
+		case ok := <-got:
+			if !ok {
+				t.Errorf("%s: refused", freed)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%s: still waiting, although there is room", freed)
+		}
+		for _, id := range []uint64{first, holding, waiting} {
+			b.done(id)
+		}
+	}
+}
+
 // One page parks responses just under the cap and stops sending. Others
 // must get room within stallGrace, not fail after budgetWait.
 func TestBudgetDropsStalledHolders(t *testing.T) {
-	oldWait, oldGrace := budgetWait, stallGrace
-	budgetWait, stallGrace = 20*time.Second, 300*time.Millisecond
-	defer func() { budgetWait, stallGrace = oldWait, oldGrace }()
+	budgetTimes(t, 20*time.Second, 300*time.Millisecond)
 	release := make(chan struct{})
 	var held sync.WaitGroup
 	held.Add(3)
@@ -158,9 +198,7 @@ func TestBudgetDropsStalledHolders(t *testing.T) {
 }
 
 func TestBudgetDropPolicy(t *testing.T) {
-	oldWait, oldGrace := budgetWait, stallGrace
-	budgetWait, stallGrace = 10*time.Second, 100*time.Millisecond
-	defer func() { budgetWait, stallGrace = oldWait, oldGrace }()
+	budgetTimes(t, 10*time.Second, 100*time.Millisecond)
 	b := newBudget(100)
 	dropped := make(chan string, 4)
 	add := func(name string, n int64) uint64 {
@@ -441,6 +479,17 @@ func TestUpgradesNobodyTakesLeaveNothing(t *testing.T) {
 		})
 		budgetEmpties(t, g.inflight)
 	})
+	t.Run("refused by ReverseProxy", func(t *testing.T) {
+		host := wsOrigin(t, "websocket\u00a0", "", hello)
+		captureStderr(t, func() {
+			for range 20 {
+				if code, body := upgradeThrough(t, g, host); code != http.StatusBadGateway || !strings.Contains(string(body), "invalid protocol") {
+					t.Fatalf("status %d: %s", code, body)
+				}
+			}
+		})
+		budgetEmpties(t, g.inflight)
+	})
 	t.Run("the client leaves", func(t *testing.T) {
 		host := wsOrigin(t, "websocket", "", hello)
 		c, err := net.Dial("tcp", g.Addr)
@@ -457,11 +506,10 @@ func TestUpgradesNobodyTakesLeaveNothing(t *testing.T) {
 }
 
 // The budget drops a response from another goroutine than the one that is
-// decoding it, and the decoders don't allow that. Fails under -race only.
+// decoding it, and the decoders don't allow that. Fails under -race only,
+// which CI uses.
 func TestDroppingADecodedResponse(t *testing.T) {
-	oldWait, oldGrace := budgetWait, stallGrace
-	budgetWait, stallGrace = 20*time.Second, 200*time.Millisecond
-	defer func() { budgetWait, stallGrace = oldWait, oldGrace }()
+	budgetTimes(t, 20*time.Second, 200*time.Millisecond)
 	junk := make([]byte, 1<<20-1024) // just under ZAP_MAX_RESPONSE_MB=1, and incompressible
 	_, _ = rand.NewChaCha8([32]byte{}).Read(junk)
 	for _, enc := range []string{"deflate", "x-gzip"} {
