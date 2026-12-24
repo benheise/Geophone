@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // stored is what findings.jsonl and ZAP get of a finding: all but its key.
@@ -29,9 +30,10 @@ func leaks(s, secret string) bool {
 
 // everyDetector returns the message detectors in the order of runner.Build.
 func everyDetector(t *testing.T) []Detector {
-	return []Detector{&TechDetector{DB: loadDB(t)}, &SecretsDetector{Rules: fixtureRules(t), HMACKey: []byte("k")},
+	secrets := &SecretsDetector{Rules: fixtureRules(t), HMACKey: []byte("k")}
+	return []Detector{&TechDetector{DB: loadDB(t)}, secrets,
 		JWTDetector{}, OAuthDetector{}, CORSDetector{}, BigIPDetector{}, ParamsDetector{},
-		ExposureDetector{}, ReferencesDetector{}, JSEndpointsDetector{}, FaviconDetector{}}
+		ExposureDetector{}, ReferencesDetector{}, JSEndpointsDetector{Secrets: secrets}, FaviconDetector{}}
 }
 
 // A secret in a response or a URL must not be in what is stored about the
@@ -65,7 +67,22 @@ func TestNoSecretIsStored(t *testing.T) {
 		"JWT in the page":               {page{"https://a.test/app.js", "text/javascript", `fetch("/api/me?t=` + token + `")`}, token, "js-endpoints"},
 		"SAS signature": {page{"https://a.test/app.js", "text/javascript",
 			`var u = "https://acct01.blob.core.windows.net/c/r.txt?sv=2022-11-02&sp=r&sig=` + sig + `%3D"`}, sig, "js-endpoints"},
-		"session in the URL": {page{"https://a.test/x?sid=" + opaque + "&next=/home", "text/html", "<p>ok</p>"}, opaque, "params"},
+		"session in the URL":           {page{"https://a.test/x?sid=" + opaque + "&next=/home", "text/html", "<p>ok</p>"}, opaque, "params"},
+		"session in a script's URL":    {page{"https://a.test/", "text/html", `<script src="/js/jquery-3.4.1.min.js?sid=` + opaque + `"></script>`}, opaque, "tech"},
+		"password in a URL in the URL": {page{"https://a.test/go?next=https%3A%2F%2Fb.test%2Fcb%3Fpassword%3D" + opaque, "text/html", "<p>ok</p>"}, opaque, "params"},
+		"signature in an endpoint":     {page{"https://a.test/app.js", "text/javascript", `fetch("https://b.test/r.pdf?X-Amz-Date=1&X-Amz-Signature=` + opaque + `")`}, opaque, "js-endpoints"},
+		"OAuth token, repeated":        {page{"https://a.test/cb?access_token=" + opaque + "&next=/home/" + opaque, "text/html", "<p>ok</p>"}, opaque, "params"},
+		"second OAuth token":           {page{"https://a.test/cb?id_token=x&id_token=" + opaque + "&next=/home/" + opaque, "text/html", "<p>ok</p>"}, opaque, "params"},
+		"SAS signature, decoded": {page{"https://a.test/x?next=/r/" + sig[:20] + "/" + sig[20:], "text/html",
+			`<a href="https://acct01.blob.core.windows.net/c/r.txt?sv=2022-11-02&sp=r&sig=` + sig[:20] + "%2F" + sig[20:] + `">`}, sig[:20] + "/" + sig[20:], "params"},
+		"twelfth JWT": {page{"https://a.test/", "text/html",
+			strings.Repeat(jwt(map[string]any{"alg": "HS256"}, map[string]any{"sub": "u"}, "")+"\n", 11) + `<script src="/js/jquery-3.4.1.min.js?v=` + token + `"></script>`}, token, "tech"},
+		// Only js-endpoints sees these whole.
+		"in pieces":               {page{"https://a.test/app.js", "text/javascript", `fetch("/api/login?key=" + "` + tok[:12] + `" + "` + tok[12:] + `")`}, tok, "secrets"},
+		"escaped in a script":     {page{"https://a.test/app.js", "text/javascript", `fetch("\/api\/login\/tok\x5f` + tok[4:] + `")`}, tok, "secrets"},
+		"far down in a script":    {page{"https://a.test/app.js", "text/javascript", strings.Repeat("var a=1;", maxScan/8) + `fetch("/api/login/` + tok + `")`}, tok, "secrets"},
+		"JWT in pieces":           {page{"https://a.test/app.js", "text/javascript", `fetch("/api/me/" + "` + token[:9] + `" + "` + token[9:] + `")`}, token, "js-endpoints"},
+		"SAS signature in pieces": {page{"https://a.test/app.js?next=/r/" + sig, "text/javascript", `var u = "https:\/\/acct01.blob.core.windows.net\/c\/r.txt?s" + "ig=` + sig + `"`}, sig, "params"},
 	}
 	for name, c := range cases {
 		m := msg(t, c.url, c.mime, nil, c.body)
@@ -75,7 +92,7 @@ func TestNoSecretIsStored(t *testing.T) {
 		}
 		saw := false
 		for _, f := range found {
-			f.Scrub(m.Sensitive)
+			f.Scrub(m.Mask())
 			saw = saw || f.Detector == c.finds
 			if s := stored(f); leaks(s, c.secret) {
 				t.Errorf("%s: %q of the %s detector keeps it: %s", name, f.Name, f.Detector, s)
@@ -90,6 +107,34 @@ func TestNoSecretIsStored(t *testing.T) {
 	}
 }
 
+// A list that could not be checked for secrets is not stored. A secret that
+// the script has in one piece is not reported again for the list.
+func TestEndpointsAreChecked(t *testing.T) {
+	old := ScanBudget
+	defer func() { ScanBudget = old }()
+	secrets := &SecretsDetector{Rules: fixtureRules(t), HMACKey: []byte("k")}
+	n := 0
+	m := msg(t, "https://a.test/app.js", "text/javascript", nil, `fetch("/api/tok_`+randAlnum(t, 24)+`"); fetch("/api/tok_" + "`+randAlnum(t, 24)+`")`)
+	for _, d := range []Detector{secrets, JSEndpointsDetector{Secrets: secrets}} {
+		d.Inspect(t.Context(), m, func(f Finding) {
+			if f.Detector == "secrets" {
+				n++
+			}
+		})
+	}
+	if n != 2 {
+		t.Errorf("%d findings for two secrets", n)
+	}
+	for _, budget := range []time.Duration{old, -time.Second} {
+		ScanBudget = budget
+		m := msg(t, "https://a.test/app.js", "text/javascript", nil, `fetch("/api/v1/users?api_secret=x")`)
+		f := collect(JSEndpointsDetector{Secrets: secrets}, m)["Endpoints Referenced in JavaScript"]
+		if listed := strings.Contains(stored(f), "/users"); f.Name == "" || listed != (budget > 0) {
+			t.Errorf("with %s: %s", budget, stored(f))
+		}
+	}
+}
+
 func TestSafeURL(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://a.test/x?token=abc&page=2":                       "https://a.test/x?token=[redacted]&page=2",
@@ -100,6 +145,7 @@ func TestSafeURL(t *testing.T) {
 		"https://a.test/countries?code=DE":                        "https://a.test/countries?code=DE",
 		"https://a.test/x?q=%zz;password=abc":                     "https://a.test/x?q=%zz;password=[redacted]",
 		"https://a.test/a%2Fb?q=%C3%A9":                           "https://a.test/a%2Fb?q=%C3%A9",
+		"https://a.test/x?token=it's&q=a b":                       "https://a.test/x?token=[redacted]&q=a b",
 		"http://[bad":                                             "http://[bad",
 	} {
 		f := Finding{URL: in}
@@ -122,7 +168,7 @@ func TestScrubReachesEverything(t *testing.T) {
 		Data: map[string]any{"list": list, "deep": map[string]any{"any": []any{long, 5, true, map[string]any{"k": short}}},
 			"n": 7, "big": strings.Repeat("A", 1<<20), "key " + long: "v"},
 	}
-	f.Scrub([]string{short, long, "short"})
+	f.Scrub(newMask([]string{short, long, "short"}))
 	if s := stored(f); leaks(s, long) || strings.Contains(s, long[:7]) {
 		t.Errorf("a secret is left in %.600s", s)
 	}

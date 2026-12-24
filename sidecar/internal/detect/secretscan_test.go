@@ -8,6 +8,8 @@ import (
 	"regexp/syntax"
 	"strings"
 	"testing"
+	"time"
+	"unicode"
 )
 
 // matching writes a random string that a regexp matches, apart from its
@@ -21,17 +23,18 @@ func matching(r *rand.Rand, re *syntax.Regexp, b *strings.Builder) {
 	switch re.Op {
 	case syntax.OpLiteral:
 		for _, c := range re.Rune {
-			if re.Flags&syntax.FoldCase != 0 && r.Intn(2) == 0 {
-				b.WriteString(strings.ToLower(string(c)))
-			} else {
-				b.WriteRune(c)
+			if re.Flags&syntax.FoldCase != 0 {
+				for n := r.Intn(4); n > 0; n-- {
+					c = unicode.SimpleFold(c) // k, K, the Kelvin sign
+				}
 			}
+			b.WriteRune(c)
 		}
 	case syntax.OpCharClass:
 		for {
 			i := r.Intn(len(re.Rune)/2) * 2
 			c := re.Rune[i] + rune(r.Intn(int(min(re.Rune[i+1]-re.Rune[i], 200))+1))
-			if c < 0x80 || r.Intn(100) == 0 {
+			if c < 0x80 || len(re.Rune) <= 4 || r.Intn(100) == 0 {
 				b.WriteRune(c)
 				return
 			}
@@ -113,8 +116,9 @@ func TestSecretsScanFindsTheSame(t *testing.T) {
 		"digits":            `\b([0-9]{12,14}(\||%)[0-9a-z_-]{4,9})(?:['"\s;]|$)`,
 		"letters":           `(?i)[^a-z]{0,2}([a-z]{10,12}=)`,
 		"optional start":    `(?:x-)?(?:api_)?secret[0-9]{2}`,
+		"only the odd one":  "(?:[\u017fj]ey|king)=([0-9]{4})",
 	}
-	without := map[string]bool{"nothing to go by": true}
+	without := map[string]bool{"nothing to go by": true, "letters": true, "only the odd one": true}
 	rounds := 400
 	if dir := os.Getenv("SIDECAR_TESTDATA"); dir != "" {
 		sr, err := LoadSecretRules(realData(t, "gitleaks.toml"))
@@ -135,6 +139,8 @@ func TestSecretsScanFindsTheSame(t *testing.T) {
 		}
 		rounds = 40
 	}
+	usual := maxCheck
+	defer func() { maxCheck = usual }()
 	matches := 0
 	for name, pattern := range patterns {
 		re := regexp.MustCompile(pattern)
@@ -154,13 +160,14 @@ func TestSecretsScanFindsTheSame(t *testing.T) {
 		r := rand.New(rand.NewSource(int64(len(pattern))))
 		for i := 0; i < rounds; i++ {
 			text := secretText(r, tree)
-			if strings.ContainsAny(text, "\u017f\u212a") {
-				continue // not scanned by plan
-			}
 			want := re.FindAllStringSubmatchIndex(text, -1)
 			_, at := sr.lookup(asciiLower(text))
 			if p.run != nil {
 				at[0] = p.run.places(text)
+			}
+			maxCheck = usual
+			if i%2 == 1 {
+				maxCheck = r.Intn(40) // the checks can't tell much
 			}
 			var got [][]int
 			p.each(re, text, at[0], func() bool { return true }, func(loc []int) bool {
@@ -168,7 +175,7 @@ func TestSecretsScanFindsTheSame(t *testing.T) {
 				return true
 			})
 			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("%s: %q\nin %q\nby plan %v\nwithout %v\nwords %q, at most %d before", name, pattern, text, got, want, p.words, p.before)
+				t.Fatalf("%s: %q\nin %q\nby plan %v\nwithout %v\nwords %q, at most %d before, checks of %d bytes", name, pattern, text, got, want, p.words, p.before, maxCheck)
 			}
 			matches += len(want)
 		}
@@ -190,9 +197,46 @@ keywords = ["token_"]
 	if err != nil {
 		t.Fatal(err)
 	}
+	sr2, err := ParseSecretRules(`
+[[rules]]
+id = "near-a-word"
+regex = '''\b([a-z]{3}[0-9]{9})\b'''
+keywords = ["task"]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// gitleaks compares keywords in lower case, where ſ is not an s.
+	for text, want := range map[string]int{"tas\u212a abc123456789": 1, "ta\u017fk abc123456789": 0, "TASK abc123456789": 1, "abc123456789": 0} {
+		if hits := sr2.Scan("/a.js", text); len(hits) != want {
+			t.Errorf("%q: %d hits, want %d", text, len(hits), want)
+		}
+	}
 	for _, text := range []string{"token_abcdefghi123", "to\u212aen_abcdefghi123", "token_abcde\u017fghi123", "TOKEN_ABCDEFGHI123 \u212a"} {
 		if hits := sr.Scan("/a.js", "x = '"+text+"'"); len(hits) != 1 {
 			t.Errorf("%q: %d hits", text, len(hits))
+		}
+	}
+}
+
+// Where a check ends does not matter, not even inside a character.
+func TestSecretsScanChecksEndAnywhere(t *testing.T) {
+	old := maxCheck
+	defer func() { maxCheck = old }()
+	p := planFor(`(?:marker)[é-ü]{2,3}=([ß-ÿ😀]{4})`)
+	if p == nil {
+		t.Fatal("no plan")
+	}
+	const text = "a markeréx markerüéü=ßé😀ü b"
+	at := []int32{int32(strings.Index(text, "marker")), int32(strings.LastIndex(text, "marker"))}
+	for maxCheck = range len(text) {
+		n := 0
+		p.each(regexp.MustCompile(`(?:marker)[é-ü]{2,3}=([ß-ÿ😀]{4})`), text, at, func() bool { return true }, func(loc []int) bool {
+			n++
+			return text[loc[2]:loc[3]] == "ßé😀ü"
+		})
+		if n != 1 {
+			t.Errorf("%d matches when a check reads %d bytes", n, maxCheck)
 		}
 	}
 }
@@ -208,12 +252,73 @@ func TestSecretsScanLooksPastTheFirst(t *testing.T) {
 	if len(hits) != 2 || hits[1].Secret != last {
 		t.Errorf("%d hits: %+v", len(hits), hits)
 	}
+
+	// A rule is reported for the first ones, and hides the rest too.
 	var many strings.Builder
+	var secrets []string
 	for i := 0; i < hitsPerRule+10; i++ {
-		many.WriteString(` "tok_` + randAlnum(t, 24) + `"`)
+		secrets = append(secrets, "tok_"+randAlnum(t, 24))
+		many.WriteString(` "` + secrets[i] + `"`)
 	}
-	if hits := sr.Scan("/app.js", many.String()); len(hits) != hitsPerRule {
-		t.Errorf("%d hits for %d secrets, want %d", len(hits), hitsPerRule+10, hitsPerRule)
+	m := msg(t, "https://a.test/app.js?next=/"+secrets[len(secrets)-1], "text/javascript", nil, many.String())
+	n := 0
+	(&SecretsDetector{Rules: sr, HMACKey: []byte("k")}).Inspect(t.Context(), m, func(f Finding) {
+		if strings.HasSuffix(f.Data["where"].(string), "body") {
+			n++
+		}
+	})
+	if n != hitsPerRule {
+		t.Errorf("%d findings for %d secrets, want %d", n, len(secrets), hitsPerRule)
+	}
+	for i, s := range secrets {
+		if got := m.Mask().clean("x "+s, 100, false); got != "x [redacted]" {
+			t.Errorf("secret %d is left in %q", i, got)
+		}
+	}
+}
+
+// A text can have the word of a rule everywhere, each time followed by much
+// that could belong to a match. That must not use up the time that the other
+// rules need: reading the rest again for each word took more than the budget
+// for 32 KiB, and no rule after this one ran.
+func TestSecretsScanHostileTexts(t *testing.T) {
+	sr, err := ParseSecretRules(`
+[[rules]]
+id = "a-command"
+regex = '''\bcurl\b(?:.*?|.*?(?:[\r\n]{1,2}.*?){1,5})[ \t\n\r](?:-H|--header) ?"Token: ([\w=~@.+/-]{8,})"'''
+keywords = ["curl"]
+[[rules]]
+id = "a-greedy-command"
+regex = '''\bcurl\b(?:.*|.*(?:[\r\n]{1,2}.*){1,5})[ \t\n\r](?:-u|--user) ?"([^:"]{3,}:[^"]{3,})"'''
+keywords = ["curl"]
+[[rules]]
+id = "a-token"
+regex = '''\b(ey[a-zA-Z0-9]{17,}\.ey[a-zA-Z0-9\/\\_-]{17,}\.(?:[a-zA-Z0-9\/\\_-]{10,}={0,2})?)(?:[\x60'"\s;]|\\[nr]|$)'''
+keywords = ["ey"]
+[[rules]]
+id = "a-setting"
+regex = '''(?i)<add key=\"(?:(?:ClearText)?Password)\"\s*value=\"(.{8,})\"\s*/>'''
+keywords = ["<add key="]
+[[rules]]
+id = "a-long-one"
+regex = '''(?i)\b(eyJrIjoi[A-Za-z0-9]{70,400}={0,3})(?:[\x60'"\s;]|\\[nr]|$)'''
+keywords = ["eyjrijoi"]
+[[rules]]
+id = "the-last"
+regex = '''\b(tok_[A-Za-z0-9]{24})\b'''
+keywords = ["tok_"]
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := "tok_" + randAlnum(t, 24)
+	for _, unit := range []string{"curl ", "curl -X GET ", "eya", "eyJrIjoi", `<add key="password" value="`, strings.Repeat("eya", 1300) + " "} {
+		text := strings.Repeat(unit, 160<<10/len(unit)) + "\n<pre>" + last + "</pre>"
+		start := time.Now()
+		hits, skipped := sr.ScanWithin(ScanBudget, "/", text)
+		if len(hits) != 1 || hits[0].Secret != last || skipped != 0 {
+			t.Errorf("%.40q: %d hits, %d rules skipped after %s", unit, len(hits), skipped, time.Since(start).Round(time.Millisecond))
+		}
 	}
 }
 
@@ -302,7 +407,7 @@ keywords = ["tok_"]
 		}
 		n := 0
 		for _, f := range found {
-			f.Scrub(m.Sensitive)
+			f.Scrub(m.Mask())
 			if f.Detector == "secrets" {
 				n++
 				if !strings.Contains(f.Description, c.where) || f.Data["fingerprint"] != Fingerprint([]byte("k"), c.secret) {

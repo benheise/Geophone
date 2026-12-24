@@ -166,7 +166,7 @@ func TestScrub(t *testing.T) {
 		OtherInfo:   "ok\n\tindented",
 		Name:        "Name\x07",
 	}
-	f.Scrub([]string{secret, spaced, "abc"})
+	f.Scrub(newMask([]string{secret, spaced, "abc"}))
 	all := f.URL + f.Param + f.Evidence + f.Description + f.OtherInfo + f.Name
 	for _, leak := range []string{secret, spaced, url.QueryEscape(spaced), "hunter2", "deploy:", "\x1b", "\r", "\x07"} {
 		if strings.Contains(all, leak) {

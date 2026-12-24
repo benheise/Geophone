@@ -415,7 +415,7 @@ func (r *Runner) redact(ctx context.Context, f *detect.Finding) {
 	if err == nil {
 		var m *detect.Message
 		if m, err = e.Message(r.c.MaxBody); err == nil {
-			f.Scrub(r.set.Secrets(ctx, m))
+			f.Scrub(r.set.Mask(ctx, m))
 			return
 		}
 	}

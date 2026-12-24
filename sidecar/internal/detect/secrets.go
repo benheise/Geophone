@@ -241,6 +241,8 @@ func (a *glAllowlist) allowed(path, secret, match, line string) bool {
 // SecretHit is one secret found in a text.
 type SecretHit struct {
 	RuleID, Description, Secret, Match string
+
+	N int // how many others the rule found before it
 }
 
 // globalPathAllowed reports whether the global allowlist skips this path
@@ -266,8 +268,8 @@ func (sr *SecretRules) globalPathAllowed(path string) bool {
 var ScanBudget = 3 * time.Second
 
 const (
-	hitsPerRule    = 20   // different secrets that one rule reports in a text
-	matchesPerRule = 2000 // and what it looks at for them
+	hitsPerRule    = 20   // secrets in a text that a rule is reported for
+	matchesPerRule = 2000 // and matches that are looked at, to hide the rest
 )
 
 // Scan finds secrets in text served at path.
@@ -287,10 +289,6 @@ func (sr *SecretRules) scan(deadline time.Time, path, text, lower string) (hits 
 		return nil, 0
 	}
 	more := func() bool { return time.Now().Before(deadline) }
-	byPlan := !strings.ContainsRune(text, longS) && !strings.ContainsRune(text, kelvin)
-	if !byPlan {
-		lower = strings.ToLower(text)
-	}
 	named, at := sr.lookup(lower)
 	for i := range sr.rules {
 		r := &sr.rules[i]
@@ -302,17 +300,16 @@ func (sr *SecretRules) scan(deadline time.Time, path, text, lower string) (hits 
 			continue
 		}
 		seen := map[string]bool{}
-		looked, got := 0, 0
+		looked := 0
 		found := func(loc []int) bool {
 			looked++
 			if secret, ok := sr.accept(r, path, text, loc); ok && !seen[secret] {
+				hits = append(hits, SecretHit{RuleID: r.ID, Description: r.Description, Secret: secret, Match: text[loc[0]:loc[1]], N: len(seen)})
 				seen[secret] = true
-				hits = append(hits, SecretHit{RuleID: r.ID, Description: r.Description, Secret: secret, Match: text[loc[0]:loc[1]]})
-				got++
 			}
-			return got < hitsPerRule && looked < matchesPerRule
+			return looked < matchesPerRule
 		}
-		if r.plan != nil && byPlan {
+		if r.plan != nil {
 			if r.plan.run != nil {
 				at[i] = r.plan.run.places(text)
 			}
@@ -443,14 +440,13 @@ func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		skipped = max(skipped, n)
 		for _, h := range hits {
 			m.Hide(h.Secret)
-			h.Secret = unescape(h.Secret)
+			h.Secret = decode(h.Secret).text
 			// The URL is read as it is and decoded, and gives each secret, or
 			// a part of it, twice.
-			if slices.ContainsFunc(found[h.RuleID], func(s string) bool { return strings.Contains(s, h.Secret) }) {
+			if h.N >= hitsPerRule || slices.ContainsFunc(found[h.RuleID], func(s string) bool { return strings.Contains(s, h.Secret) }) {
 				continue
 			}
 			found[h.RuleID] = append(found[h.RuleID], h.Secret)
-			m.Hide(h.Secret)
 			d.report(m, h, p.where+" (kept in logs, history and Referer headers)", Medium, emit)
 		}
 	}
@@ -459,7 +455,9 @@ func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		skipped = max(skipped, n)
 		for _, h := range hits {
 			m.Hide(h.Secret)
-			d.report(m, h, "response body", High, emit)
+			if h.N < hitsPerRule {
+				d.report(m, h, inBody, High, emit)
+			}
 		}
 	}
 	if skipped > 0 {
@@ -473,6 +471,21 @@ func (d *SecretsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	}
 }
 
+const inBody = "response body"
+
+// inStrings looks for secrets in what another detector has read from the
+// response: strings put together from pieces, or from beyond maxScan. It
+// reports those that are new, and returns whether it could finish.
+func (d *SecretsDetector) inStrings(m *Message, text string, emit Emit) bool {
+	hits, skipped := d.Rules.ScanWithin(ScanBudget, m.URL.Path, text)
+	for _, h := range hits {
+		if m.Hide(h.Secret) && h.N < hitsPerRule {
+			d.report(m, h, inBody, High, emit)
+		}
+	}
+	return skipped == 0
+}
+
 type urlText struct{ where, text string }
 
 // urlTexts returns what to look for secrets in: the query decoded, with each
@@ -482,7 +495,7 @@ func urlTexts(u *url.URL) []urlText {
 	if u.RawQuery != "" {
 		params := splitQuery(u.RawQuery)
 		for i := range params {
-			params[i] = unescape(params[i])
+			params[i] = decode(params[i]).text
 		}
 		texts = append(texts, urlText{"URL query string", strings.Join(params, "\n")}, urlText{"URL query string", u.RawQuery})
 	}

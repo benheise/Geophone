@@ -418,6 +418,18 @@ func TestReferences(t *testing.T) {
 	if len(s) != 1 || strings.Contains(s[0].Evidence, sas[len(sas)-30:]) {
 		t.Errorf("SAS: %+v", s)
 	}
+
+	// One token many times is one of the five that are reported.
+	n := 0
+	body = strings.Repeat(sas+" ", 20) + strings.ReplaceAll(sas, "f.txt", "backup.zip")
+	ReferencesDetector{}.Inspect(context.Background(), msg(t, "https://s.test/", "text/html", nil, body), func(f Finding) {
+		if f.Name == "Azure SAS Token in Page" {
+			n++
+		}
+	})
+	if n != 2 {
+		t.Errorf("%d findings for two tokens", n)
+	}
 }
 
 func TestReferencedNames(t *testing.T) {
@@ -437,6 +449,9 @@ func TestReferencedNames(t *testing.T) {
 		`https://assets.s3.amazonaws.com/images/logo.png https://media.storage.googleapis.com/static/x.png`: "[assets media]",
 		`https://s3.amazonaws.com/assets/images/logo.png //storage.googleapis.com/media/x.png`:              "[assets media]",
 		`https://pics.nyc3.cdn.digitaloceanspaces.com/a.png https://docs.ams3.digitaloceanspaces.com/b`:     "[docs pics]",
+		// A security policy can name all that is below a bucket, and a storage
+		// account has a second address for reading.
+		`img-src https://*.pics.s3.amazonaws.com https://acct01-secondary.blob.core.windows.net`: "[acct01 pics]",
 		// A public name can have a part called local or internal.
 		`https://www.local.gov.uk/x https://my.corp.example.com/ https://docs.internal.example.org/ https://a.lan-party.example/`: "[]",
 		`https://user@db.corp:5432/x wss://chat.internal. http://nas.home.arpa http://a.b.local`:                                  "[internal:a.b.local internal:chat.internal internal:db.corp internal:nas.home.arpa]",
@@ -495,6 +510,8 @@ func TestJSEndpointShapes(t *testing.T) {
 		`f(on ? "/api/on" : "/api/off")`:                              "[/api/off /api/on]",
 		"f(root + `/api/${v}/t` + \"/u\" + `${h('/api/w')}`)":         "[/api/w /api/{var}/t/u{var}]",
 		`f("/api/v1" + " is gone")`:                                   "[/api/v1]",
+		`f("/api/a" + "\n" + "/api/b/" + id + "\n" + "/api" + "/c")`:  "[/api/a /api/b/{var} /api/c]",
+		`f('<a href=' + '/x/a' + '>a</a> <a href="' + u + '/x/b"')`:   "[/x/a /x/b]",
 		`var p = "\/api\/e", q = "\x2fapi\u002Ff", r = '/a\u{70}i/g'`: "[/api/e /api/f /api/g]",
 		`var s = "/api/a\nb", u = 1 + 2 + x`:                          "[]",
 		// What the parser refuses is read as text.
@@ -530,6 +547,15 @@ func TestFaviconHash(t *testing.T) {
 		m := msg(t, "https://s.test/favicon.ico", mime, nil, "<!doctype html><html><body>the application</body></html>")
 		if got := collect(FaviconDetector{}, m); len(got) != 0 {
 			t.Errorf("a page (%s) was hashed as an icon", mime)
+		}
+	}
+	for body, want := range map[string]int{
+		`<!-- Copyright --> <!-- 2026 --> <svg xmlns="http://www.w3.org/2000/svg"/>`: 1,
+		`<!-- a page --> <!DOCTYPE html><title>x</title>`:                            0,
+		`<!-- no end <svg>`: 0,
+	} {
+		if got := collect(FaviconDetector{}, msg(t, "https://s.test/favicon.svg", "image/svg+xml", nil, body)); len(got) != want {
+			t.Errorf("%s: %d findings, want %d", body, len(got), want)
 		}
 	}
 }
@@ -715,6 +741,13 @@ func TestParams(t *testing.T) {
 		if got := collect(ParamsDetector{}, msg(t, "https://s.test/cb?"+q, "text/html", nil, "")); len(got) != want {
 			t.Errorf("%s: %v", q, names(got))
 		}
+	}
+	// It can also come in a form.
+	m := msg(t, "https://s.test/cb", "text/html", nil, "")
+	m.ReqHeader.Set("Content-Type", "application/x-www-form-urlencoded")
+	m.ReqBody = []byte("code=4/0Aabc&state=xyz&next=/home")
+	if got := collect(ParamsDetector{}, m); len(got) != 1 || strings.Contains(fmt.Sprint(got), "0Aabc") {
+		t.Errorf("a form: %v", got)
 	}
 }
 

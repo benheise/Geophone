@@ -204,7 +204,7 @@ type secretInURL struct{}
 func (secretInURL) Name() string { return "secrets" }
 func (secretInURL) Inspect(_ context.Context, m *detect.Message, _ detect.Emit) {
 	if v := m.URL.Query().Get("key"); v != "" {
-		m.Sensitive = append(m.Sensitive, v)
+		m.Hide(v)
 	}
 }
 

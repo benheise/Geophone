@@ -61,12 +61,14 @@ func (d JWTDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	}
 	seen := map[string]bool{}
 	for _, p := range places {
-		for _, tok := range jwtRe.FindAllString(p.text, 10) {
-			if seen[tok] {
+		n := 0
+		for _, tok := range jwtRe.FindAllString(p.text, -1) {
+			m.Hide(tok)
+			if seen[tok] || n == 10 {
 				continue
 			}
 			seen[tok] = true
-			m.Hide(tok)
+			n++
 			d.check(m, tok, p.where, emit)
 		}
 	}
@@ -177,8 +179,10 @@ func (d OAuthDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		emit(f)
 	}
 	for _, p := range []string{"access_token", "id_token", "refresh_token"} {
+		for _, v := range q[p] {
+			m.Hide(v)
+		}
 		if q.Get(p) != "" {
-			m.Hide(q.Get(p))
 			f := Base(d.Name(), m, "token-in-url:"+p+":"+m.URL.Path)
 			f.Name = "OAuth Token in URL Query"
 			f.Risk = Medium
@@ -390,15 +394,15 @@ func (ParamsDetector) Name() string { return "params" }
 
 func (d ParamsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	vals := m.URL.Query()
-	if isOAuthCallback(vals) {
-		vals.Del("code") // not one that a server runs
-	}
 	if strings.HasPrefix(strings.ToLower(m.ReqHeader.Get("Content-Type")), "application/x-www-form-urlencoded") {
 		if form, err := url.ParseQuery(string(m.ReqBody)); err == nil {
 			for k, v := range form {
 				vals[k] = append(vals[k], v...)
 			}
 		}
+	}
+	if isOAuthCallback(vals) {
+		vals.Del("code") // not one that a server runs
 	}
 	for name, vs := range vals {
 		for _, c := range paramClasses {

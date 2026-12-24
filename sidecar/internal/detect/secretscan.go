@@ -7,11 +7,17 @@ package detect
 // ("okta", "ghp_", "key" or "token"), at a limited distance from where they
 // begin. So one pass over the text finds the words of all rules, and a rule's
 // regexp runs only where what follows the word fits.
+//
+// A page can hold the word everywhere, each time followed by much that fits.
+// So one check reads at most maxCheck bytes, and all those for a rule twice
+// as many as the text has. After that, the regexp goes over what is left
+// once: a rule never costs much more than its regexp alone.
 
 import (
 	"regexp"
 	"regexp/syntax"
 	"slices"
+	"strings"
 	"unicode"
 	"unicode/utf8"
 )
@@ -22,8 +28,7 @@ type plan struct {
 	words  []string       // every match has one of these (in lower case),
 	run    *charRun       // or, where there are none, this,
 	before int            // after at most this many bytes of its own,
-	rest   *regexp.Regexp // and from the word on, it matches this,
-	after  int            // for which it needs at most this many bytes (0: all)
+	rest   *regexp.Regexp // and from the word on, it matches this
 	next   *regexp.Regexp // the rule's regexp as group 1, after one character or more
 }
 
@@ -34,14 +39,19 @@ type charRun struct {
 }
 
 // ſ and the Kelvin sign: a regexp that ignores case takes them for s and k.
-// A text with one of them is not read by plan.
+// The words of a plan have only s and k, and are looked for in both ways
+// (spellings).
 const longS, kelvin = '\u017f', '\u212a'
 
 const (
-	maxWords  = 64   // in a plan
+	maxWords  = 64   // in a plan, before their other spellings
 	maxBefore = 1000 // bytes
 	minRun    = 10
 )
+
+// maxCheck is how many bytes a check reads at most. Private keys and tokens
+// are shorter, as a rule.
+var maxCheck = 4 << 10
 
 // planFor returns the plan for a pattern, or nil if there is none.
 func planFor(pattern string) *plan {
@@ -80,9 +90,6 @@ func planFor(pattern string) *plan {
 		p.before = max(p.before, before)
 		rest.Sub = append(rest.Sub, &syntax.Regexp{Op: syntax.OpConcat, Sub: parts[at:]})
 	}
-	if n := width(rest); n >= 0 {
-		p.after = n + utf8.UTFMax // what comes next, for \b and $
-	}
 	if p.rest, err = regexp.Compile(`\A(?:` + rest.String() + `)`); err != nil {
 		return nil
 	}
@@ -100,11 +107,10 @@ func runOf(re *syntax.Regexp) *charRun {
 	class := re.Sub[0].Rune
 	for i := 0; i < len(class); i += 2 {
 		for c := class[i]; c <= class[i+1]; c++ {
-			if c < utf8.RuneSelf {
-				r.class[c] = true
-			} else if c != longS && c != kelvin {
+			if c >= utf8.RuneSelf {
 				return nil
 			}
+			r.class[c] = true
 		}
 	}
 	return r
@@ -190,8 +196,8 @@ func beginningsOf(re *syntax.Regexp) (words []string, whole bool) {
 	case syntax.OpCharClass:
 		for i := 0; i < len(re.Rune); i += 2 {
 			for r := re.Rune[i]; r <= re.Rune[i+1]; r++ {
-				if r == longS || r == kelvin {
-					continue
+				if r == longS && slices.Contains(words, "s") || r == kelvin && slices.Contains(words, "k") {
+					continue // see spellings
 				}
 				if r >= utf8.RuneSelf {
 					return unknown, false
@@ -280,6 +286,31 @@ func width(re *syntax.Regexp) int {
 	return 0 // the assertions
 }
 
+// excerpt is part of a text for a regexp to read, one character at a time.
+// more says that the regexp wanted to read on.
+type excerpt struct {
+	strings.Reader
+	more bool
+}
+
+func (x *excerpt) ReadRune() (rune, int, error) {
+	r, n, err := x.Reader.ReadRune()
+	x.more = x.more || err != nil
+	return r, n, err
+}
+
+// fits reports whether a match can have the word that text begins with, and
+// how much it read to tell. What takes more than most bytes counts as a yes.
+func (p *plan) fits(text string, most int) (yes bool, read int) {
+	n := min(len(text), most)
+	for n < len(text) && !utf8.RuneStart(text[n]) {
+		n--
+	}
+	x := &excerpt{Reader: *strings.NewReader(text[:n])}
+	yes = p.rest.MatchReader(x) || x.more && n < len(text)
+	return yes, n - x.Len()
+}
+
 // lookup reads a text in lower case. It returns, for each rule, whether the
 // text has one of its keywords, and where the words of its plan are.
 func (sr *SecretRules) lookup(lower string) (named []bool, at [][]int32) {
@@ -301,15 +332,40 @@ func secretWords(rules []glRule) map[string][]int {
 	ids := map[string][]int{}
 	for i := range rules {
 		for _, k := range rules[i].Keywords {
-			ids[k] = append(ids[k], 2*i)
+			// Keywords are compared in lower case. That of the Kelvin sign is
+			// k, but ſ is a small letter itself.
+			for _, k := range spellings(k, map[byte]string{'k': string(kelvin)}) {
+				ids[k] = append(ids[k], 2*i)
+			}
 		}
 		if p := rules[i].plan; p != nil {
 			for _, w := range p.words {
-				ids[w] = append(ids[w], 2*i+1)
+				for _, w := range spellings(w, map[byte]string{'k': string(kelvin), 's': string(longS)}) {
+					ids[w] = append(ids[w], 2*i+1)
+				}
 			}
 		}
 	}
 	return ids
+}
+
+// spellings returns the ways to write a word with other letters for some of
+// its own. A word with more than four of those ends before the fifth.
+func spellings(word string, other map[byte]string) []string {
+	all := []string{""}
+	for i := range len(word) {
+		o := other[word[i]]
+		if o != "" && len(all) == 1<<4 {
+			break
+		}
+		for j, w := range all {
+			all[j] = w + word[i:i+1]
+			if o != "" {
+				all = append(all, w+o)
+			}
+		}
+	}
+	return all
 }
 
 // each calls found with the matches of re in the text, one after the other
@@ -317,7 +373,8 @@ func secretWords(rules []glRule) map[string][]int {
 // is where the text has the words of the plan. more is asked before each run
 // of a regexp whether to go on; each returns false if it said no.
 func (p *plan) each(re *regexp.Regexp, text string, at []int32, more func() bool, found func(loc []int) bool) bool {
-	end := 0 // of the last match
+	end := 0               // of the last match
+	spare := 2 * len(text) // what the checks may still read
 	for _, i := range at {
 		i := int(i)
 		if i < end {
@@ -326,11 +383,8 @@ func (p *plan) each(re *regexp.Regexp, text string, at []int32, more func() bool
 		if !more() {
 			return false
 		}
-		rest := text[i:]
-		if p.after > 0 && p.after < len(rest) {
-			rest = rest[:p.after]
-		}
-		if !p.rest.MatchString(rest) {
+		yes, read := p.fits(text[i:], min(spare, maxCheck))
+		if spare -= read; !yes {
 			continue
 		}
 		// The next match has this word or a later one, so it begins here or

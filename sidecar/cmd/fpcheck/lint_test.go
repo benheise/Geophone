@@ -63,6 +63,38 @@ func TestLintRules(t *testing.T) {
 	}
 }
 
+// TestLintNever checks that lint reports the rules nothing can match, and
+// only those.
+func TestLintNever(t *testing.T) {
+	for _, c := range []struct {
+		rule detect.TechRule
+		bad  bool
+	}{
+		{detect.TechRule{In: "url", Match: `/ui/#/login`}, true},
+		{detect.TechRule{In: "url", Match: `/ui/(?:#/|\?x=é)login`}, true},
+		{detect.TechRule{In: "url", Match: `/my files/`}, true},
+		{detect.TechRule{In: "url", Match: `/ui/(?:[?#]|$)`}, false},
+		{detect.TechRule{In: "url", Match: `/ui/(?:#/)?login`}, false},
+		{detect.TechRule{In: "title", Match: `^\s+Login$`}, true},
+		{detect.TechRule{In: "title", Match: `^( Login)`}, true},
+		{detect.TechRule{In: "title", Match: `Login(?: |\t)$`}, true},
+		{detect.TechRule{In: "title", Match: "Log\tin"}, true},
+		{detect.TechRule{In: "title", Match: `^\s*Login - .+ [\d.]+\s*$`}, false},
+		{detect.TechRule{In: "title", Match: `\s+Login`}, false},
+		{detect.TechRule{In: "header", Key: "server "}, true},
+		{detect.TechRule{In: "header", Key: "x:y"}, true},
+		{detect.TechRule{In: "header", Key: "x-powered_by.2"}, false},
+		{detect.TechRule{In: "cookie", Key: `^a b$`}, true},
+		{detect.TechRule{In: "cookie", Key: `^(?:a=b|c;)$`}, true},
+		{detect.TechRule{In: "cookie", Key: `(?i)^sess(?: |_)id$`}, false},
+		{detect.TechRule{In: "html", Match: "a\tb  c#"}, false},
+	} {
+		if got := never(c.rule); got != "" != c.bad {
+			t.Errorf("%s %q %q: %q", c.rule.In, c.rule.Key, c.rule.Match, got)
+		}
+	}
+}
+
 func TestCaptureBadURL(t *testing.T) {
 	if err := capture("../../"+dbPath, t.TempDir(), "x", ":", "nginx", ""); err == nil {
 		t.Error("no error")

@@ -99,6 +99,7 @@ func Build(c *Config) (*Set, error) {
 		}
 		s.Message = append(s.Message, &detect.TechDetector{DB: db})
 	}
+	var secrets *detect.SecretsDetector
 	if c.on("secrets") {
 		rules, err := detect.LoadSecretRules(file("gitleaks.toml"))
 		if err != nil {
@@ -108,12 +109,13 @@ func Build(c *Config) (*Set, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.Message = append(s.Message, &detect.SecretsDetector{Rules: rules, HMACKey: key})
+		secrets = &detect.SecretsDetector{Rules: rules, HMACKey: key}
+		s.Message = append(s.Message, secrets)
 	}
 	simple := map[string]detect.Detector{
 		"jwt": detect.JWTDetector{}, "oauth": detect.OAuthDetector{}, "cors": detect.CORSDetector{}, "bigip": detect.BigIPDetector{},
 		"params": detect.ParamsDetector{}, "exposure": detect.ExposureDetector{}, "refs": detect.ReferencesDetector{},
-		"js-endpoints": detect.JSEndpointsDetector{}, "favicon": detect.FaviconDetector{},
+		"js-endpoints": detect.JSEndpointsDetector{Secrets: secrets}, "favicon": detect.FaviconDetector{},
 	}
 	for _, n := range AllDetectors {
 		if d, ok := simple[n]; ok && c.on(n) {
@@ -155,20 +157,21 @@ func (s *Set) Inspect(ctx context.Context, m *detect.Message, emit detect.Emit) 
 	for _, d := range s.Message {
 		inspect(ctx, d, m, func(f detect.Finding) { found = append(found, f) })
 	}
+	mask := m.Mask()
 	for i := range found {
-		found[i].Scrub(m.Sensitive)
+		found[i].Scrub(mask)
 		emit(found[i])
 	}
 }
 
-// Secrets returns the secret values the detectors find in a message.
-func (s *Set) Secrets(ctx context.Context, m *detect.Message) []string {
+// Mask returns the mask for the secrets the detectors find in a message.
+func (s *Set) Mask(ctx context.Context, m *detect.Message) *detect.Mask {
 	for _, d := range s.Message {
 		if _, dns := d.(detect.TakeoverDetector); !dns {
 			inspect(ctx, d, m, func(detect.Finding) {})
 		}
 	}
-	return m.Sensitive
+	return m.Mask()
 }
 
 // inspect runs one detector. A panic in it is logged, so that one bad

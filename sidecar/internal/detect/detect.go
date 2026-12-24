@@ -6,9 +6,9 @@ package detect
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
-	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -50,11 +50,12 @@ type Message struct {
 	RespBody   []byte
 	MIME       string // response media type, lower case, no parameters
 
-	// Sensitive collects the secret values detectors found in this message
-	// (Hide). They are removed from every finding about it before one is
-	// stored or raised (Finding.Scrub): a token in the query string would
-	// otherwise be kept in full in each finding's URL.
-	Sensitive []string
+	// hidden are the secret values detectors found in this message (Hide).
+	// They are removed from every finding about it before one is stored or
+	// raised (Finding.Scrub): a token in the query string would otherwise be
+	// kept in full in each finding's URL.
+	hidden map[string]bool
+	mask   *Mask // made from them; nil: not yet
 
 	// text and lower are the response body as the detectors read it, made
 	// once for all of them, from the body that begins at textOf.
@@ -97,57 +98,30 @@ func asciiLower(s string) string {
 	return string(b)
 }
 
-// minSecret is the length from which a value can be told from ordinary text.
-const minSecret = 6
+// Hide records a secret found in the message, for Mask. It returns whether
+// the secret is new.
+func (m *Message) Hide(secret string) bool {
+	if len(secret) < minSecret || m.hidden[secret] {
+		return false
+	}
+	if m.hidden == nil {
+		m.hidden = map[string]bool{}
+	}
+	m.hidden[secret], m.mask = true, nil
+	return true
+}
 
-// Hide records a secret found in the message, for Finding.Scrub.
-func (m *Message) Hide(secret string) {
-	add := func(s string) {
-		if len(s) >= minSecret && !slices.Contains(m.Sensitive, s) {
-			m.Sensitive = append(m.Sensitive, s)
-		}
+// Mask takes the secrets found so far out of findings.
+func (m *Message) Mask() *Mask {
+	if m.mask == nil {
+		m.mask = newMask(slices.Collect(maps.Keys(m.hidden)))
 	}
-	add(secret)
-	add(strings.ReplaceAll(secret, "+", " ")) // as url.Values has it
-	if m.URL == nil || len(secret) < minSecret {
-		return
-	}
-	// The URL can have it percent-encoded, in whatever way the page chose.
-	path := m.URL.EscapedPath()
-	parts := strings.Split(path, "/")
-	for _, p := range splitQuery(m.URL.RawQuery) {
-		if _, v, ok := strings.Cut(p, "="); ok {
-			p = v
-		}
-		parts = append(parts, p)
-	}
-	encoded := func(raw string) bool {
-		return !strings.Contains(raw, secret) && strings.Contains(unescape(raw), secret)
-	}
-	found := false
-	for _, p := range parts {
-		if encoded(p) {
-			add(p)
-			found = true
-		}
-	}
-	if !found && encoded(path) {
-		add(path)
-	}
+	return m.mask
 }
 
 // splitQuery returns the name=value pairs of a raw query string.
 func splitQuery(q string) []string {
 	return strings.FieldsFunc(q, func(r rune) bool { return r == '&' || r == ';' })
-}
-
-// unescape decodes percent-encoding, and returns s as it is if that is not
-// valid. Unlike in a query string, "+" stays: secrets are often base64.
-func unescape(s string) string {
-	if d, err := url.PathUnescape(s); err == nil {
-		return d
-	}
-	return s
 }
 
 // Host is the scheme://host:port key used for per-site deduplication.
@@ -166,7 +140,7 @@ func (m *Message) Host() string {
 // values found so far.
 func (m *Message) SafeURL() string {
 	f := Finding{URL: m.URL.String()}
-	f.Scrub(m.Sensitive)
+	f.Scrub(m.Mask())
 	return f.URL
 }
 
@@ -236,50 +210,13 @@ func Base(detector string, m *Message, key string) Finding {
 	return Finding{Detector: detector, MessageID: m.ID, URL: m.URL.String(), Host: m.Host(), Key: key, Confidence: ConfMedium}
 }
 
-// credentialRe matches the URL parameters whose value is a credential,
-// whatever it looks like.
-var credentialRe = regexp.MustCompile(`(?i)((?:^|[&;])(?:(?:(?:access|refresh|id|auth|session|api|csrf|xsrf)[_.-]?)?token|jwt|(?:x-)?api[_.-]?key|sig|signature|x-(?:amz|goog)-(?:signature|security-token)|client[_-]?secret|code_verifier|pass(?:word|wd)?|pwd|secret|session[_-]?id|sid|ticket|samlresponse)=)[^&;]+`)
-
-var codeRe = regexp.MustCompile(`((?:^|[&;])code=)[^&;]+`)
-
-// safeURL returns a URL without its user name and password, and without the
-// values of parameters that carry credentials.
-func safeURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	q := credentialRe.ReplaceAllString(u.RawQuery, "${1}"+redacted)
-	if isOAuthCallback(u.Query()) {
-		q = codeRe.ReplaceAllString(q, "${1}"+redacted)
-	}
-	if u.User == nil && q == u.RawQuery {
-		return raw
-	}
-	u.User, u.RawQuery = nil, q
-	return u.String()
-}
-
-// Scrub prepares a finding for storage: it takes the credentials out of the
-// URL (safeURL), replaces every secret value with "[redacted]", writes
+// Scrub prepares a finding for storage: it takes the user name and password
+// out of the URL, replaces every credential with "[redacted]" (Mask), writes
 // control characters as escapes and limits the length of each field (pages
 // choose much of this text, and it ends up in logs, terminals and reports).
-func (f *Finding) Scrub(secrets []string) {
-	f.URL = safeURL(f.URL)
-	var hidden []string
-	for _, s := range secrets {
-		if len(s) < minSecret {
-			continue
-		}
-		hidden = append(hidden, s)
-		if e := url.QueryEscape(s); e != s {
-			hidden = append(hidden, e)
-		}
-	}
-	// One secret can be part of another, whose rest would stay.
-	slices.SortStableFunc(hidden, func(a, b string) int { return len(b) - len(a) })
-	clean := func(s string, max int) string { return Truncate(CleanText(redact(s, hidden)), max) }
-	f.URL = Truncate(redact(f.URL, hidden), 4000)
+func (f *Finding) Scrub(k *Mask) {
+	clean := func(s string, limit int) string { return k.clean(s, limit, false) }
+	f.URL = k.clean(withoutUser(f.URL), 4000, true)
 	f.Name = CleanText(f.Name)
 	f.Param = clean(f.Param, 200)
 	f.Evidence = clean(f.Evidence, 1000)
@@ -315,38 +252,6 @@ func cleanData(v any, clean func(string) string) any {
 		return out
 	}
 	return v // numbers and booleans
-}
-
-const redacted = "[redacted]"
-
-// redact replaces the secrets in s, also where Truncate cut one short: what
-// is left of it ends at the mark.
-func redact(s string, secrets []string) string {
-	for _, secret := range secrets {
-		s = strings.ReplaceAll(s, secret, redacted)
-	}
-	for at := 0; len(secrets) > 0; {
-		i := strings.Index(s[at:], cutMark)
-		if i < 0 {
-			break
-		}
-		i += at
-		left := 0 // the longest beginning of a secret that ends here
-		for _, secret := range secrets {
-			for n := min(len(secret), i); n >= max(minSecret, left+1); n-- {
-				if strings.HasSuffix(s[:i], secret[:n]) {
-					left = n
-					break
-				}
-			}
-		}
-		if left > 0 {
-			s = s[:i-left] + redacted + s[i:]
-			i += len(redacted) - left
-		}
-		at = i + len(cutMark)
-	}
-	return s
 }
 
 // CleanText writes control characters other than newline and tab, and the

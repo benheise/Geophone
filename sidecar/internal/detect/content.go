@@ -322,7 +322,7 @@ var cloudRefs = []struct {
 	{"Amazon S3", mustLitRegexp(`\bs3(?:[.-][a-z0-9-]+)?\.amazonaws\.com/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])\b`)},
 	{"Google Cloud Storage", mustLitRegexp(`\bstorage\.googleapis\.com/([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])\b`)},
 	{"Google Cloud Storage", mustLitRegexp(`\b([a-z0-9][a-z0-9._-]{1,61}[a-z0-9])\.storage\.googleapis\.com\b`)},
-	{"Azure Blob Storage", mustLitRegexp(`\b([a-z0-9]{3,24})\.blob\.core\.windows\.net\b`)},
+	{"Azure Blob Storage", mustLitRegexp(`\b([a-z0-9]{3,24})(?:-secondary)?\.blob\.core\.windows\.net\b`)},
 	{"DigitalOcean Spaces", mustLitRegexp(`\b([a-z0-9][a-z0-9-]{1,61}[a-z0-9])\.[a-z0-9-]+(?:\.cdn)?\.digitaloceanspaces\.com\b`)},
 	{"Firebase Realtime Database", mustLitRegexp(`\b([a-z0-9-]{4,})\.firebaseio\.com\b`)},
 	{"Firebase Storage", mustLitRegexp(`\bfirebasestorage\.googleapis\.com/v0/b/([a-z0-9.-]+)`)},
@@ -385,7 +385,9 @@ func (d ReferencesDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		for _, loc := range c.re.FindAllStringSubmatchIndex(body, maxMentions) {
 			name := body[loc[2]:loc[3]]
 			// In bucket.s3.amazonaws.com/key, what follows is not a bucket.
-			middle := loc[0] > 0 && strings.IndexByte(".-", body[loc[0]-1]) >= 0
+			// But a security policy can name *.bucket.s3.amazonaws.com.
+			before := body[:loc[0]]
+			middle := strings.HasSuffix(before, "-") || strings.HasSuffix(before, ".") && !strings.HasSuffix(before, "*.")
 			if middle || seen[name] || len(seen) == maxNames {
 				continue
 			}
@@ -419,13 +421,14 @@ func (d ReferencesDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		f.CWE = 200
 		emit(f)
 	}
-	for i, mm := range sasRe.FindAllStringSubmatch(m.Text(), maxMentions) {
+	tokens := map[string]bool{}
+	for _, mm := range sasRe.FindAllStringSubmatch(m.Text(), -1) {
 		sas, sig := mm[0], mm[1]
 		m.Hide(sig)
-		m.Hide(unescape(sig))
-		if i >= 5 {
+		if tokens[sas] || len(tokens) == 5 {
 			continue
 		}
+		tokens[sas] = true
 		f := Base(d.Name(), m, "sas:"+shortHash(sas))
 		f.Name = "Azure SAS Token in Page"
 		f.Risk = Medium
@@ -465,7 +468,9 @@ var (
 // JSEndpointsDetector lists the paths and URLs a script refers to, read
 // from its syntax tree (string and template literals), so endpoints built by
 // concatenation are found too.
-type JSEndpointsDetector struct{}
+type JSEndpointsDetector struct {
+	Secrets *SecretsDetector // which also reads the strings found; can be nil
+}
 
 func (JSEndpointsDetector) Name() string { return "js-endpoints" }
 
@@ -501,13 +506,16 @@ func (c literalCollector) add(s string) bool {
 	return ok
 }
 
-// join adds the endpoint that a chain of + spells: "/orders/" + id +
-// "/lines" is /orders/{var}/lines. It can begin after other text, such as a
-// variable with the API's address.
+// join adds the endpoints that a chain of + spells: "/orders/" + id +
+// "/lines" is /orders/{var}/lines. One can begin after other text, such as a
+// variable with the API's address, and ends where no address goes on.
 func (c literalCollector) join(chain js.IExpr) {
+	type literal struct {
+		at int
+		s  string
+	}
+	var literals []literal
 	var b strings.Builder
-	var starts []int // where an endpoint can begin
-	var literals []string
 	for stack := []js.IExpr{chain}; len(stack) > 0; {
 		n := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
@@ -525,12 +533,12 @@ func (c literalCollector) join(chain js.IExpr) {
 		case *js.LiteralExpr:
 			if l, ok := stringValue(v); ok {
 				s = l
-				literals = append(literals, l)
+				literals = append(literals, literal{b.Len(), l})
 			}
 		case *js.TemplateExpr:
 			if v.Tag == nil {
 				s = templateValue(v)
-				literals = append(literals, s)
+				literals = append(literals, literal{b.Len(), s})
 				for j := range v.List {
 					js.Walk(c, v.List[j].Expr)
 				}
@@ -540,20 +548,26 @@ func (c literalCollector) join(chain js.IExpr) {
 		default:
 			js.Walk(c, v)
 		}
-		if strings.HasPrefix(s, "/") || strings.HasPrefix(s, "http") {
-			starts = append(starts, b.Len())
-		}
 		if s != "{var}" || !strings.HasSuffix(b.String(), s) {
 			b.WriteString(s)
 		}
 	}
-	for _, at := range starts {
-		if c.add(b.String()[at:]) {
-			return
-		}
-	}
+	text, end := b.String(), 0 // of the last endpoint
 	for _, l := range literals {
-		c.add(l)
+		if l.at < end {
+			continue
+		}
+		if strings.HasPrefix(l.s, "/") || strings.HasPrefix(l.s, "http") {
+			whole := text[l.at:]
+			if i := strings.IndexAny(whole, " \t\r\n\"`<>"); i >= 0 {
+				whole = whole[:i]
+			}
+			if c.add(whole) {
+				end = l.at + len(whole)
+				continue
+			}
+		}
+		c.add(l.s)
 	}
 }
 
@@ -652,6 +666,16 @@ func (d JSEndpointsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	if len(eps) == 0 {
 		return
 	}
+	// A secret that the script spells in pieces, or with escapes, is whole
+	// only here.
+	text := strings.Join(eps, "\n")
+	for _, tok := range jwtRe.FindAllString(text, -1) {
+		m.Hide(tok)
+	}
+	for _, sas := range sasRe.FindAllStringSubmatch(text, -1) {
+		m.Hide(sas[1])
+	}
+	checked := d.Secrets == nil || d.Secrets.inStrings(m, text, emit)
 	shown := eps
 	if len(shown) > 60 {
 		shown = shown[:60]
@@ -666,6 +690,10 @@ func (d JSEndpointsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		f.OtherInfo += fmt.Sprintf("\n... and %d more (all in the sidecar's findings log)", len(eps)-len(shown))
 	}
 	f.Data = map[string]any{"endpoints": eps}
+	if !checked {
+		f.Evidence, f.Data = "", nil
+		f.OtherInfo = "They are not listed, because looking for secrets in them took too long."
+	}
 	emit(f)
 }
 
@@ -735,8 +763,18 @@ func (d FaviconDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 	if !isIcon || m.Status != 200 || len(m.RespBody) == 0 || len(m.RespBody) > 1<<20 {
 		return
 	}
-	// Applications answer with a page where they have no icon.
-	if m.IsHTML() || strings.HasPrefix(http.DetectContentType(m.RespBody), "text/html") {
+	// Applications answer with a page where they have no icon. An SVG image
+	// can begin with a comment, as a page can.
+	body := m.RespBody
+	for {
+		body = bytes.TrimSpace(body)
+		_, rest, ok := bytes.Cut(body, []byte("-->"))
+		if !ok || !bytes.HasPrefix(body, []byte("<!--")) {
+			break
+		}
+		body = rest
+	}
+	if m.IsHTML() || strings.HasPrefix(http.DetectContentType(body), "text/html") {
 		return
 	}
 	h := FaviconHash(m.RespBody)
