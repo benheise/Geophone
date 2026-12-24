@@ -1,8 +1,11 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"strings"
 	"syscall"
@@ -41,6 +44,22 @@ func (r *repeated) over() bool {
 	had := r.text != ""
 	*r = repeated{}
 	return had
+}
+
+// closedHint explains a connection that ZAP closed without an answer. That is
+// all it shows a client outside ZAP_API_ALLOW, or one with a wrong key.
+func closedHint(err error) string {
+	if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		return ""
+	}
+	var own []string
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.IsGlobalUnicast() {
+			own = append(own, n.IP.String())
+		}
+	}
+	return fmt.Sprintf(" (ZAP closed the connection: ZAP_API_ALLOW must include this container's address, %s, and the key must be right)", strings.Join(own, " or "))
 }
 
 // pacer spaces out a request that costs ZAP time. Each time it brings nothing

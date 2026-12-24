@@ -257,7 +257,7 @@ func (r *Runner) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		trouble.log("waiting for ZAP at %s: %v", r.c.ZAPAddr, err)
+		trouble.log("waiting for ZAP at %s: %v%s", r.c.ZAPAddr, err, closedHint(err))
 		select {
 		case <-ctx.Done():
 			return nil
