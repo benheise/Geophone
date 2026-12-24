@@ -25,6 +25,8 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 #             sidecar from starting under its name. If it holds anything, Docker
 #             refuses the sidecar with these words, and the one before still runs
 #   noregistry  exists: the registry gives no answer
+#   clock     by how many hours the registry is ahead of this machine
+#   replaced  exists: containers that the installer has stopped and renamed
 #   badconfig exists: what compose says about a mistake in its files
 #   die       exists: update.sh is killed after the next "up"; if it holds
 #             anything, after the one that follows
@@ -46,6 +48,7 @@ case "$*" in
     c=z; [ "${*: -1}" = zap ] || c=s
     if grep -q "^$c " "$T/running" 2>/dev/null && grep -q running "$T/started"; then echo true; else echo false; fi ;;
   "inspect -f {{.RestartCount}}"*) cat "$T/restarts" ;;
+  "inspect zap-replaced" | "inspect zap-sidecar-replaced") [ -e "$T/replaced" ] || exit 1 ;;
   inspect*) # health
     [ -s "$T/running" ] || exit 1
     st=healthy k=$(cat "$T/restarts"); ! is crashing || { st=restarting; k=$((k + 1)); }
@@ -90,6 +93,7 @@ cat >"$t/bin/curl" <<'S'
 #!/usr/bin/env bash
 case "$*" in
   *notify.test*) while [ "$1" != --data-binary ]; do shift; done; printf '%s\n' "$2" >>"$T/notified" ;;
+  *ghcr.io/v2/*) [ ! -e "$T/clock" ] || printf 'HTTP/2 401\r\ndate: %s\r\n\r\n' "$(LC_ALL=C date -u -d "+$(cat "$T/clock") hours" '+%a, %d %b %Y %T GMT')" ;;
   *hc.test*) case "$*" in */fail) echo "ping fail" ;; *) echo "ping" ;; esac >>"$T/log" ;;
   *page.test*)
     now=$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")
@@ -188,7 +192,7 @@ latest c 55 3;    echo "c nopage" >"$t/broken"
                   did "rm c" "its images are removed"; didnt "rm a" "the pair before this one stays"
 : >"$t/notified"; expect "the notification" 0 "" b --notify-failure
 grep -q "c.*loads no page" <(tr -d '\n' <"$t/notified") || grep -q "failed after the switch: the proxy is healthy but loads no page" "$t/notified" || fail "it doesn't say why"
-! grep -q visited.example "$t/notified" || fail "it names a site from the proxy's log"
+! grep -qE 'visited.example|page.test' "$t/notified" || fail "it names a site from the proxy's log, or from the settings"
                   expect "and not tried again" 0 "failed here before" b
 latest d 54 4;    echo "d crashing" >"$t/broken"
                   expect "a build that keeps restarting is rolled back" 1 "restarting over and over" b
@@ -241,6 +245,10 @@ cp "$t/state" "$t/dir/.state"
 
 # ---- settings ----
 GEOPHONE_SIDECAR=2 expect "bad settings are refused" 1 "must be 1 or 0" h
+HEALTHCHECK_URL=hc.test/secret expect "the log has the one that is wrong" 1 "hc.test/secret" h
+: >"$t/notified"; expect "the notification" 0 "" h --notify-failure
+grep -q "HEALTHCHECK_URL is not" "$t/notified" || fail "it doesn't name it: $(cat "$t/notified")"
+! grep -q secret "$t/notified" || fail "it quotes it"
 CHECK_URLS="https://page.test/\${b" expect "a \$ that compose would trip over, too" 1 "write \\$ as %24" h
 : >"$t/notified"; CHECK_URLS=nonsense expect "the notifier works although another setting is wrong" 0 "" h --notify-failure
 grep -q "CHECK_URLS" "$t/notified" || fail "and doesn't name that setting"
@@ -321,6 +329,8 @@ grep -q "works again" "$t/notified" || fail "nobody is told"
 echo "exited 128 failed to bind host port 192.168.1.3:8090/tcp: cannot assign requested address" >"$t/started"; touch "$t/porttaken"
                   expect "or tries to" 1 "again: docker compose did not start the zap" V; did "ping fail" "that is no success"
 rm "$t/porttaken"; expect "until it does" 0 "it works now" V
+echo "exited 127 failed to fulfil mount request: /mnt/usb/ca.pem: no such file or directory" >"$t/started"
+                  expect "after a boot, with a disk that was mounted too late" 0 "it works now" V; did "up V" "it is started"
 echo "exited 0 " >"$t/started"
                   expect "a proxy that someone stopped" 0 "up to date" V; didnt "up V" "stays off"
 echo "running 0 " >"$t/started"; touch "$t/half"; echo UNPROVEN=1 >>"$t/dir/.state"
@@ -342,10 +352,21 @@ touch "$t/die";   expect "a rollback cut short" 137 "rolling back" V --rollback
                   expect "it is finished by the next run" 0 "cut short" V; is_skipped W || fail "the build that it leaves isn't marked"
 didnt "up W" "or is started again"
 fresh V 60 51;    latest W 50 52; expect "an update to go back from" 0 "healthy on" W
+touch "$t/die";   expect "a rollback cut short, once more" 137 "rolling back" V --rollback
+                  expect "and run again" 0 "and it is done" V --rollback; didnt "up W" "it doesn't go back to where it came from"
+is_skipped W || fail "the build that it leaves isn't marked"; ! is_skipped V || fail "the one that it went back to is"
+                  expect "and again" 1 "you rolled back to it" V --rollback; didnt "up W" "nothing is started"
+fresh V 60 51;    latest W 50 52; expect "another update to go back from" 0 "healthy on" W
 touch "$t/die";   expect "another rollback cut short" 137 "rolling back" V --rollback
 echo "V crashing" >"$t/broken"
                   expect "whose build fails" 1 "after going back: healthy" W; ! is_skipped W || fail "the build that stays is marked"
 ! grep -q "will be tried again" "$t/out" || fail "it promises another rollback"
+
+# ---- a takeover that was cut short ----
+rm "$t/dir/.state"; touch "$t/replaced"
+                  expect "the timer doesn't install a proxy without the old one's settings" 1 "Run it again" W; didnt "up W" "nothing is started"
+REPLACES_BUILT="" expect "the installer does, with them" 0 "healthy on" W
+rm "$t/replaced"
 
 # ---- mistakes in the files ----
 fresh D 70 33;    latest E 60 34; touch "$t/die"
@@ -391,8 +412,11 @@ hours_pass 48;    expect "--check says that its wait is over" 0 "a run now would
                   expect "once" 0 "not from the same build" b; didnt "up b" "and leaves it alone"
 : >"$t/notified"; MAX_RELEASE_AGE_DAYS=1 expect "half a build doesn't hide that the pipeline has stopped" 0 "with both images is 2 days old" b
 grep -q "with both images is 2 days old" "$t/notified" || fail "nobody is told"
-rm "$t/side";     latest d -5 63; expect "a build from the future" 1 "clock is behind" b
+rm "$t/side";     latest d 40 63; echo 60 >"$t/clock"
+                  expect "a new build while the clock is behind" 1 "clock is (59|60) h behind" b
 ! grep -q "^SEEN=.*$(printf '%064x' "'d")" "$t/dir/.state" || fail "its wait has begun"
+echo 0 >"$t/clock"; expect "once it is set" 0 "first seen here 0 h ago" b; rm "$t/clock"
+latest e -5 64;   expect "a build from the future, if the registry gives no time" 1 "clock is [45] h behind" b
 
 # ---- what the first version of update.sh left in .state, and old builds ----
 seen() { echo "SEEN=$(pair "$1") $(ago "$2")" >>"$t/dir/.state"; }   # build hours-ago

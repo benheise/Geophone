@@ -22,10 +22,10 @@
 # that one works, the new one is to blame and is not tried again here. If it
 # doesn't either (the port is taken, the disk is full), every run tries again
 # and fails until it does. So it does when Docker could not start the proxy
-# after a reboot, but not when someone stopped it. A run cut short after the
-# switch (power loss, reboot) is finished by the next run. The volumes (root CA,
-# API key, sessions, findings) are never touched, so browsers keep trusting the
-# proxy.
+# after a reboot. One that someone stopped stays off until the next update. A
+# run cut short after the switch (power loss, reboot) is finished by the next
+# run. The volumes (root CA, API key, sessions, findings) are never touched, so
+# browsers keep trusting the proxy.
 #
 # usage: update.sh                   check, and update when a build is due
 #        update.sh --check           verify the newest build and say what a run
@@ -68,7 +68,8 @@ umask 077
 mode=${1:-update}
 say() { echo "$*"; }
 # What went wrong is kept in .failed for the notification. That can't take the
-# service's log: container logs in it name the sites you visit.
+# service's log: container logs in it name the sites you visit. Settings that
+# err is about go to standard error alone, too.
 err() { echo "$*" >&2; [ "$mode" != update ] || echo "$*" >>.failed; }
 getval() { { sed -n "s/^$2=//p" "$1" 2>/dev/null || true; } | tail -1; }   # file key
 edit() { # file awk-program k [line to add]; the program chooses what stays
@@ -97,7 +98,7 @@ setting() { # name default
 urls() { # name value...; stops at a value that is not an http(s) URL
   local n=$1 u; shift
   for u in "$@"; do
-    [[ "$u" =~ ^https?://[^[:space:]$]+$ ]] || { err "$n: \"$u\" is not an http(s) URL (write \$ as %24)"; exit 1; }
+    [[ "$u" =~ ^https?://[^[:space:]$]+$ ]] || { echo "   \"$u\"" >&2; err "$n is not an http(s) URL (write \$ as %24)"; exit 1; }
   done
 }
 notify() { # text
@@ -172,19 +173,20 @@ health() { # container; prints one word
   s=$(docker inspect -f '{{if ne .State.Status "running"}}{{.State.Status}}{{else if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$1" 2>/dev/null) || s=missing
   echo "$s"
 }
-started() { # container [image]: has Docker started it? Fails with 2 if there is no such container (with this image)
+state_of() { docker inspect -f '{{.Config.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' "$1" 2>/dev/null; }
+started() { # container image: has Docker started this container, with this image?
   local image status code error
-  read -r image status code error < <(docker inspect -f '{{.Config.Image}} {{.State.Status}} {{.State.ExitCode}} {{.State.Error}}' "$1" 2>/dev/null) || return 2
-  [ "$image" = "${2:-$image}" ] || return 2
+  read -r image status code error < <(state_of "$1") || return 1
+  [ "$image" = "$2" ] || return 1
   # An image whose program can't be run (126 or 127) is at fault itself. Other
   # errors are Docker's: the port is taken, or this machine has lost the address.
   case "$code" in 126 | 127) return 0 ;; esac
   [ -z "$error" ] && [ "$status" != created ]
 }
-refused() { # container: is it down because Docker could not start it? (Nobody stopped it.)
-  local rc=0
-  started "$1" || rc=$?
-  [ "$rc" = 1 ]
+refused() { # container: is it down because Docker could not start it? Nobody stopped it, then
+  local status error
+  read -r _ status _ error < <(state_of "$1") || return 1
+  [ -n "$error" ] || [ "$status" = created ]
 }
 running() { [ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ]; }
 restarts() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0; }
@@ -223,7 +225,8 @@ page_loads() { # prints why not
     # The guard and ZAP answer 502 or 504 themselves when they can't fetch
     case "$code" in [234]??) return 0 ;; esac
   done
-  echo "loads no page (tried $CHECK_URLS)"
+  echo "   tried $CHECK_URLS" >&2
+  echo "loads no page"
   return 1
 }
 online() { # can this machine reach any of the pages without the proxy?
@@ -236,7 +239,7 @@ online() { # can this machine reach any of the pages without the proxy?
 }
 page_loads_within() { # seconds; prints why not
   local end=$((SECONDS + $1))
-  while [ "$SECONDS" -lt "$end" ]; do page_loads >/dev/null && return 0; sleep 3; done
+  while [ "$SECONDS" -lt "$end" ]; do page_loads >/dev/null 2>&1 && return 0; sleep 3; done
   page_loads
 }
 # Prints why the pair doesn't work, or nothing. Fails when that says nothing
@@ -453,13 +456,18 @@ switch_to() { # new pair, blame (1, 0 or rollback)
 pending=$(getval .state PENDING_TO)
 if [ -n "$pending" ] && [[ "$mode" != --check && "$mode" != --pull ]]; then
   compose_ok || exit 1
-  if [[ "$(getval .state PENDING_BLAME)" = back* ]]; then
+  blame=$(getval .state PENDING_BLAME)
+  if [[ "$blame" = back* ]]; then
     say "$(version_of "$pending") failed here, and going back from it was cut short; doing that now"
   else
     say "the last switch, to $(version_of "$pending"), was cut short before its checks; checking it now"
     activate "$pending" || true
   fi
   settle || exit 1
+  if [ "$mode" = --rollback ] && [ "$blame" = rollback ]; then
+    say "that was the rollback, and it is done"   # another one would go back to the build that this one left
+    exit 0
+  fi
 fi
 cur=$(getval .state CURRENT)
 
@@ -476,6 +484,10 @@ fi
 if [ "$mode" = --rollback ]; then
   prev=$(getval .state PREVIOUS)
   if [ -z "$prev" ] || same_build "$prev" "$cur"; then err "there is no previous build to go back to"; exit 1; fi
+  if skipped "$prev"; then
+    err "already running $(version_of "$cur"): you rolled back to it from $(version_of "$prev"). To return to that one, remove its SKIP line from $DIR/.state and run this again"
+    exit 1
+  fi
   [ "$SIDECAR" = 1 ] || prev=$(alone "$prev")
   compose_ok || exit 1
   say "rolling back: $(version_of "$cur") -> $(version_of "$prev")"
@@ -499,6 +511,16 @@ if [ "$mode" = --apply ]; then
     say "but without the sidecar, which is turned on (GEOPHONE_SIDECAR=1) and not installed: run $DIR/update.sh for that"
   fi
   exit 0
+fi
+
+# ---- a takeover that was cut short ----
+# install.sh stops and renames the old containers before their settings are in
+# place here. It says what it replaces; the timer doesn't, and must not install
+# a proxy without those settings.
+if [ -z "$cur" ] && [ -z "${REPLACES_BUILT+x}" ] &&
+   { docker inspect zap-replaced || docker inspect zap-sidecar-replaced; } >/dev/null 2>&1; then
+  err "the installer was cut short here while it replaced the containers. Run it again: it puts them back first"
+  exit 1
 fi
 
 # ---- a proxy that is down: start it, whatever comes of the rest ----
@@ -617,6 +639,11 @@ if [ "$zap $side" = "$(images_of "$cur")" ]; then
   say "up to date: $(version_of "$cur")"
   nothing_to_do
 fi
+registry_time() { # as epoch, from the date of an answer
+  local d
+  d=$(curl -s -m 20 -o /dev/null -D - https://ghcr.io/v2/ 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | tail -1)
+  [ -n "$d" ] && date -d "$d" +%s 2>/dev/null
+}
 take_waited() { # hours, why: go on with the build that waited prints, if it is newer than what runs
   local due
   due=$(waited "$1") || nothing_to_do
@@ -643,10 +670,11 @@ else
     say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
     nothing_to_do
   fi
-  if [ "$built" -gt "$now" ]; then
-    # A Pi has no clock of its own while it is off. The wait would begin in the
-    # past, and be over as soon as the clock is set
-    err "this machine's clock is behind: it says $(date -u -d "@$now" '+%F %H:%M UTC'). Not going on before it is set"
+  # A Pi's clock stands still while it is off. Before it is set again, a wait
+  # would begin in the past, and be over too soon
+  real=$(registry_time) || real=$built
+  if [ $((real - now)) -gt 3600 ]; then
+    err "this machine's clock is $(((real - now) / 3600)) h behind. Not going on before it is set"
     exit 1
   fi
   since=$(first_seen "$zap" "$side")

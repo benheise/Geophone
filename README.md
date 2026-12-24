@@ -144,7 +144,7 @@ Taking over keeps the root CA, API key, sessions, findings, port and settings: t
 - **A newer build** takes the place of one that still waits, and starts its own 48 hours. If builds keep coming like that for a week, or a newer build has only one of its two images, the newest one that has waited long enough is installed.
 - **Before switching**, this machine must be online, so an outage isn't blamed on a build. If it is, but the running proxy loads no page, the update goes ahead: it may be the fix.
 - **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored. If that one works, the new build is to blame and is not tried again on this machine. If it doesn't either (the port is taken, the disk is full), or the machine turns out to be offline, the build is not to blame: every run starts by trying again, also when the registry doesn't answer, and fails until the proxy works.
-- **After a reboot**, Docker doesn't try again to start a container whose port or address wasn't free yet. The next run starts it. A proxy that you stopped stays off.
+- **After a reboot**, Docker doesn't try again to start a container whose port, address or mounted folder wasn't there yet. The next run starts it. A proxy that you stopped stays off until the next update; to keep it off, stop the timer, too.
 - **A run cut short** after the switch (power loss, reboot) is finished by the next one, which comes within about half an hour of the next boot.
 - **Older builds** under `latest` are refused, although their signatures verify.
 - **A newest build over 21 days old** gets a warning: the weekly pipeline has stopped.
@@ -153,7 +153,7 @@ Taking over keeps the root CA, API key, sessions, findings, port and settings: t
 ```sh
 sudo /opt/geophone/update.sh --check                     # verify the newest build, say what a run would do
 sudo MIN_RELEASE_AGE_HOURS=0 /opt/geophone/update.sh     # update now, without the wait
-sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk)
+sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk); if it is cut short, run it again
 sudo /opt/geophone/update.sh --apply                     # use changed settings, and check that the proxy works
 systemctl list-timers geophone-update.timer              # next run
 journalctl -u geophone-update                            # what the runs did
