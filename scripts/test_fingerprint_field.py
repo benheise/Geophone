@@ -491,7 +491,11 @@ class Outcomes(unittest.TestCase):
                 ("<meta content='Foo 1 \"x\"' name=Generator><meta name=generator content=Bar>", ("", 'Foo 1 "x"', [])),
                 ("<meta data-name='generator' content='x' x1name=generator><meta name='generator'content='Foo'>", ("", "Foo", [])),
                 ("<script async src = '/a.js'></script><script>src='b.js'</script><script src=c.js>", ("", "", ["/a.js", "c.js"])),
-                ("<title>Foo", ("", "", [])), ("<titlebar>Foo</titlebar>", ("", "", []))):
+                ("<meta name=generator content='<Foo> 10 (https://foo.example)'>", ("", "<Foo> 10 (https://foo.example)", [])),
+                ('<script data-t="a<b" src="/a.js?x=<c"></script><script/src=b.js>', ("", "", ["/a.js?x=<c", "b.js"])),
+                ("<script type=lazy data-lazy-src='/a.js'></script><script src=''>", ("", "", ["/a.js"])),
+                ('<title data-x="a>b">Foo</title >', ("Foo", "", [])), ("<title>Foo", ("", "", [])),
+                ("<titlebar>Foo</titlebar><scripts src=a.js>", ("", "", []))):
             self.assertEqual(ff.shown(page), want, page)
 
     def test_hostile_pages(self):
@@ -499,7 +503,9 @@ class Outcomes(unittest.TestCase):
         whole run: 20 KB of the first took half a minute."""
         kinds = ("<meta " * 16000 + "name='generator' " * 6000, "<meta " + "content='x' " * 16000, "<title>" * 28000,
                  "<script " * 25000, "<script " + "src=" * 48000, "<meta " + "a" * 190000, "<meta " + "a " * 95000 + "=",
-                 "<meta a" + " " * 190000, "<meta " + "a=\"b='" * 30000, "<" * 199000)
+                 "<meta a" + " " * 190000, "<meta " + "a=\"b='" * 30000, "<" * 199000, "<meta a=\"" * 20000, "<meta '\"" * 20000,
+                 "<meta a='\"" * 20000, "<title a='" * 20000, "<title " + "a" * 190000)
+        kinds += tuple(k + end for k in kinds for end in (">", "'>", '">', "</title>"))
         start = time.monotonic()
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "x.har"

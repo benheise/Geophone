@@ -1273,9 +1273,9 @@ def hostname(url: str) -> str:
 
 
 # A stranger wrote what these read, and nothing limits the time that takes. So
-# none of them may look at any part of a page more than once.
-TAG = re.compile(r"<(title|meta|script)\b([^<>]*)>", re.I)
-ATTRIBUTE = re.compile(r"""(?<![\w:.-])([a-z:-]{1,40})\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""", re.I)
+# none of them may look at any part of a page more than a few times.
+TAG = re.compile(r"<(title|meta|script)(?=[\s/>])", re.I)
+ATTRIBUTE = re.compile(r"""[\s/]*([^\s"'<>/=]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s"'<>]+))?""")
 ANY_TAG = re.compile(r"<[^<>]+>")
 TITLE_END = re.compile(r"</title", re.I)
 
@@ -1283,21 +1283,22 @@ TITLE_END = re.compile(r"</title", re.I)
 def shown(body: str) -> tuple[str, str, list[str]]:
     """The title, the generator and the scripts that a page names."""
     title: str | None = None
-    generator, scripts = "", []
-    for tag in TAG.finditer(body):
-        name = tag[1].lower()
-        if name == "title":
-            if title is None:
-                end = TITLE_END.search(body, tag.end())
-                title = body[tag.end():end.start()] if end else ""
-            continue
+    generator, scripts, at = "", [], 0
+    while tag := TAG.search(body, at):
         attrs: dict[str, str] = {}
-        for k, v in ATTRIBUTE.findall(tag[2]):
-            attrs.setdefault(k.lower(), v[1:-1] if v[0] in "\"'" else v)
-        if name == "script" and attrs.get("src"):
-            scripts.append(attrs["src"])
+        at = tag.end()
+        while a := ATTRIBUTE.match(body, at):
+            at = a.end()
+            value = a[2] or ""
+            attrs.setdefault(a[1].lower(), value[1:-1] if value[:1] in ("'", '"') else value)
+        name = tag[1].lower()
+        if name == "title" and title is None:
+            start, end = body.find(">", at), TITLE_END.search(body, at)
+            title = body[start + 1:end.start()] if start >= 0 and end else ""
         elif name == "meta" and attrs.get("name", "").lower() == "generator":
             generator = generator or attrs.get("content", "")
+        elif name == "script":  # data-src and the like: a script of the page's own loads it later
+            scripts += [v for k, v in attrs.items() if v and (k == "src" or k.endswith("-src"))]
     return " ".join((title or "").split()), generator, scripts
 
 
