@@ -111,14 +111,29 @@ func (c *cutter) write(p []byte) {
 			}
 			p = p[1:]
 		default:
-			i := 0
-			for i < len(p) && p[i] != '"' && p[i] != '\\' {
-				i++
+			// Up to the end of the string, or to an escape sequence that p has
+			// only a part of. What is kept of it goes in one piece, because a
+			// page can have an escape every few characters.
+			i, kept := 0, 0
+			for {
+				from := i
+				for i < len(p) && p[i] != '"' && p[i] != '\\' {
+					i++
+				}
+				if c.n < c.chars {
+					kept = from + min(i-from, c.chars-c.n)
+				}
+				c.n += i - from
+				n := escapeLen(p[i:])
+				if n == 0 {
+					break
+				}
+				i += n
+				if c.n++; c.n <= c.chars {
+					kept = i
+				}
 			}
-			if n := min(i, c.chars-c.n); n > 0 {
-				c.put(p[:n]...)
-			}
-			c.n += i
+			c.put(p[:kept]...)
 			if i == len(p) {
 				return
 			}
@@ -134,6 +149,19 @@ func (c *cutter) write(p []byte) {
 			p = p[i+1:]
 		}
 	}
+}
+
+// escapeLen returns how long the escape sequence is that p begins with, or 0
+// if it doesn't begin with one or has only a part of it.
+func escapeLen(p []byte) int {
+	n := 2
+	if len(p) > 1 && p[1] == 'u' {
+		n = 6
+	}
+	if len(p) < n || p[0] != '\\' {
+		return 0
+	}
+	return n
 }
 
 // between takes what stands between two strings.
