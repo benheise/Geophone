@@ -4,21 +4,23 @@
 # /opt/geophone. Needs docker (compose, buildx), cosign 3.x, curl, jq, and
 # verify-image.sh next to this script.
 #
-# Each run resolves the "latest" tag of both images to a digest, and checks
-# signatures, SBOM and vulnerability attestations and build provenance on that
-# digest (verify-image.sh). It installs the pair when
+# Each run resolves the "latest" tag of both images to a digest. A build that is
+# new here gets its signatures, SBOM and vulnerability attestations and build
+# provenance checked on that digest (verify-image.sh), and again before it is
+# installed, which happens when
 #   - both images were built from the same commit in the same CI run,
 #   - they are newer than what runs here (ALLOW_DOWNGRADE=1 overrides), and
 #   - this machine first saw them at least MIN_RELEASE_AGE_HOURS ago, which
 #     leaves time to notice an unexpected or bad build before it lands. (Not
-#     the build time: a build can wait days for its release approval.)
-# Before switching, it checks that the running proxy can fetch a page, so an
-# internet outage is not blamed on a new build. After switching, both
-# containers must become healthy AND a page must load through the proxy, or
-# the previous pair is restored and the new one is not tried again here. A run
-# cut short after the switch (power loss, reboot) is finished by the next run.
-# The volumes (root CA, API key, sessions, findings) are never touched, so
-# browsers keep trusting the proxy.
+#     the build time: a build can wait days for its release approval.) A newer
+#     build takes the place of one that still waits. When that has gone on for
+#     a week, the newest build that has waited long enough is installed.
+# Before switching, it checks that this machine is online, so an outage is not
+# blamed on a new build. After switching, both containers must become healthy
+# AND a page must load through the proxy, or the previous pair is restored and
+# the new one is not tried again here. A run cut short after the switch (power
+# loss, reboot) is finished by the next run. The volumes (root CA, API key,
+# sessions, findings) are never touched, so browsers keep trusting the proxy.
 #
 # usage: update.sh                   check, and update when a build is due
 #        update.sh --check           verify the newest build and say what a run
@@ -26,10 +28,14 @@
 #        update.sh --pull            --check, and download the images
 #        update.sh --rollback        go back to the previous pair, and do not
 #                                    install the current one again
-#        update.sh --notify-failure  send the last log lines of the update
-#                                    service to NOTIFY_URL (OnFailure= hook)
+#        update.sh --apply           start the containers with the settings as
+#                                    they are now in docker-compose.override.yml
+#                                    and .env, and check that they work
+#        update.sh --notify-failure  tell NOTIFY_URL why the last run failed
+#                                    (OnFailure= hook)
 #
-# Settings, from the environment or from .env (the environment wins):
+# Settings, from the environment or from .env (the environment wins). Compose
+# reads .env too, and expands "$" there: write %24 in a URL.
 #   GEOPHONE_REPO           owner/repo, spelled as GitHub spells it
 #   GEOPHONE_SIDECAR        1 (default), or 0 to run ZAP alone
 #   MIN_RELEASE_AGE_HOURS   default 48; 0 installs at once (an urgent fix)
@@ -39,51 +45,55 @@
 #   CHECK_URLS              pages to fetch through the proxy; one answering is
 #                           enough. They show up in ZAP's session
 #   NOTIFY_URL              ntfy-style URL: updates, warnings and failures are
-#                           POSTed there as plain text
+#                           POSTed there as plain text. They name this machine
+#                           and the builds, not the sites you visit
 #   HEALTHCHECK_URL         dead-man's switch such as healthchecks.io: pinged
 #                           after a successful run, "<url>/fail" after a failed one
-#   GEOPHONE_DIR            default /opt/geophone
+#   GEOPHONE_DIR            default: the folder this script is in
 # .env also holds the image references compose uses; .state holds what this
 # script needs to remember (current and previous pair, a switch in progress,
-# builds that failed here).
+# when each build was first seen, builds that failed here).
 set -euo pipefail
-DIR=${GEOPHONE_DIR:-/opt/geophone}
+DIR=${GEOPHONE_DIR:-$(dirname "$(readlink -f "$0")")}
 cd "$DIR"
+[ -e docker-compose.yml ] || { echo "nothing is installed in $DIR (deploy/install.sh does that)" >&2; exit 1; }
 umask 077
 
+mode=${1:-update}
 say() { echo "$*"; }
-err() { echo "$*" >&2; }
+# What went wrong is kept in .failed for the notification. That can't take the
+# service's log: container logs in it name the sites you visit.
+err() { echo "$*" >&2; [ "$mode" != update ] || echo "$*" >>.failed; }
 getval() { { sed -n "s/^$2=//p" "$1" 2>/dev/null || true; } | tail -1; }   # file key
-putval() { # file key [value]; no value removes the key
+edit() { # file awk-program k [line to add]; the program chooses what stays
   # Replaces the file in one step, and never with a cut-off copy (full disk).
   # Exits rather than returns: set -e is off inside "if" and "||".
   [ -e "$1" ] || : >"$1"
-  if ! { awk -v k="$2=" 'index($0, k) != 1' "$1" >"$1.tmp" &&
-         { [ $# -lt 3 ] || printf '%s=%s\n' "$2" "$3" >>"$1.tmp"; } && mv "$1.tmp" "$1"; }; then
+  if ! { awk -v k="$3" "$2" "$1" >"$1.tmp" &&
+         { [ $# -lt 4 ] || printf '%s\n' "$4" >>"$1.tmp"; } && mv "$1.tmp" "$1"; }; then
     err "could not write $DIR/$1 (disk full?)"; rm -f "$1.tmp"; exit 1
   fi
 }
+putval() { edit "$1" 'index($0, k) != 1' "$2=" ${3+"$2=$3"}; }   # file key [value]; no value removes the key
 setting() { # name default
   local v=${!1:-}
-  [ -n "$v" ] || v=$(getval .env "$1")
+  if [ -z "$v" ]; then
+    # Read as compose reads it: quotes around a value, and a comment after it
+    v=$(getval .env "$1"); v=${v%$'\r'}
+    case "$v" in
+      \"*\"*) v=${v#\"}; v=${v%%\"*} ;;
+      \'*\'*) v=${v#\'}; v=${v%%\'*} ;;
+      *) v=${v%%[[:space:]]#*}; v=${v%"${v##*[![:space:]]}"} ;;
+    esac
+  fi
   printf '%s' "${v:-$2}"
 }
-REPO=$(setting GEOPHONE_REPO benheise/Geophone)
-SIDECAR=$(setting GEOPHONE_SIDECAR 1)
-MIN_AGE=$(setting MIN_RELEASE_AGE_HOURS 48)
-MAX_AGE_D=$(setting MAX_RELEASE_AGE_DAYS 21)
-CHECK_URLS=$(setting CHECK_URLS "https://github.com/robots.txt https://www.cloudflare.com/robots.txt https://www.mozilla.org/robots.txt")
-NOTIFY_URL=$(setting NOTIFY_URL "")
-HEALTHCHECK_URL=$(setting HEALTHCHECK_URL "")
-[[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { err "GEOPHONE_REPO must be owner/repo"; exit 1; }
-[[ "$SIDECAR" =~ ^[01]$ ]] || { err "GEOPHONE_SIDECAR must be 1 or 0"; exit 1; }
-[[ "$MIN_AGE" =~ ^[0-9]+$ ]] || { err "MIN_RELEASE_AGE_HOURS must be a whole number of hours"; exit 1; }
-[[ "$MAX_AGE_D" =~ ^[0-9]+$ ]] || { err "MAX_RELEASE_AGE_DAYS must be a whole number of days"; exit 1; }
-for u in $CHECK_URLS $NOTIFY_URL $HEALTHCHECK_URL; do
-  [[ "$u" =~ ^https?://[^[:space:]]+$ ]] || { err "CHECK_URLS, NOTIFY_URL and HEALTHCHECK_URL must be http(s) URLs"; exit 1; }
-done
-IMAGE="ghcr.io/${REPO,,}"
-
+urls() { # name value...; stops at a value that is not an http(s) URL
+  local n=$1 u; shift
+  for u in "$@"; do
+    [[ "$u" =~ ^https?://[^[:space:]$]+$ ]] || { err "$n: \"$u\" is not an http(s) URL (write \$ as %24)"; exit 1; }
+  done
+}
 notify() { # text
   [ -n "$NOTIFY_URL" ] || return 0
   curl -fsS -m 20 -H "Title: geophone-update on $(hostname)" --data-binary "$1" "$NOTIFY_URL" >/dev/null 2>&1 ||
@@ -94,29 +104,57 @@ ping_hc() { # [/fail]
   curl -fsS -m 20 --retry 2 -o /dev/null "${HEALTHCHECK_URL%/}${1:-}" 2>/dev/null || true
 }
 
-mode=${1:-update}
+# Before the other settings: a mistake in one of those is news, too
+NOTIFY_URL=$(setting NOTIFY_URL "")
+HEALTHCHECK_URL=$(setting HEALTHCHECK_URL "")
 case "$mode" in
-  update | --check | --pull | --rollback) ;;
+  update | --check | --pull | --rollback | --apply) ;;
   --notify-failure)
-    log=$(journalctl -u geophone-update.service -n 15 --no-pager -o cat 2>/dev/null || echo "(no journal access)")
-    notify "The Geophone update on $(hostname) failed. Last lines of its log (journalctl -u geophone-update):
+    urls NOTIFY_URL ${NOTIFY_URL:+"$NOTIFY_URL"}
+    why=$(head -c 2500 .failed 2>/dev/null || true)
+    notify "The Geophone update on $(hostname) failed: ${why:-it was stopped, or ended without saying why.}
 
-$log"
+The whole log: journalctl -u geophone-update"
     exit 0 ;;
-  *) err "usage: update.sh [--check | --pull | --rollback | --notify-failure]"; exit 2 ;;
+  *) err "usage: update.sh [--check | --pull | --rollback | --apply | --notify-failure]"; exit 2 ;;
 esac
 
-for t in docker cosign curl jq flock; do
-  command -v "$t" >/dev/null 2>&1 || { err "$t is not installed (or not on root's PATH)"; exit 1; }
-done
 # One run at a time: the timer and a run by hand must not both replace the
 # containers and write the state.
+command -v flock >/dev/null 2>&1 || { err "flock is not installed (or not on root's PATH)"; exit 1; }
 exec 9>"$DIR/.update.lock"
-flock -n 9 || { say "another update.sh is running here; nothing done"; exit 0; }
+if ! flock -n 9; then
+  say "another update.sh is running here; nothing done"
+  if [ "$mode" = update ]; then exit 0; else exit 1; fi
+fi
 TMP=$(mktemp -d)
 # shellcheck disable=SC2329  # called by the EXIT trap
-on_exit() { local rc=$?; rm -rf "$TMP"; [ "$rc" -eq 0 ] || [ "$mode" != update ] || ping_hc /fail; }
+on_exit() {
+  local rc=$?
+  rm -rf "$TMP"
+  [ "$mode" = update ] || return 0
+  if [ "$rc" = 0 ]; then rm -f .failed; else ping_hc /fail; fi
+}
 trap on_exit EXIT
+[ "$mode" != update ] || : >.failed
+for t in docker cosign curl jq; do
+  command -v "$t" >/dev/null 2>&1 || { err "$t is not installed (or not on root's PATH)"; exit 1; }
+done
+
+REPO=$(setting GEOPHONE_REPO benheise/Geophone)
+SIDECAR=$(setting GEOPHONE_SIDECAR 1)
+MIN_AGE=$(setting MIN_RELEASE_AGE_HOURS 48)
+MAX_AGE_D=$(setting MAX_RELEASE_AGE_DAYS 21)
+CHECK_URLS=$(setting CHECK_URLS "https://github.com/robots.txt https://www.cloudflare.com/robots.txt https://www.mozilla.org/robots.txt")
+[[ "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { err "GEOPHONE_REPO must be owner/repo"; exit 1; }
+[[ "$SIDECAR" =~ ^[01]$ ]] || { err "GEOPHONE_SIDECAR must be 1 or 0"; exit 1; }
+[[ "$MIN_AGE" =~ ^[0-9]+$ ]] || { err "MIN_RELEASE_AGE_HOURS must be a whole number of hours"; exit 1; }
+[[ "$MAX_AGE_D" =~ ^[0-9]+$ ]] || { err "MAX_RELEASE_AGE_DAYS must be a whole number of days"; exit 1; }
+# shellcheck disable=SC2086  # a list
+urls CHECK_URLS $CHECK_URLS
+urls NOTIFY_URL ${NOTIFY_URL:+"$NOTIFY_URL"}
+urls HEALTHCHECK_URL ${HEALTHCHECK_URL:+"$HEALTHCHECK_URL"}
+IMAGE="ghcr.io/${REPO,,}"
 
 # ---- checks on the running containers ----
 health() { # container; prints one word
@@ -127,20 +165,22 @@ health() { # container; prints one word
 runs() { # container image: does this container exist with this image?
   [ "$(docker inspect -f '{{.Config.Image}}' "$1" 2>/dev/null)" = "$2" ]
 }
+restarts() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0; }
 wait_healthy() { # container seconds; prints the final state
-  # Docker calls a container unhealthy between two starts, which the sidecar
-  # goes through on a first install until ZAP has written the API key. So
-  # only a state that lasts 90 s, ten restarts (Docker's growing pauses make
-  # that about 100 s), or the cap, ends the wait.
-  local s=missing bad=0 end=$((SECONDS + $2))
+  # A container may fail a few times before it works: on a first install, the
+  # sidecar exits until ZAP has written the API key. So only 90 s of
+  # "unhealthy", more than ten restarts (Docker's growing pauses make that
+  # about 100 s), or the cap, ends the wait.
+  local s=missing bad=0 end=$((SECONDS + $2)) before
+  before=$(restarts "$1")
   while [ "$SECONDS" -lt "$end" ]; do
     s=$(health "$1")
     case "$s" in
       healthy) break ;;
       unhealthy) [ "$bad" != 0 ] || bad=$SECONDS; [ $((SECONDS - bad)) -lt 90 ] || break ;;
       starting) bad=0 ;;
+      restarting) [ $(($(restarts "$1") - before)) -le 10 ] || { s="restarting over and over"; break; } ;;
     esac
-    [ "$(docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0)" -lt 10 ] || { s="restarting over and over"; break; }
     sleep 3
   done
   echo "$s"
@@ -149,19 +189,19 @@ root_ca() { docker exec zap zap-launcher ca 2>/dev/null; }
 # The health check asks ZAP's API. This fetches a page the way a browser
 # does: through the published port, TLS re-signed by the root CA, out through
 # the egress guard.
-page_loads() {
+page_loads() { # prints why not
   local port u code
   port=$(docker port zap 2>/dev/null | sed -n '1s/.* -> //p')
-  [ -n "$port" ] || { err "   the zap container publishes no port"; return 1; }
+  [ -n "$port" ] || { echo "publishes no port"; return 1; }
   case "$port" in 0.0.0.0:*) port=127.0.0.1:${port##*:} ;; "[::]:"*) port="[::1]:${port##*:}" ;; esac
   # Sites in ZAP_PASSTHROUGH keep their own certificate, so trust both
-  { root_ca && cat /etc/ssl/certs/ca-certificates.crt; } >"$TMP/ca.pem" || { err "   no root CA from the container"; return 1; }
+  { root_ca && cat /etc/ssl/certs/ca-certificates.crt; } >"$TMP/ca.pem" || { echo "gives no root CA"; return 1; }
   for u in $CHECK_URLS; do
     code=$(curl -s -o /dev/null -m 20 --noproxy '' -x "http://$port" --cacert "$TMP/ca.pem" -w '%{http_code}' "$u" 2>/dev/null) || true
     # The guard and ZAP answer 502 or 504 themselves when they can't fetch
     case "$code" in [234]??) return 0 ;; esac
   done
-  err "   none of these loads through the proxy: $CHECK_URLS"
+  echo "loads no page (tried $CHECK_URLS)"
   return 1
 }
 online() { # can this machine reach any of the pages without the proxy?
@@ -172,12 +212,14 @@ online() { # can this machine reach any of the pages without the proxy?
   done
   return 1
 }
-page_loads_within() { # seconds
+page_loads_within() { # seconds; prints why not
   local end=$((SECONDS + $1))
-  while [ "$SECONDS" -lt "$end" ]; do page_loads 2>/dev/null && return 0; sleep 3; done
-  page_loads   # once more, printing why it fails
+  while [ "$SECONDS" -lt "$end" ]; do page_loads >/dev/null && return 0; sleep 3; done
+  page_loads
 }
-why_unhealthy() { # pair; prints a reason, or nothing when all is well
+# Prints why the pair doesn't work, or nothing. Fails when that says nothing
+# about the images, because compose did not start them.
+why_unhealthy() { # pair
   local z s c want state
   read -r z s _ <<<"$1"
   for c in zap zap-sidecar; do
@@ -185,26 +227,38 @@ why_unhealthy() { # pair; prints a reason, or nothing when all is well
     [ "$want" != - ] || continue
     # A switch that never happened leaves healthy containers of the old pair
     if ! runs "$c" "$want"; then
-      echo "the $c container does not run the new image"; return
+      echo "docker compose did not start the $c container with the new image"; return 1
     fi
     if [ "$c" = zap ]; then state=$(wait_healthy zap 420); else state=$(wait_healthy zap-sidecar 240); fi
-    if [ "$state" != healthy ]; then echo "the $c container is $state"; return; fi
+    if [ "$state" != healthy ]; then echo "the $c container is $state"; return 0; fi
   done
-  page_loads_within "${PAGE_WAIT_SECONDS:-90}" || echo "it is healthy but loads no page"
+  state=$(page_loads_within "${PAGE_WAIT_SECONDS:-90}") || echo "the proxy is healthy but $state"
 }
+# The end of the containers' logs, for this service's log only (see err)
+show_logs() { docker compose logs --no-color --tail 8 2>/dev/null | sed 's/^/   /' >&2 || true; }
 
 # ---- a pair of images ----
 # Kept in .state as one line: zap-image sidecar-image built-epoch version
 # (sidecar-image is "-" when ZAP runs alone)
-activate() { # pair: point compose at it and start it
-  local z s v try
+version_of() { local v; read -r _ _ _ v <<<"$1"; echo "${v:-<none>}"; }
+images_of() { local z s; read -r z s _ <<<"$1"; echo "$z $s"; }
+alone() { awk '{ $2 = "-" } 1' <<<"$1"; }   # the pair without its sidecar
+drop_sidecar() {
+  putval .env GEOPHONE_SIDECAR_IMAGE; putval .env COMPOSE_PROFILES
+  docker rm -f zap-sidecar >/dev/null 2>&1 || true
+}
+# Compose reads docker-compose.yml, the override file and .env. A mistake in
+# one of them must show before anything is stopped.
+compose_ok() {
+  GEOPHONE_IMAGE=x docker compose config -q 2>"$TMP/config" ||
+    { err "docker compose can't use the files in $DIR; nothing changed: $(tail -n 1 "$TMP/config")"; return 1; }
+}
+activate() { # pair: point compose at it and start it; fails if compose does
+  local z s v out up try
   read -r z s _ v <<<"$1"
   putval .env GEOPHONE_IMAGE "$z"
   putval .env GEOPHONE_VERSION "$v"
-  if [ "$s" = - ]; then
-    putval .env GEOPHONE_SIDECAR_IMAGE; putval .env COMPOSE_PROFILES
-    docker rm -f zap-sidecar >/dev/null 2>&1 || true
-  else
+  if [ "$s" = - ]; then drop_sidecar; else
     putval .env GEOPHONE_SIDECAR_IMAGE "$s"; putval .env COMPOSE_PROFILES sidecar
   fi
   # Whether the new containers work is judged by the checks that follow. Only
@@ -212,13 +266,19 @@ activate() { # pair: point compose at it and start it
   # can leave half-replaced containers that the next "up" trips over, and
   # "down" clears them (it leaves the volumes alone).
   for try in 1 2 3; do
-    docker compose --progress quiet up -d || err "docker compose up reported an error (attempt $try)"
-    if runs zap "$z" && { [ "$s" = - ] || runs zap-sidecar "$s"; }; then return 0; fi
+    up=0
+    out=$(docker compose --progress quiet up -d 2>&1) || { up=1; err "docker compose up failed (attempt $try): $(tail -n 2 <<<"$out")"; }
+    if runs zap "$z" && { [ "$s" = - ] || runs zap-sidecar "$s"; }; then break; fi
     [ "$try" = 3 ] || docker compose --progress quiet down || true
   done
+  return "$up"
 }
-version_of() { local v; read -r _ _ _ v <<<"$1"; echo "${v:-<none>}"; }
-images_of() { local z s; read -r z s _ <<<"$1"; echo "$z $s"; }
+pull() { # image...
+  local i
+  for i in "$@"; do
+    [ "$i" = - ] || docker pull -q "$i" >/dev/null || { err "could not download $i; nothing changed"; exit 1; }
+  done
+}
 remove_images() { # pair, keeping any image named in the other arguments
   local i keep
   keep=" ${*:2} "
@@ -227,39 +287,68 @@ remove_images() { # pair, keeping any image named in the other arguments
   done
 }
 
-# Judge the pair that was just activated, and go back if it fails.
-# .state's PENDING_FROM names the pair before it ("none" for a first install),
-# PENDING_BLAME whether a failure is the new build's fault.
+# .state has a line "SKIP=zap-image sidecar-image" for each build not to be
+# installed again, and "SEEN=zap-image sidecar-image epoch" for each one that
+# waits, in the order this machine first saw them.
+skipped() { grep -qxF "SKIP=$1" .state 2>/dev/null; }   # "zap-image sidecar-image"
+skip() { edit .state 'index($0, k) != 1' "SKIP=$(images_of "$1")" "SKIP=$(images_of "$1")"; passed "$1"; }   # pair
+first_seen() { { sed -n 's/^SEEN=//p' .state 2>/dev/null || true; } | awk -v z="$1" '$1 == z { at = $3 } END { print at }'; }   # zap-image
+passed() { # pair: neither it nor the builds seen before it wait any longer
+  edit .state 'index($0, "SEEN=") != 1 { print; next }
+               { line[++n] = $0 } index($0, k) == 1 { n = 0 }
+               END { for (i = 1; i <= n; i++) print line[i] }' "SEEN=${1%% *} "
+}
+# The timer starts up to 30 minutes late, so an almost full hour counts as full
+hours_since() { echo $((($(date +%s) - $1 + 3000) / 3600)); }   # epoch
+# Every build has its own wait, so builds that keep coming faster than that
+# would never be installed. A week after the first of them was seen, the newest
+# one that has waited is due. Prints it: "zap-image sidecar-image".
+overdue() {
+  local z s at first="" due=""
+  while read -r z s at; do
+    if [ "$SIDECAR" = 0 ]; then s=-; elif [ "$s" = - ]; then continue; fi
+    first=${first:-$at}
+    [ "$(hours_since "$at")" -lt "$MIN_AGE" ] || due="$z $s"
+  done < <(sed -n 's/^SEEN=//p' .state 2>/dev/null)
+  [ -n "$due" ] && [ "$(hours_since "$first")" -ge 168 ] && echo "$due"
+}
+
+# Judge the pair that was just activated, and go back if it fails. In .state,
+# PENDING_FROM names the pair before it ("none" for a first install), and
+# PENDING_BLAME says whether a failure is the new build's fault (1 or 0), or
+# that it did fail and the way back has begun ("back").
 settle() {
   local new prev blame reason older
   new=$(getval .state PENDING_TO); prev=$(getval .state PENDING_FROM); blame=$(getval .state PENDING_BLAME)
   [ "$prev" != none ] || prev=""
-  reason=$(why_unhealthy "$new")
-  if [ -z "$reason" ]; then
-    older=$(getval .state PREVIOUS)
-    putval .state CURRENT "$new"
-    if [ -n "$prev" ]; then putval .state PREVIOUS "$prev"; fi
-    putval .state PENDING_TO; putval .state PENDING_FROM; putval .state PENDING_BLAME
-    # The previous pair stays for a rollback without a download
-    # shellcheck disable=SC2046  # two words wanted
-    [ -z "$older" ] || remove_images "$older" $(images_of "$new") $(images_of "${prev:-- -}")
-    say "healthy on $(version_of "$new"); pages load through the proxy"
-    return 0
+  older=$(getval .state PREVIOUS)
+  if [ "$blame" != back ]; then
+    reason=$(why_unhealthy "$new") || blame=0
+    if [ -z "$reason" ]; then
+      putval .state CURRENT "$new"
+      if [ -n "$prev" ]; then putval .state PREVIOUS "$prev"; fi
+      putval .state PENDING_TO; putval .state PENDING_FROM; putval .state PENDING_BLAME
+      passed "$new"
+      # The previous pair stays for a rollback without a download
+      # shellcheck disable=SC2046  # two words wanted
+      [ -z "$older" ] || remove_images "$older" $(images_of "$new") $(images_of "${prev:-- -}")
+      say "healthy on $(version_of "$new"); pages load through the proxy"
+      return 0
+    fi
+    err "$(version_of "$new") failed after the switch: $reason"
+    show_logs
+    if [ "$blame" = 1 ] && ! online; then
+      err "this machine is offline, so the build is not to blame"
+      blame=0
+    fi
+    if [ "$blame" = 1 ]; then skip "$new"; elif [ "$mode" = update ]; then err "it will be tried again"; fi
+    putval .state PENDING_BLAME back
   fi
-  err "$(version_of "$new") failed after the switch: $reason"
-  docker compose logs --no-color --tail 8 2>/dev/null | sed 's/^/   /' >&2 || true
-  if [ "$blame" = 1 ] && ! online; then
-    err "this machine is offline, so the build is not to blame; it will be tried again"
-    blame=0
-  fi
-  if [ "$blame" = 1 ]; then putval .state SKIP "$(images_of "$new")"; fi
   if [ -n "$prev" ]; then
     err "going back to $(version_of "$prev")"
-    activate "$prev"
-    putval .state CURRENT "$prev"
-    reason=$(why_unhealthy "$prev")
+    activate "$prev" || true
+    reason=$(why_unhealthy "$prev") || true
     err "$(version_of "$prev") after going back: ${reason:-healthy, pages load}"
-    older=$(getval .state PREVIOUS)
     # shellcheck disable=SC2046  # two words wanted
     remove_images "$new" $(images_of "$prev") $(images_of "${older:-- -}")
   fi
@@ -271,36 +360,87 @@ switch_to() { # new pair, blame (1/0)
   putval .state PENDING_BLAME "$2"
   putval .state PENDING_FROM "$(getval .state CURRENT | grep . || echo none)"
   putval .state PENDING_TO "$1"
-  activate "$1"
+  activate "$1" || true
   settle
 }
 
-# ---- a switch that never got its checks: finish it first ----
-if [ -n "$(getval .state PENDING_TO)" ] && [[ "$mode" != --check && "$mode" != --pull ]]; then
-  say "the last switch, to $(version_of "$(getval .state PENDING_TO)"), was cut short before its checks; checking it now"
-  activate "$(getval .state PENDING_TO)"
+# ---- a switch that was cut short: finish it first ----
+pending=$(getval .state PENDING_TO)
+if [ -n "$pending" ] && [[ "$mode" != --check && "$mode" != --pull ]]; then
+  if [ "$(getval .state PENDING_BLAME)" = back ]; then
+    say "$(version_of "$pending") failed here, and going back from it was cut short; doing that now"
+  else
+    say "the last switch, to $(version_of "$pending"), was cut short before its checks; checking it now"
+    activate "$pending" || true
+  fi
   settle || exit 1
 fi
 cur=$(getval .state CURRENT)
 
+# ---- the sidecar was turned off: that needs no new build, so no wait ----
+if [ "$SIDECAR" = 0 ] && [ -n "$cur" ] && [ "$cur" != "$(alone "$cur")" ] && [[ "$mode" = update || "$mode" = --apply ]]; then
+  say "the sidecar is turned off (GEOPHONE_SIDECAR=0); removing it"
+  drop_sidecar
+  putval .state CURRENT "$(alone "$cur")"
+  # shellcheck disable=SC2046  # two words wanted
+  remove_images "$cur" "${cur%% *}" $(images_of "$(getval .state PREVIOUS)")
+  cur=$(alone "$cur")
+fi
+
 if [ "$mode" = --rollback ]; then
   prev=$(getval .state PREVIOUS)
   [ -n "$prev" ] || { err "there is no previous pair to go back to"; exit 1; }
+  [ "$SIDECAR" = 1 ] || prev=$(alone "$prev")
+  compose_ok || exit 1
   say "rolling back: $(version_of "$cur") -> $(version_of "$prev")"
-  putval .state SKIP "$(images_of "$cur")"
+  skip "$cur"
   switch_to "$prev" 0 || exit 1
   say "$(version_of "$cur") will not be installed again here; the next newer build will"
   exit 0
 fi
 
-# ---- the newest build ----
-verified() { # image name; prints image@digest once every check has passed
-  if ! GITHUB_REPOSITORY="$REPO" "$DIR/verify-image.sh" "$1:latest" >"$TMP/verify.log" 2>&1; then
-    sed 's/^/   /' "$TMP/verify.log" >&2
-    err "$1:latest did not verify; nothing changed"
-    return 1
+if [ "$mode" = --apply ]; then
+  [ -n "$cur" ] || { err "nothing is installed here yet"; exit 1; }
+  compose_ok || exit 1
+  activate "$cur" || { err "the settings were not applied"; exit 1; }
+  reason=$(why_unhealthy "$cur") || true
+  if [ -n "$reason" ]; then
+    show_logs
+    err "with the settings as they are now, $reason"
+    [[ "$reason" == *"loads no page"* ]] && ! online || exit 1
+    err "but this machine is offline, so that says nothing about the settings"
   fi
-  sed -n 's/^image: //p' "$TMP/verify.log"
+  say "running $(version_of "$cur") with the settings as they are now"
+  exit 0
+fi
+
+# ---- the newest build ----
+nothing_to_do() { [ "$mode" != update ] || ping_hc; exit 0; }
+digest_of() { # image name; prints image@digest for its tag "latest"
+  local d
+  d=$(docker buildx imagetools inspect "$1:latest" --format '{{json .Manifest}}' | jq -r .digest) || d=""
+  [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { err "could not look up $1:latest in the registry"; return 1; }
+  echo "$1@$d"
+}
+verified=""
+verify() { # zap-image sidecar-image, by digest
+  local i at
+  [ "$verified" != "$1 $2" ] || return 0
+  # install.sh runs --pull before it stops the containers it replaces, and
+  # they stay stopped until the next run is through
+  at=$(awk -v p="$1 $2 " 'index($0, p) == 1 { print $3 }' .verified 2>/dev/null) || at=""
+  if [ "$(($(date +%s) - ${at:-0}))" -ge 3600 ]; then
+    for i in "$1" "$2"; do
+      [ "$i" != - ] || continue
+      if ! env -u SKIP_PROVENANCE -u COSIGN_KEY -u COSIGN_IGNORE_TLOG -u WORKFLOW_REF GITHUB_REPOSITORY="$REPO" \
+             "$DIR/verify-image.sh" "$i" >"$TMP/verify.log" 2>&1; then
+        err "$i did not verify; nothing changed"
+        err "$(sed 's/^/   /' "$TMP/verify.log")"
+        return 1
+      fi
+    done
+  fi
+  verified="$1 $2"
 }
 case "$(uname -m)" in
   aarch64 | arm64) platform=linux/arm64 ;;
@@ -308,7 +448,7 @@ case "$(uname -m)" in
   *) err "the images are built for arm64 and amd64, not $(uname -m)"; exit 1 ;;
 esac
 # describe IMAGE@DIGEST: "<build time as epoch> <commit> <ZAP version or ->".
-# Read by digest, so covered by the signature just checked.
+# Read by digest, so covered by the signature on it.
 describe() {
   local d created
   d=$(docker buildx imagetools inspect "$1" --format '{{json .Image}}' |
@@ -317,95 +457,114 @@ describe() {
   [[ "$created ${d#* }" =~ ^[0-9]+\ [0-9a-f]{40}\ [0-9A-Za-z.-]+$ ]] || return 1
   echo "$created ${d#* }"
 }
-zap=$(verified "$IMAGE")
-desc=$(describe "$zap") || { err "could not read when $zap was built"; exit 1; }
-read -r built rev zapver <<<"$desc"
-side=-
-if [ "$SIDECAR" = 1 ]; then
-  side=$(verified "$IMAGE-sidecar")
-  desc=$(describe "$side") || { err "could not read when $side was built"; exit 1; }
-  read -r sbuilt srev _ <<<"$desc"
-  # One CI run builds both on the same runner, minutes apart. A bigger gap
-  # means this run fell between the two tags moving.
-  gap=$((sbuilt - built)); gap=${gap#-}
-  if [ "$rev" != "$srev" ] || [ "$gap" -gt 10800 ]; then
-    say "the two latest images are not from the same build (a publish is under way?); trying again next time"
-    if [ "$mode" = update ]; then ping_hc; fi
-    exit 0
+# Sets new (the pair), built and rev (its commit). Fails with 2 when the two
+# images are from different builds.
+read_build() { # zap-image sidecar-image
+  local desc zapver sbuilt srev gap
+  desc=$(describe "$1") || { err "could not read when $1 was built"; return 1; }
+  read -r built rev zapver <<<"$desc"
+  if [ "$2" != - ]; then
+    desc=$(describe "$2") || { err "could not read when $2 was built"; return 1; }
+    read -r sbuilt srev _ <<<"$desc"
+    # One CI run builds both on the same runner, minutes apart. A bigger gap
+    # means this run fell between the two tags moving.
+    gap=$((sbuilt - built)); gap=${gap#-}
+    if [ "$rev" != "$srev" ] || [ "$gap" -gt 10800 ]; then return 2; fi
   fi
-fi
-new="$zap $side $built $zapver-$(date -u -d "@$built" +%Y%m%d)-${rev:0:7}"
-new_ver=$(version_of "$new")
-now=$(date +%s)
-say "verified: $new_ver, built $(date -u -d "@$built" '+%F %H:%M UTC')"
-
+  new="$1 $2 $built $zapver-$(date -u -d "@$built" +%Y%m%d)-${rev:0:7}"
+}
 # Images are rebuilt every week. A much older newest build means the pipeline
 # has stopped, and "up to date" would hide it.
-age_d=$(((now - built) / 86400))
-if [ "$MAX_AGE_D" -gt 0 ] && [ "$age_d" -gt "$MAX_AGE_D" ]; then
-  msg="The newest Geophone build ($new_ver) is $age_d days old. Images are rebuilt weekly, so the pipeline has stopped and this proxy is not getting fixes. Check https://github.com/$REPO/actions"
+warn_if_stale() {
+  local msg last age_d=$(((now - built) / 86400))
+  if [ "$MAX_AGE_D" -eq 0 ] || [ "$age_d" -le "$MAX_AGE_D" ]; then return 0; fi
+  msg="The newest Geophone build ($(version_of "$new")) is $age_d days old. Images are rebuilt weekly, so the pipeline has stopped and this proxy is not getting fixes. Check https://github.com/$REPO/actions"
   err "warning: $msg"
   last=$(getval .state STALE_NOTIFIED)
   if [ "$mode" = update ] && [ $((now - ${last:-0})) -ge 604800 ]; then notify "$msg"; putval .state STALE_NOTIFIED "$now"; fi
-fi
+}
 
-cur_built=$(awk '{print $3}' <<<"$cur")
+now=$(date +%s)
+cur_zap="" cur_built=""
+[ -z "$cur" ] || read -r cur_zap _ cur_built _ <<<"$cur"
 # On a takeover the installer passes the build time of the image it replaces
-[ -n "$cur_built" ] || cur_built=${REPLACES_BUILT:-}
-seen=$(getval .state SEEN)
-if [ "${seen% *}" = "$(images_of "$new")" ]; then seen=${seen##* }; else
-  seen=$now
-  if [ "$mode" = update ]; then putval .state SEEN "$(images_of "$new") $now"; fi
+cur_built=${cur_built:-${REPLACES_BUILT:-}}
+zap=$(digest_of "$IMAGE")
+side=-
+[ "$SIDECAR" = 0 ] || side=$(digest_of "$IMAGE-sidecar")
+if [ "$zap $side" = "$(images_of "$cur")" ]; then
+  new=$cur built=$cur_built
+  warn_if_stale
+  say "up to date: $(version_of "$cur")"
+  nothing_to_do
 fi
-# The timer starts up to 30 minutes late, so count an almost full hour as full
-age_h=$(((now - seen + 3000) / 3600))
-if [ "$(images_of "$new")" = "$(images_of "$cur")" ]; then
-  say "up to date"
-  if [ "$mode" = update ]; then ping_hc; fi
-  exit 0
-elif [ "$(images_of "$new")" = "$(getval .state SKIP)" ]; then
-  say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove SKIP from $DIR/.state to try it again."
-  if [ "$mode" = update ]; then ping_hc; fi
-  exit 0
+rc=0
+read_build "$zap" "$side" || rc=$?
+if [ "$rc" = 2 ]; then
+  msg="the two latest images are not from the same build (a publish is under way?)"
+  [ "$mode" != --pull ] || { err "$msg; nothing downloaded. Try again in a few minutes"; exit 1; }
+  say "$msg; trying again next time"
+  nothing_to_do
+fi
+[ "$rc" = 0 ] || exit 1
+say "newest build: $(version_of "$new"), built $(date -u -d "@$built" '+%F %H:%M UTC')"
+since=$(first_seen "$zap")
+if [ -z "$since" ]; then
+  verify "$zap" "$side" || exit 1
+  since=$now
+  if [ "$mode" = update ]; then edit .state 1 "" "SEEN=$zap $side $now"; fi
+fi
+warn_if_stale
+
+if skipped "$zap $side"; then
+  say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
+  nothing_to_do
 elif [ -n "$cur_built" ] && [ "$built" -lt "$cur_built" ] && [ "${ALLOW_DOWNGRADE:-0}" != 1 ]; then
   # Every build is signed, so an old one put back under "latest" would verify
-  err "refusing to go back from what runs here, $(version_of "$cur"), to the older $new_ver (ALLOW_DOWNGRADE=1 overrides)"
+  err "refusing to go back from what runs here, $(version_of "$cur"), to the older $(version_of "$new") (ALLOW_DOWNGRADE=1 overrides)"
   exit 1
-elif [ "$age_h" -lt "$MIN_AGE" ]; then
-  say "it was first seen here $age_h h ago and will be installed $MIN_AGE h after that (MIN_RELEASE_AGE_HOURS). Running: $(version_of "$cur")"
-  if [ "$mode" = update ]; then ping_hc; fi
-  exit 0
+elif [ "$zap" != "$cur_zap" ] && [ "$(hours_since "$since")" -lt "$MIN_AGE" ]; then   # the same ZAP image: only the sidecar was turned on
+  say "it was first seen here $(hours_since "$since") h ago and will be installed $MIN_AGE h after that (MIN_RELEASE_AGE_HOURS). Running: $(version_of "$cur")"
+  older=$(overdue) || nothing_to_do
+  read -r zap side <<<"$older"
+  { read_build "$zap" "$side" && [ "$built" -gt "${cur_built:-0}" ]; } || nothing_to_do
+  say "but new builds have come for a week without a pause, so this takes the newest one that has waited: $(version_of "$new")"
 fi
-if [ "$mode" = --check ]; then say "a run now would update: $(version_of "$cur") -> $new_ver"; exit 0; fi
+verify "$zap" "$side" || exit 1
+say "verified: $(version_of "$new")"
+compose_ok || exit 1
+if [ "$mode" = --check ]; then say "a run now would update: $(version_of "$cur") -> $(version_of "$new")"; exit 0; fi
 if [ "$mode" = --pull ]; then
-  docker pull -q "$zap" >/dev/null
-  [ "$side" = - ] || docker pull -q "$side" >/dev/null
+  pull "$zap" "$side"
+  echo "$zap $side $now" >.verified
   say "downloaded"; exit 0
 fi
 
-# A proxy that can't fetch anything now would fail the checks after any update
+# A proxy that doesn't work now can fail the checks after any update
 blame=1
 if [ -n "$cur" ]; then
-  if [ "$(health zap)" = healthy ]; then
-    if ! page_loads; then
-      err "the running proxy can't fetch a page either, so this is a network problem, not a new build's. Not updating."
+  state=$(health zap)
+  [ "$state" != starting ] || state=$(wait_healthy zap 420)
+  if [ "$state" != healthy ]; then
+    err "warning: the running zap container is $state; updating in case the new build fixes it"
+    blame=0
+  elif ! why=$(page_loads); then
+    if ! online; then
+      err "the running proxy $why, and this machine can't reach them without it either. That is a network problem, not a new build's. Not updating."
       exit 1
     fi
-  else
-    err "warning: the running zap container is $(health zap); updating in case the new build fixes it"
+    err "warning: the running proxy $why, although this machine can reach them; updating in case the new build fixes it"
     blame=0
   fi
 fi
 ca_before=""
 if [ -n "$cur" ]; then ca_before=$(root_ca || true); fi
 
-say "updating: $(version_of "$cur") -> $new_ver"
-# Pull before touching the running containers, so a failed pull changes nothing
-docker pull -q "$zap" >/dev/null
-[ "$side" = - ] || docker pull -q "$side" >/dev/null
+say "updating: $(version_of "$cur") -> $(version_of "$new")"
+pull "$zap" "$side"   # before touching the containers, so a failed pull changes nothing
 switch_to "$new" "$blame" || exit 1
 
-msg="Geophone on $(hostname) updated: $(version_of "$cur") -> $new_ver"
+msg="Geophone on $(hostname) updated: $(version_of "$cur") -> $(version_of "$new")"
 if [ -n "$ca_before" ] && [ "$ca_before" != "$(root_ca || true)" ]; then
   msg="$msg. Its root CA changed: browsers need the new one (docker exec zap zap-launcher ca)."
   err "warning: the root CA changed; import the new one into your browser"
@@ -413,10 +572,10 @@ fi
 # The scripts here run as root, so they change only when the installer is run
 # again. Say so when the new build's commit carries different ones.
 changed=""
-for f in deploy/update.sh scripts/verify-image.sh deploy/portainer-stack.yml; do
+while read -r sum f; do
   if curl -fsSL -m 30 -o "$TMP/f" "https://raw.githubusercontent.com/$REPO/$rev/$f" 2>/dev/null &&
-     ! grep -qx "$(sha256sum "$TMP/f" | cut -d' ' -f1)  $f" .installed; then changed="$changed ${f##*/}"; fi
-done
+     [ "$(sha256sum "$TMP/f" | cut -d' ' -f1)" != "$sum" ]; then changed="$changed ${f##*/}"; fi
+done < <(cat .installed 2>/dev/null)
 if [ -n "$changed" ]; then
   msg="$msg. This build's$changed differ from the installed ones. To install them, run the installer again (see the README, Automatic updates)."
   say "note: this build's$changed differ from the installed ones; run the installer again to get them"

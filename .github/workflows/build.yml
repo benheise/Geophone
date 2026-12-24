@@ -83,6 +83,9 @@ jobs:
       - name: Updater tests
         run: ci/test-update.sh
 
+      - name: Installer tests
+        run: sudo ci/test-install.sh
+
       - name: actionlint
         run: >-
           docker run --rm -v "$PWD:/repo" -w /repo --entrypoint /bin/sh "$GO_IMAGE"

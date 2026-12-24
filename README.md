@@ -126,35 +126,39 @@ sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/benheise/Geophone/m
 git clone https://github.com/benheise/Geophone && sudo bash Geophone/deploy/install.sh
 ```
 
+Options go at the end, in both forms: `… install.sh)" --soak-hours 72 --no-sidecar`.
+
 Taking over keeps the root CA, API key, sessions, findings, port and settings: the installer writes what differs from the stack's defaults to `/opt/geophone/docker-compose.override.yml`, and uses the same volumes. The old containers are only stopped and renamed until the new ones pass their checks, and come back if they don't, also after a dropped SSH session; after a power cut, run the installer again. Settings it can't carry over (extra networks, labels, CPU limits and the like) are listed before it asks to go ahead. Afterwards, **delete the old stack in Portainer (or Arcane) without its volumes**. Portainer still shows the containers, but updates and settings now belong to `/opt/geophone`.
 
 | Option | Meaning |
 |---|---|
 | `--soak-hours 48` | Install a build only this long after the machine first saw it. |
 | `--update-time 05:30` | When the nightly check runs (up to 30 minutes later). |
-| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run. Any URL that accepts a plain-text POST works. |
+| `--notify https://ntfy.sh/<topic>` | A message after every update and every failed run, with the machine's name, the builds, and why a run failed; never the sites you visit. Any URL that accepts a plain-text POST works. On ntfy.sh, anyone who knows the topic can read it, so make it a long random one. |
 | `--healthcheck https://hc-ping.com/<uuid>` | A dead-man's switch, pinged after each successful run, and at `/fail` after a failed one. |
 | `--listen 192.168.1.3` | New installs: the address to publish the proxy on (default: the LAN address; `all` for every interface). |
 | `--no-sidecar`, `--no-timer`, `--yes`, `--dir`, `--repo` | See `install.sh --help`. |
 
-**What a run does.** `update.sh` resolves `latest` of both images to digests and runs `verify-image.sh` on them. It then installs the pair if both came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
+**What a run does.** `update.sh` resolves `latest` of both images to digests. A build that is new to this machine is checked with `verify-image.sh`, and once more before it is installed. That happens if both images came from the same build, they are newer than what runs, and this machine first saw them at least 48 hours ago. Images are rebuilt on Mondays, so with the defaults an update normally lands early on Thursday; the delay is your time to notice a bad or unexpected build. The proxy is down for a minute or so during the switch.
 
-- **Before switching**, the running proxy must be able to fetch a page, so an internet outage isn't blamed on a build.
-- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored, and the failed one is not tried again on this machine (unless the machine turns out to be offline).
-- **A run cut short** after the switch (power loss, reboot) is finished by the next one.
+- **A newer build** takes the place of one that still waits, and starts its own 48 hours. If builds keep coming like that for a week, the newest one that has waited long enough is installed.
+- **Before switching**, this machine must be online, so an outage isn't blamed on a build. If it is, but the running proxy loads no page, the update goes ahead: it may be the fix.
+- **After switching**, both containers must become healthy and a page must load through the proxy. If not, the previous pair is restored, and the failed one is not tried again on this machine (unless the machine turns out to be offline, or Docker could not start it).
+- **A run cut short** after the switch (power loss, reboot) is finished by the next one, which comes within about half an hour of the next boot.
 - **Older builds** under `latest` are refused, although their signatures verify.
 - **A newest build over 21 days old** gets a warning: the weekly pipeline has stopped.
-- **The scripts in `/opt/geophone`** never replace themselves, because they run as root. When a new build's commit carries different ones, the run says so; run the installer again to get them.
+- **The scripts in `/opt/geophone`** never replace themselves, because they run as root. When a new build's commit carries different ones, the run says so; run the installer again to get them. If the proxy doesn't work with the new compose file, the installer puts the old one back.
 
 ```sh
 sudo /opt/geophone/update.sh --check                     # verify the newest build, say what a run would do
 sudo MIN_RELEASE_AGE_HOURS=0 /opt/geophone/update.sh     # update now, without the wait
 sudo /opt/geophone/update.sh --rollback                  # back to the previous pair (kept on disk)
+sudo /opt/geophone/update.sh --apply                     # use changed settings, and check that the proxy works
 systemctl list-timers geophone-update.timer              # next run
 journalctl -u geophone-update                            # what the runs did
 ```
 
-Change this machine's settings in `docker-compose.override.yml`, then `cd /opt/geophone && sudo docker compose up -d`. The updater's own settings are in `.env`; the top of `update.sh` lists them. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
+Change this machine's settings in `docker-compose.override.yml`, then run `update.sh --apply`. The updater's own settings are in `.env`; the top of `update.sh` lists them. The journal of a failed run includes the last lines of the containers' logs, which can name sites you visited; it stays on the machine. Each update fetches one of three public `robots.txt` pages through the proxy, which shows up in ZAP's session; `CHECK_URLS` changes which.
 
 To stop: `sudo systemctl disable --now geophone-update.timer`. The containers keep running.
 

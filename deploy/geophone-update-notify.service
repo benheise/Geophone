@@ -8,7 +8,7 @@ Type=oneshot
 Environment=GEOPHONE_DIR=/opt/geophone
 ExecStart=/opt/geophone/update.sh --notify-failure
 
-# Reads .env and the update service's journal, sends one HTTP request
+# Reads .env and .failed, sends one HTTP request
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

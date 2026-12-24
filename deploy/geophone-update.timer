@@ -8,6 +8,9 @@ Description=Nightly check for new Geophone images
 OnCalendar=*-*-* 05:30
 RandomizedDelaySec=30m
 Persistent=true
+# A run that a power cut ended in the middle of a switch is finished after the
+# next start, and not only the night after
+OnBootSec=2min
 
 [Install]
 WantedBy=timers.target
