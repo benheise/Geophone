@@ -133,7 +133,7 @@ rm "$t/badconfig"; touch "$t/upfails"
 rm "$t/upfails"
 # The proxy before the switch; then a slow start, and a sidecar that has
 # restarted often by the time ZAP is ready for it
-printf '%s\n' "healthy 0" "restarting 5" "restarting 10" "starting 11" "healthy 12" "restarting 13" >"$t/states"
+printf '%s\n' "healthy 0" "restarting 5" "restarting 9" "starting 11" "healthy 12" "restarting 13" >"$t/states"
 SKIP_PROVENANCE=1 expect "nor the build's fault: it is tried again" 0 "healthy on" b
 grep -q "updated:" "$t/notified" || fail "no notification"
 didnt "rm a" "the previous pair stays for a rollback"
@@ -207,6 +207,12 @@ hours_pass 24;    latest p 1 18
 hours_pass 24;    latest q 1 19; expect "then a week begins again" 0 "first seen here 0 h ago" n
 hours_pass 48;    expect "a pause: the newest one" 0 "healthy on" q
 [ "$(grep -c '^SEEN=' "$t/dir/.state")" = 0 ] || fail "builds that were passed over are still listed"
+latest r 1 20;    echo "r crashing" >"$t/broken"
+MIN_RELEASE_AGE_HOURS=0 expect "a build that fails" 1 "going back to" q
+                  expect "and is not tried again" 0 "failed here before" q
+                  didnt "verify r" "nor verified"
+hours_pass 170;   rm "$t/broken"; latest t 1 21
+                  expect "is not the one taken after a week, either" 0 "first seen here 0 h ago" q
 
 rm "$t/dir/.state"
 REPLACES_BUILT=$(date +%s) expect "a takeover does not go back to an older image" 1 "refusing to go back" q

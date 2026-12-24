@@ -169,8 +169,8 @@ restarts() { docker inspect -f '{{.RestartCount}}' "$1" 2>/dev/null || echo 0; }
 wait_healthy() { # container seconds; prints the final state
   # A container may fail a few times before it works: on a first install, the
   # sidecar exits until ZAP has written the API key. So only 90 s of
-  # "unhealthy", more than ten restarts (Docker's growing pauses make that
-  # about 100 s), or the cap, ends the wait.
+  # "unhealthy", ten restarts (Docker's growing pauses make that about 100 s),
+  # or the cap, ends the wait.
   local s=missing bad=0 end=$((SECONDS + $2)) before
   before=$(restarts "$1")
   while [ "$SECONDS" -lt "$end" ]; do
@@ -179,7 +179,7 @@ wait_healthy() { # container seconds; prints the final state
       healthy) break ;;
       unhealthy) [ "$bad" != 0 ] || bad=$SECONDS; [ $((SECONDS - bad)) -lt 90 ] || break ;;
       starting) bad=0 ;;
-      restarting) [ $(($(restarts "$1") - before)) -le 10 ] || { s="restarting over and over"; break; } ;;
+      restarting) [ $(($(restarts "$1") - before)) -lt 10 ] || { s="restarting over and over"; break; } ;;
     esac
     sleep 3
   done
@@ -307,6 +307,7 @@ overdue() {
   local z s at first="" due=""
   while read -r z s at; do
     if [ "$SIDECAR" = 0 ]; then s=-; elif [ "$s" = - ]; then continue; fi
+    ! skipped "$z $s" || continue
     first=${first:-$at}
     [ "$(hours_since "$at")" -lt "$MIN_AGE" ] || due="$z $s"
   done < <(sed -n 's/^SEEN=//p' .state 2>/dev/null)
@@ -508,6 +509,11 @@ if [ "$rc" = 2 ]; then
 fi
 [ "$rc" = 0 ] || exit 1
 say "newest build: $(version_of "$new"), built $(date -u -d "@$built" '+%F %H:%M UTC')"
+if skipped "$zap $side"; then
+  warn_if_stale
+  say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
+  nothing_to_do
+fi
 since=$(first_seen "$zap")
 if [ -z "$since" ]; then
   verify "$zap" "$side" || exit 1
@@ -516,10 +522,7 @@ if [ -z "$since" ]; then
 fi
 warn_if_stale
 
-if skipped "$zap $side"; then
-  say "not installing it: it failed here before, or you rolled back from it. Staying on $(version_of "$cur"). Remove its SKIP line from $DIR/.state to try it again."
-  nothing_to_do
-elif [ -n "$cur_built" ] && [ "$built" -lt "$cur_built" ] && [ "${ALLOW_DOWNGRADE:-0}" != 1 ]; then
+if [ -n "$cur_built" ] && [ "$built" -lt "$cur_built" ] && [ "${ALLOW_DOWNGRADE:-0}" != 1 ]; then
   # Every build is signed, so an old one put back under "latest" would verify
   err "refusing to go back from what runs here, $(version_of "$cur"), to the older $(version_of "$new") (ALLOW_DOWNGRADE=1 overrides)"
   exit 1
