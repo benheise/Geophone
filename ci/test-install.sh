@@ -65,8 +65,11 @@ case "$*" in
   "ps --filter publish=8090"*) ;;
   "port zap") has zap && jq -r '.HostConfig.PortBindings | to_entries[] | .key as $k | .value[] | "\($k) -> \(.HostIp):\(.HostPort)"' "$(file zap)" ;;
   "exec zap zap-launcher ca") has zap && jq -r '"CA of \(.Mounts[] | select(.Destination == "/home/zap") | .Name)"' "$(file zap)" ;;
-  "cp "*:/home/zap/*) name=${2%%:*}; has "$name" || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
-    jq -r --arg f "${2#*:/home/zap/}" '"\($f) of \(.Mounts[] | select(.Destination == "/home/zap") | .Name)"' "$(file "$name")" >"$3" ;;
+  "cp "*:/home/zap/*" -") name=${2%%:*} f=${2##*/}; has "$name" || { echo "Error response from daemon: No such container: $name" >&2; exit 1; }
+    volume=$(jq -r '.Mounts[] | select(.Destination == "/home/zap") | .Name' "$(file "$name")"); d=$(mktemp -d)
+    pem() { printf -- '-----BEGIN %s-----\n%s\n-----END %s-----\n' "$1" "$(base64 <<<"$volume")" "$1"; }
+    case "$f" in api-key) echo "the-key-of-$volume" ;; *) pem CERTIFICATE; [ "$f" = zap-root-ca.crt ] || pem "PRIVATE KEY" ;; esac >"$d/$f"
+    tar -c -C "$d" "$f"; rm -r "$d" ;;
   inspect*) has "$last" || { echo "Error: No such object: $last" >&2; exit 1; }
     f=$(file "$last")
     case "$*" in
@@ -282,7 +285,7 @@ for c in zap zap-sidecar; do   # the stack's defaults aside, all is as before; i
   [ "$same" = true ] || fail "$what: the $c container's settings changed"
 done
 [ ! -e "$S/c/zap-replaced.json" ] || fail "$what: the old container is still there"
-[ "$(cat "$DIR"/backup/*/ca/*)" = "ca/zap-root-ca.pem of zap_zap-data" ] || fail "$what: no copy of the root CA, or another one"
+grep -qx "$(base64 <<<zap_zap-data)" "$DIR"/backup/*/ca/zap-root-ca.pem || fail "$what: no copy of the root CA, or another one"
 
 world "a takeover by a build that doesn't work"; portainer; echo '.Config.Image | endswith("11")' >"$S/broken"
 expect 1 "putting the previous containers back" "${install[@]}" --dir "$DIR"; back

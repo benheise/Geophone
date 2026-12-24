@@ -28,18 +28,26 @@ export PAGE_WAIT_SECONDS=1 T=$t GEOPHONE_DIR=$t/dir PATH="$t/bin:$PATH"
 #   clock     by how many hours the registry is ahead of this machine
 #   replaced  exists: containers that the installer has stopped and renamed
 #   badconfig exists: what compose says about a mistake in its files
-#   die       exists: update.sh is killed after the next "up"; if it holds
-#             anything, after the one that follows
+#   die       exists: update.sh is killed after the next "up", or during the
+#             next "docker restart", which leaves the containers stopped. If it
+#             holds anything, after the "up" that follows
 #   term      exists: update.sh is told to stop during the next "up"
 #   log       what was done: up, down, pull, rm, verify, ping, cp, restart
 #   notified  the notifications
 #   running   the containers' images; started how Docker fared with them, and
 #             sidecar-started, if it exists, with the sidecar
-#   volume    what ZAP's volume has of the keys. An "up" without one makes them
-#   own-ca    exists: the root CA that ZAP uses in place of that
+#   volume    what ZAP's volume has of the keys. An "up" without one makes them,
+#             and every start writes the certificate that ZAP uses into it
+#   own-ca    exists: the root CA that ZAP uses in place of the one in there
 #   env       the variables of ZAP's container
 #   lock      exists: until the proxy is looked at while no update.sh has the lock
 #   cpfails   exists: "docker cp" fails with these words
+#   says      exists: what the health checks answer, as a line of JSON
+#   justnow   exists: the line comes back as soon as someone asks for a page
+#             without the proxy
+#   notold    exists: notifications don't get through
+#   lost      exists: the next "up" loses the volume
+#   keyslater exists: ZAP makes its keys while someone waits for its health
 #   nodocker  exists: Docker's service gives no answer
 cat >"$t/bin/docker" <<'S'
 #!/usr/bin/env bash
@@ -47,10 +55,15 @@ name() { [ -z "$1" ] || printf "\\x${1: -2}"; }   # of a digest or reference
 running() { name "$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")"; }
 started() { if [ "$1" = s ] && [ -e "$T/sidecar-started" ]; then cat "$T/sidecar-started"; else cat "$T/started"; fi; }
 is() { grep -qx "$(running) $1" "$T/broken" 2>/dev/null; }
+start() {
+  if [ -e "$T/own-ca" ]; then cat "$T/own-ca"; else cat "$T/volume/ca/zap-root-ca.pem"; fi 2>/dev/null |
+    sed '/END CERT/q' >"$T/crt"
+  if [ -s "$T/crt" ]; then mkdir -p "$T/volume/ca"; mv "$T/crt" "$T/volume/ca/zap-root-ca.crt"; else rm "$T/crt"; fi
+}
 case "$*" in
   "inspect -f {{.Config.Image}} "*)
     c=z; [ "${*: -1}" = zap ] || c=s
-    i=$(sed -n "s/^$c //p" "$T/running" 2>/dev/null); [ -n "$i" ] || exit 1
+    i=$(sed -n "s/^$c //p" "$T/running" 2>/dev/null); [ -n "$i" ] || { echo; exit 1; }   # Docker does print a line
     echo "$i $(started $c)" ;;
   "inspect -f {{.State.Running}} "*)
     c=z; [ "${*: -1}" = zap ] || c=s
@@ -59,21 +72,23 @@ case "$*" in
   "inspect zap-replaced" | "inspect zap-sidecar-replaced") [ -e "$T/replaced" ] || exit 1 ;;
   version) [ ! -e "$T/nodocker" ] || { echo "Cannot connect to the Docker daemon" >&2; exit 1; } ;;
   "inspect zap") grep -q '^z ' "$T/running" 2>/dev/null || exit 1 ;;
-  "inspect -f {{with .State.Health}}"*) printf '%s\n' '"unhealthy: a minute ago\n"' '"healthy: queue 0\nmore\n"' "" ;;
+  "inspect -f {{with .State.Health}}"*) [ ! -e "$T/says" ] || { cat "$T/says"; exit; }; printf '%s\n' '"unhealthy: a minute ago\n"' '"healthy: queue 0\nmore\n"' "" ;;
   "inspect -f {{range .Config.Env}}"*) cat "$T/env" 2>/dev/null ;;
-  "exec zap zap-launcher ca" | "cp zap:/home/zap/ca/zap-root-ca.crt -")
+  "exec zap zap-launcher ca")
     [ ! -e "$T/lock" ] || flock -n "$T/dir/.update.lock" rm "$T/lock" || true
-    if [ -e "$T/own-ca" ]; then cat "$T/own-ca"; else sed '/END CERT/q' "$T/volume/ca/zap-root-ca.pem"; fi >"$T/crt" || exit 1
-    if [ "$1" = exec ]; then cat "$T/crt"; else tar -c -C "$T" crt; fi ;;
+    cat "$T/volume/ca/zap-root-ca.crt" ;;
   "cp - zap:/home/zap") [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }; tee "$T/tar" | tar -x --no-same-owner -C "$T/volume" ;;
-  "cp zap"*:/home/zap/*)
+  "cp zap"*:/home/zap/*" -")
     [ ! -e "$T/cpfails" ] || { cat "$T/cpfails" >&2; exit 1; }
     f=${2#*:/home/zap/}; echo "cp ${2%%:*}" >>"$T/log"
     [ -e "$T/volume/$f" ] || { echo "Error response from daemon: Could not find the file /home/zap/$f in container zap" >&2; exit 1; }
-    cp "$T/volume/$f" "$3" ;;
-  "restart "*) shift; echo "restart $*" >>"$T/log" ;;
+    tar -c -C "$T/volume" "$f" ;;
+  "restart "*) shift; echo "restart $*" >>"$T/log"
+    [ ! -e "$T/die" ] || { rm "$T/die"; echo "exited 0 " >"$T/started"; kill -KILL "$(cat "$T/pid")"; exit; }
+    start; echo "running 0 " >"$T/started" ;;
   inspect*) # health
-    [ -s "$T/running" ] || exit 1
+    [ -s "$T/running" ] || { echo; exit 1; }
+    [ ! -e "$T/keyslater" ] || { rm "$T/keyslater"; "$T/keys"; start; }
     st=healthy k=$(cat "$T/restarts"); ! is crashing || { st=restarting; k=$((k + 1)); }
     ! grep -qE 'created|exited' "$T/started" || st=$(cut -d' ' -f1 "$T/started")
     if [ -s "$T/states" ]; then read -r st k <"$T/states"; sed -i 1d "$T/states"; fi
@@ -87,7 +102,9 @@ case "$*" in
     { sed -n 's/^GEOPHONE_IMAGE=/z /p; s/^GEOPHONE_SIDECAR_IMAGE=/s /p' "$T/dir/.env"; } >"$T/running"
     if [ -e "$T/half" ]; then sed -i '/^s /d' "$T/running"; [ ! -s "$T/half" ] || echo "$before" >>"$T/running"; fi
     echo "up $(running)" >>"$T/log"
+    [ ! -e "$T/lost" ] || rm -r "$T/lost" "$T/volume"
     [ -e "$T/volume" ] || "$T/keys"
+    start
     [ ! -e "$T/term" ] || { rm "$T/term"; kill -TERM "$(cat "$T/pid")"; }
     echo "running 0 " >"$T/started"
     ! is norun || echo 'created 127 exec: "/usr/bin/zap-launcher": no such file or directory' >"$T/started"
@@ -115,12 +132,12 @@ S
 cat >"$t/bin/curl" <<'S'
 #!/usr/bin/env bash
 case "$*" in
-  *notify.test*) while [ "$1" != --data-binary ]; do shift; done; printf '%s\n' "$2" >>"$T/notified" ;;
+  *notify.test*) [ ! -e "$T/notold" ] || exit 7; while [ "$1" != --data-binary ]; do shift; done; printf '%s\n' "$2" >>"$T/notified" ;;
   *ghcr.io/v2/*) [ ! -e "$T/clock" ] || printf 'HTTP/2 401\r\ndate: %s\r\n\r\n' "$(LC_ALL=C date -u -d "+$(cat "$T/clock") hours" '+%a, %d %b %Y %T GMT')" ;;
   *hc.test*) case "$*" in */fail) echo "ping fail" ;; *) echo "ping" ;; esac >>"$T/log" ;;
   *page.test*)
     now=$(sed -n 's/^GEOPHONE_IMAGE=//p' "$T/dir/.env")
-    case "$*" in *" -x "*) ;; *) [ ! -e "$T/offline" ] || exit 7; exit 0 ;; esac
+    case "$*" in *" -x "*) ;; *) [ ! -e "$T/justnow" ] || rm "$T/justnow" "$T/offline"; [ ! -e "$T/offline" ] || exit 7; exit 0 ;; esac
     if [ -e "$T/offline" ] || grep -qx "$(printf "\\x${now: -2}") nopage" "$T/broken" 2>/dev/null; then echo 502; else echo 200; fi ;;
   *) exit 22 ;;
 esac
@@ -128,8 +145,9 @@ S
 cat >"$t/keys" <<'S'
 #!/usr/bin/env bash
 mkdir -p "$T/volume/ca"
-printf -- '-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n' "$(date +%N | base64)" >"$T/volume/ca/zap-root-ca.pem"
-date +%N >"$T/volume/api-key"
+pem() { printf -- '-----BEGIN %s-----\n%s\n-----END %s-----\n' "$1" "$(date "+$1 %N" | base64)" "$1"; }
+{ pem CERTIFICATE; pem "PRIVATE KEY"; } >"$T/volume/ca/zap-root-ca.pem"
+date +a-key-made-at-%s-%N >"$T/volume/api-key"
 S
 printf '#!/bin/sh\n' >"$t/bin/cosign"
 printf '#!/bin/sh\n' >"$t/bin/sleep"

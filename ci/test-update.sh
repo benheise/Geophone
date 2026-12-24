@@ -28,7 +28,7 @@ latest b 60 2;    echo b >"$t/unsigned"; sed -i '/^SEEN=/d' "$t/dir/.state"
                   expect "the notification says why" 0 "" a --notify-failure
 grep -q "failed: ghcr.io/.* did not verify" "$t/notified" || fail "the notification: $(cat "$t/notified")"
 rm "$t/unsigned"; touch "$t/offline"
-                  expect "no update while this machine is offline" 1 "a network problem" a
+                  expect "no update while this machine is offline" 1 "not updating before that is over" a; didnt "up b" "nothing is started"
 rm "$t/offline";  echo 'invalid interpolation format: visited.example,${other' >"$t/badconfig"
                   expect "a mistake in the compose files shows before anything stops" 1 "invalid interpolation format" a
                   didnt "up b" "nothing is started"
@@ -57,7 +57,10 @@ latest c 55 3;    echo "c nopage" >"$t/broken"
 grep -q "c.*loads no page" <(tr -d '\n' <"$t/notified") || grep -q "failed after the switch: the proxy is healthy but loads no page" "$t/notified" || fail "it doesn't say why"
 ! grep -qE 'visited.example|page.test' "$t/notified" || fail "it names a site from the proxy's log, or from the settings"
                   expect "and not tried again" 0 "failed here before" b
-latest d 54 4;    echo "d crashing" >"$t/broken"
+latest d 54 4;    printf '%s\n' "d nopage" "b nopage" >"$t/broken"
+                  expect "one that doesn't mend a broken proxy is not to blame" 1 "will be tried again" b
+! grep -q "^SKIP=.*$(printf '%064x' "'d")" "$t/dir/.state" || fail "it is"
+echo "d crashing" >"$t/broken"
                   expect "a build that keeps restarting is rolled back" 1 "restarting over and over" b
 latest c 55 3;    expect "the one before it is not forgotten" 0 "failed here before" b
 latest e 53 5;    touch "$t/die"
@@ -78,7 +81,9 @@ latest g 51 7;    echo "e nopage" >"$t/broken"
                   expect "a proxy that loads no page here gets the new build" 0 "although this machine can reach" g
                   expect "--rollback to a pair that fails" 1 "after going back: healthy" g --rollback
 ! grep -q "^SKIP=.*$(printf '%064x' "'g")" "$t/dir/.state" || fail "the build that stays is marked as bad"
-rm "$t/broken"
+grep -q "updated: .*It mended the proxy, which did not work: the proxy is healthy but loads no page" "$t/notified" || fail "nobody is told why: $(cat "$t/notified")"
+rm "$t/broken"; : >"$t/notified"
+                  expect "once" 0 "works: healthy" g; [ ! -s "$t/notified" ] || fail "that is news again: $(cat "$t/notified")"
                   expect "--rollback" 0 "rolling back" e --rollback
                   expect "a build rolled back from stays off" 0 "you rolled back" e
 (flock 9; touch "$t/locked"; while [ -e "$t/locked" ]; do /bin/sleep 0.1; done) 9>"$t/dir/.update.lock" &
@@ -192,7 +197,9 @@ echo "exited 127 failed to fulfil mount request: /mnt/usb/ca.pem: no such file o
                   expect "after a boot, with a disk that was mounted too late" 0 "works: healthy" V; did "up V" "it is started"
 echo "exited 0 " >"$t/started"
                   expect "a proxy that someone stopped" 0 "up to date" V; didnt "up V" "stays off"
-echo "running 0 " >"$t/started"; touch "$t/half"; echo UNPROVEN=1 >>"$t/dir/.state"
+echo "yaml: line 3: mistake" >"$t/badconfig"; echo "running 0 " >"$t/started"; echo UNPROVEN=1 >>"$t/dir/.state"
+                  expect "a proxy to start, and files that compose can't read" 1 "nothing changed" V; didnt "up V" "nothing is started"
+rm "$t/badconfig"; touch "$t/half"
                   expect "a sidecar that a run cut short left half replaced" 0 "works: healthy" V
                   did "clear sidecar" "what is left of it goes"; didnt "down" "the proxy stays up"; sidecar_is V "after that"
 echo "invalid mount" >"$t/half"
