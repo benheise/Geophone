@@ -1121,7 +1121,12 @@ class Browser:
             self.options["args"] = self.ARGS
         if executable:
             self.options["executable_path"] = executable
-        self.launch()
+        try:
+            self.launch()
+        except Exception:  # Playwright has no browser, for example
+            self.pw.stop()
+            self.filter.close()
+            raise
         if self.webrtc_leaks():
             self.close()
             die("this browser sends WebRTC packets around its proxy, so a page could reach your network. "
@@ -1267,6 +1272,35 @@ def hostname(url: str) -> str:
         return ""
 
 
+# A stranger wrote what these read, and nothing limits the time that takes. So
+# none of them may look at any part of a page more than once.
+TAG = re.compile(r"<(title|meta|script)\b([^<>]*)>", re.I)
+ATTRIBUTE = re.compile(r"""(?<![\w:.-])([a-z:-]{1,40})\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""", re.I)
+ANY_TAG = re.compile(r"<[^<>]+>")
+TITLE_END = re.compile(r"</title", re.I)
+
+
+def shown(body: str) -> tuple[str, str, list[str]]:
+    """The title, the generator and the scripts that a page names."""
+    title: str | None = None
+    generator, scripts = "", []
+    for tag in TAG.finditer(body):
+        name = tag[1].lower()
+        if name == "title":
+            if title is None:
+                end = TITLE_END.search(body, tag.end())
+                title = body[tag.end():end.start()] if end else ""
+            continue
+        attrs: dict[str, str] = {}
+        for k, v in ATTRIBUTE.findall(tag[2]):
+            attrs.setdefault(k.lower(), v[1:-1] if v[0] in "\"'" else v)
+        if name == "script" and attrs.get("src"):
+            scripts.append(attrs["src"])
+        elif name == "meta" and attrs.get("name", "").lower() == "generator":
+            generator = generator or attrs.get("content", "")
+    return " ".join((title or "").split()), generator, scripts
+
+
 def har_evidence(har: Path, pages: list[str] | None = None) -> dict:
     """What the first page that answered showed, for the report (local
     only). pages are the addresses the window was at; other documents are
@@ -1306,25 +1340,22 @@ def har_evidence(har: Path, pages: list[str] | None = None) -> dict:
         except ValueError:
             body = ""
     body = body[:200000]
-    host = urllib.parse.urlsplit(doc["request"]["url"]).hostname
+    host = hostname(doc["request"]["url"])
     cookies = set()
     for e in entries:
-        if urllib.parse.urlsplit(e.get("request", {}).get("url", "")).hostname != host:
+        if hostname(e.get("request", {}).get("url", "")) != host:
             continue
         for h in e.get("response", {}).get("headers") or []:
             if h["name"].lower() == "set-cookie":
                 cookies.add(h["value"].split("=", 1)[0].strip())
-    title = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
-    gen = re.search(r"<meta[^>]+name=[\"']generator[\"'][^>]*content=[\"']([^\"']+)", body, re.I) or re.search(
-        r"<meta[^>]+content=[\"']([^\"']+)[\"'][^>]*name=[\"']generator[\"']", body, re.I)
-    scripts = re.findall(r"<script[^>]+src=[\"']([^\"']+)", body, re.I)[:8]
+    title, generator, scripts = shown(body)
     ev = {"status": resp.get("status"), "url": doc["request"]["url"], "entries": len(entries),
-          "title": " ".join(title.group(1).split())[:200] if title else "",
+          "title": title[:200],
           "server": hdrs.get("server", "")[:120], "powered_by": hdrs.get("x-powered-by", "")[:120],
-          "generator": gen.group(1)[:120] if gen else "", "cookies": sorted(cookies)[:12],
-          "scripts": [s[:160] for s in scripts]}
+          "generator": generator[:120], "cookies": sorted(cookies)[:12],
+          "scripts": [s[:160] for s in scripts[:8]]}
     if resp.get("status") == 502 and "egress" in body.lower():
-        ev["guard"] = " ".join(re.sub(r"<[^>]+>", " ", body).split())[:300]
+        ev["guard"] = " ".join(ANY_TAG.sub(" ", body).split())[:300]
     return ev
 
 

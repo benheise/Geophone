@@ -485,6 +485,31 @@ class Outcomes(unittest.TestCase):
         self.assertEqual(ev["cookies"], ["foosess"])
         self.assertEqual(ev["scripts"], ["/js/foo.js"])
 
+    def test_what_a_page_shows(self):
+        for page, want in (
+                ("<p>\u0130<TITLE lang=en>\n Foo </TITLE><title>Bar</title>", ("Foo", "", [])),
+                ("<meta content='Foo 1 \"x\"' name=Generator><meta name=generator content=Bar>", ("", 'Foo 1 "x"', [])),
+                ("<meta data-name='generator' content='x' x1name=generator><meta name='generator'content='Foo'>", ("", "Foo", [])),
+                ("<script async src = '/a.js'></script><script>src='b.js'</script><script src=c.js>", ("", "", ["/a.js", "c.js"])),
+                ("<title>Foo", ("", "", [])), ("<titlebar>Foo</titlebar>", ("", "", []))):
+            self.assertEqual(ff.shown(page), want, page)
+
+    def test_hostile_pages(self):
+        """200 KB of what makes patterns slow. A page used to hold up the
+        whole run: 20 KB of the first took half a minute."""
+        kinds = ("<meta " * 16000 + "name='generator' " * 6000, "<meta " + "content='x' " * 16000, "<title>" * 28000,
+                 "<script " * 25000, "<script " + "src=" * 48000, "<meta " + "a" * 190000, "<meta " + "a " * 95000 + "=",
+                 "<meta a" + " " * 190000, "<meta " + "a=\"b='" * 30000, "<" * 199000)
+        start = time.monotonic()
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "x.har"
+            for kind in kinds:
+                p.write_text(json.dumps({"log": {"entries": [
+                    {"_resourceType": "document", "request": {"url": "https://foo.example/"},
+                     "response": {"status": 502, "content": {"text": "egress" + kind}}}]}}))
+                ff.har_evidence(p)
+                self.assertLess(time.monotonic() - start, 10, kind[:20])
+
 
 class Searching(unittest.TestCase):
     def test_cache_budget_fallback(self):
