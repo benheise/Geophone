@@ -451,7 +451,8 @@ Only the build stages run commands, and they run on the build platform: the fina
 - **Add-ons**: exactly the ones in `addons.lock`, each downloaded from the zap-extensions releases and checked against the marketplace SHA-256. The build fails if a URL doesn't match the add-on's ID and version, or if the count is off.
 - **Netty**: the network add-on (the proxy engine) shades Netty 4.1.134.Final, which has fixable critical and high advisories in the HTTP, HTTP/2 and TLS handlers, the code that parses whatever sites send. The build removes that copy, unpacks the modules pinned in `netty.lock` (4.1.142.Final, same 4.1 line, each checked against its SHA-256) in its place, and corrects the add-on's SBOM to match. The build fails if the add-on's SBOM lists a Netty module that `netty.lock` doesn't cover. Empty `netty.lock` once a network release ships a fixed Netty; `scripts/bump-versions.sh` tells you when.
 - **SBOMs**: each add-on's CycloneDX SBOM goes to `/zap/sbom/`, so scanners see the libraries inside the add-ons.
-- **Build images** (`cgr.dev/chainguard/go`, `wolfi-base`): in CI, `ci/resolve-bases.sh` resolves each to its digest, verifies Chainguard's keyless signature on that digest (`chainguard-images/images` release workflow), and the build uses exactly those digests. The image labels `dev.geophone.build.*` record them.
+- **Build images** (`cgr.dev/chainguard/go`, `wolfi-base`): in CI, `ci/resolve-bases.sh` resolves each to its digest, verifies Chainguard's keyless signature on that digest (`chainguard-images/images` release workflow), and the build uses exactly those digests. The image labels `dev.geophone.build.*` record them. The tests in CI use the same digests.
+- **Build tools**: BuildKit (in the workflow) and the image that reads the Dockerfile syntax (first line of each Dockerfile) are pinned by digest, because they run every build step.
 - **Launcher**: Go standard library only, static, built with `-trimpath`. `go vet`, the unit tests and govulncheck run in the build; govulncheck fails it on any reachable vulnerability (override deliberately with `--build-arg GOVULNCHECK=0`).
 - **Runtime**: no base image. `wolfi-baselayout`, `ca-certificates-bundle`, `java-cacerts`, `openjdk-25-jre-headless` and its dependencies, installed from the Wolfi repository with apk, which checks every package signature against the keys in the verified `wolfi-base`. The JDK major is pinned (`JDK_MAJOR=25`, an LTS release); patch releases arrive with the weekly rebuild. Headless means no X11, font or ALSA libraries.
 
@@ -466,13 +467,16 @@ After `--apply`, rebuild, run the smoke test and re-scan before publishing.
 
 ## CI
 
-`.github/workflows/build.yml` runs on pull requests, on pushes to `main`, every Monday at 05:23 UTC, and on demand. The weekly run rebuilds from scratch (no cache), so the image picks up fixes in the Wolfi packages and build images even when nothing in the repository changed.
+`.github/workflows/build.yml` runs on pull requests, on pushes to `main`, every Monday at 05:23 UTC, and on demand. Every build starts from scratch (no cache), so the weekly run picks up fixes in the Wolfi packages and build images even when nothing in the repository changed.
 
 | Job | Pull request | `main` (push, schedule, manual) |
 |---|---|---|
-| Lint | hadolint (both Dockerfiles), shellcheck, launcher and sidecar `go vet`/tests, the field-test script's tests, the updater's tests, actionlint, zizmor (pedantic) | same |
-| Build (amd64 and arm64, native runners) | build both images, smoke tests, scan, gate; nothing pushed | fresh builds pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
+| Lint | hadolint (both Dockerfiles), shellcheck, launcher and sidecar `go vet`/tests, the tests of the scripts (field test, vulnerability gate, publishing, updater, installer), actionlint, zizmor (pedantic) | same |
+| Build (amd64 and arm64, native runners) | build both images, smoke tests, scan, gate; nothing pushed, and the job's token can't write packages | the same steps with that right: builds pushed **by digest only**, then pulled back and smoke-tested, scanned and gated as pushed |
 | Publish (environment `release`) | — | after approval: for each image, index, sign, attest; verify both, then move tags |
+| Pinned versions | — | report which pins have newer releases (`scripts/bump-versions.sh`); a failure shows, but doesn't fail the run |
+
+A newer run on `main` ends the builds of an older one. Publishing runs one at a time and is never cut short, and an older run (one that somebody re-runs, for example) can't take the tags back from a newer one.
 
 The smoke test (`ci/smoke-test.sh`) needs no internet. It starts a local target (`ci/target`) that serves HTTP and HTTPS responses built to trip passive rules, then runs the image read-only with no capabilities and checks:
 
@@ -499,23 +503,23 @@ The sidecar's unit tests include the fingerprint corpus and the database lint ([
 - that neither planted secret reaches `findings.jsonl` or ZAP, and that the secret's ZAP alert is High with redacted evidence;
 - alerts raised in ZAP with plugin ID -1; the healthcheck; no duplicates after a restart; `scan-har` on a HAR exported from ZAP.
 
-The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
+The vulnerability gate (`ci/gate.sh`) fails on any HIGH or CRITICAL finding from Trivy or Grype that has a fix, and on a report that shows the scanner never looked at the operating system's packages. Unfixed findings are reported but don't fail. To accept a finding, add it to `ci/allowlist.txt` with an expiry date and a reason; expired entries stop applying.
 
 Publishing happens only if every platform passed, and in the `release` environment: once a required reviewer is set there, a merge alone cannot publish a signed image; the run waits for that person's approval (weekly scheduled runs too). `ci/publish.sh` then:
 
-1. Creates the multi-platform index with only a `sha-<commit>` tag, and checks that it references exactly the digests that were tested and scanned.
+1. Creates the multi-platform index with only the tag `candidate` (not for use: nothing about it has been verified yet), and checks that it references exactly the digests that were tested and scanned. It stops if either platform is missing.
 2. Signs the index and each platform image with keyless cosign (the GitHub OIDC identity of this workflow on `main`).
 3. Attests each platform's SPDX SBOM (Syft) and vulnerability report (Trivy, cosign-vuln format), and adds GitHub build provenance for the index.
-4. Runs `scripts/verify-image.sh` against the digest. Only if every signature and attestation verifies does it move `latest`, `zap-<version>` and `<YYYY-MM-DD>`, and it then checks that each tag resolves to the signed digest.
+4. Runs `scripts/verify-image.sh` against the digests of both images. Only if every signature and attestation of both verifies does it move `latest`, `zap-<version>`, `<YYYY-MM-DD>` and `sha-<commit>`, and it then checks that each tag resolves to the signed digest.
 
-The sidecar goes through the same steps under `ghcr.io/benheise/geophone-sidecar`, tagged `latest`, `<YYYY-MM-DD>` and `sha-<commit>` (the same commit tag as the ZAP image it was tested with). Both images are verified before either image's tags move.
+The sidecar goes through the same steps under `ghcr.io/benheise/geophone-sidecar`, tagged `latest`, `<YYYY-MM-DD>` and `sha-<commit>` (the same commit tag as the ZAP image it was tested with). Its build provenance is checked with cosign, as on a machine without `gh`, and the ZAP image's with `gh`.
 
 Where the results go:
 
 - **Images and attestations:** GHCR. Signatures, SBOMs and vulnerability reports are attached to each image as OCI referrers, or as `sha256-…` tags on registries without the referrers API.
 - **Code scanning:** Trivy and Grype SARIF per platform, in the Security tab.
 - **Workflow artifacts** (90 days): `scan-<arch>` (and `sidecar-scan-<arch>`) holds all scan outputs, both SBOM formats (SPDX and CycloneDX) and the gate summary. `verified-attestations` holds the SBOMs and reports as extracted from the signed attestations.
-- **Run summary:** per-platform scan counts, digests and tags, plus the `scripts/bump-versions.sh` drift report.
+- **Run summary:** per-platform scan counts, digests and tags, plus the report on pinned versions.
 
 ### Verifying an image
 
@@ -536,7 +540,7 @@ This checks the keyless signature on the index and each platform, the SBOM and v
 - The sidecar's first publish creates a second private GHCR package, `geophone-sidecar`; make it public too if you want anonymous pulls.
 - Settings > Environments > `release` (created by the first run that reaches it): add yourself as a required reviewer and limit deployment branches to `main`. Until then the publish job runs unattended. The cosign identity doesn't change: it is the workflow file and ref.
 - GitHub disables scheduled workflows after 60 days without repository activity. Re-enable the workflow from the Actions tab if that happens.
-- On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR. Nothing references them; a GHCR retention policy or cleanup action can remove untagged versions.
+- On `main`, each build pushes platform images by digest before testing them. A run that fails the smoke test or gate leaves those untagged, unsigned digests in GHCR, and nothing references them. **Don't clean up by "delete untagged versions":** the platform images behind `latest`, their signatures, SBOMs and provenance are untagged versions too, and deleting them breaks every pull and every verification. A cleanup has to keep whatever a tagged index, or a referrer of it, points to.
 - Harden-Runner runs in `audit` mode. After a few runs, its insights list the endpoints the jobs reach, and you can switch to `egress-policy: block` with those as `allowed-endpoints`.
 
 ### Running the CI steps locally

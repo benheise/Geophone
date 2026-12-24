@@ -11,15 +11,15 @@
 # Chainguard signatures (ci/resolve-bases.sh), then builds from exactly those
 # digests. The runtime comes from signed Wolfi packages (see the Dockerfile).
 #
-# Main branch (push, weekly schedule, manual run): the same, from a fresh
-# no-cache build. Each platform is pushed by digest only (no tag), tested and
-# scanned as pulled from the registry. The publish job runs in the "release"
-# environment: with a required reviewer set there (Settings > Environments),
-# nothing is signed or tagged until that person approves the run. It then
-# creates the index, signs it keylessly, attests each platform's SBOM and
-# vulnerability report, adds build provenance, verifies all of it the way a
-# consumer would, and only then moves the tags: latest, zap-<version>,
-# <YYYY-MM-DD>, sha-<commit>.
+# Main branch (push, weekly schedule, manual run): the same steps, in a job
+# that may write packages. Each platform is pushed by digest only (no tag),
+# tested and scanned as pulled from the registry. The publish job runs in the
+# "release" environment: with a required reviewer set there (Settings >
+# Environments), nothing is signed or tagged until that person approves the
+# run. It then creates the index, signs it keylessly, attests each platform's
+# SBOM and vulnerability report, adds build provenance, verifies all of it for
+# both images the way a consumer would, and only then moves the tags: latest,
+# zap-<version>, <YYYY-MM-DD>, sha-<commit>.
 name: build
 
 on:
@@ -34,14 +34,19 @@ on:
 
 permissions: {}
 
+# A push to a pull request ends the run for the push before it. On main, a
+# newer run ends the builds of an older one, but never a publish under way:
+# see the groups of those jobs.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   PUBLISH: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
   HADOLINT_IMAGE: ghcr.io/hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
-  GO_IMAGE: cgr.dev/chainguard/go:latest
+  SHELLCHECK_IMAGE: koalaman/shellcheck:v0.12.0@sha256:58f379f5dc85dd049c9795f66706745f7cf9c8638f5149f4a5b87c0d42de4149
+  # What runs the Dockerfiles; the reader of their syntax is pinned in them.
+  BUILDKIT_IMAGE: moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
   ACTIONLINT_VERSION: v1.7.12
   ZIZMOR_VERSION: 1.33.1
 
@@ -61,13 +66,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+
+      # Sets GO_IMAGE for the steps below, by the digest whose signature it
+      # checked.
+      - name: Resolve and verify the Go image
+        run: ci/resolve-bases.sh >> "$GITHUB_ENV"
+
       - name: hadolint
         run: |
           docker run --rm -i "$HADOLINT_IMAGE" hadolint - < Dockerfile
           docker run --rm -i "$HADOLINT_IMAGE" hadolint - < sidecar/Dockerfile
 
       - name: shellcheck
-        run: shellcheck -S warning ci/*.sh scripts/*.sh deploy/*.sh
+        run: docker run --rm -v "$PWD:/mnt:ro" "$SHELLCHECK_IMAGE" -S warning ci/*.sh scripts/*.sh deploy/*.sh
 
       - name: Launcher, sidecar and test target vet and tests
         run: >-
@@ -79,6 +93,9 @@ jobs:
 
       - name: Vulnerability gate tests
         run: ci/test-gate.sh
+
+      - name: Publish script tests
+        run: ci/test-publish.sh
 
       - name: Updater tests
         run: ci/test-update.sh
@@ -94,12 +111,15 @@ jobs:
       - name: zizmor
         run: pipx run "zizmor==${ZIZMOR_VERSION}" --offline --persona pedantic .github/workflows
 
+  # Pull requests, and runs by hand on another branch. This runs whatever the
+  # pull request holds, Dependabot's included, so its token can't write to the
+  # registry.
   build:
     name: Build ${{ matrix.arch }}
-    needs: lint
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 75
-    strategy:
+    strategy: &platforms
       fail-fast: false
       matrix:
         include:
@@ -111,9 +131,8 @@ jobs:
             runner: ubuntu-24.04-arm
     permissions:
       contents: read # checkout
-      packages: write # push platform images by digest (main branch only)
       security-events: write # upload SARIF to code scanning
-    steps:
+    steps: &build-steps
       - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           egress-policy: audit
@@ -129,17 +148,22 @@ jobs:
           echo "sidecar=ghcr.io/${GITHUB_REPOSITORY,,}-sidecar" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=${{ env.BUILDKIT_IMAGE }}
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.6
 
+      # For the two builds, and for the smoke tests' target (GO_IMAGE).
       - name: Resolve and verify base images
         id: bases
         run: |
+          bases=$(ci/resolve-bases.sh)
+          echo "$bases" >> "$GITHUB_ENV"
           {
             echo "args<<EOF"
-            ci/resolve-bases.sh
+            echo "$bases"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -151,8 +175,8 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Main branch: fresh build (no cache read), pushed by digest only. The
-      # cache is written so pull-request builds start warm.
+      # Main branch: pushed by digest only. No build reads or writes a cache:
+      # writing one took longer than it saved.
       - name: Build and push by digest
         id: push
         if: env.PUBLISH == 'true'
@@ -168,7 +192,6 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
           outputs: type=image,name=${{ steps.name.outputs.image }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Build (pull request, not pushed)
@@ -181,7 +204,6 @@ jobs:
           provenance: false
           sbom: false
           build-args: ${{ steps.bases.outputs.args }}
-          cache-from: type=gha,scope=build-${{ matrix.arch }}
           load: true
           tags: geophone:ci
 
@@ -284,7 +306,6 @@ jobs:
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-to: type=gha,mode=max,scope=sidecar-${{ matrix.arch }}
           outputs: type=image,name=${{ steps.name.outputs.sidecar }},push-by-digest=true,name-canonical=true,push=true
 
       - name: Sidecar build (pull request, not pushed)
@@ -299,7 +320,6 @@ jobs:
           build-args: |
             ${{ steps.bases.outputs.args }}
             SIDECAR_VERSION=${{ github.sha }}
-          cache-from: type=gha,scope=sidecar-${{ matrix.arch }}
           load: true
           tags: geophone-sidecar:ci
 
@@ -377,14 +397,35 @@ jobs:
           echo "::error::Fixable HIGH/CRITICAL findings; see the job summary. Waivers go in ci/allowlist.txt."
           exit 1
 
+  # main: the same steps, with the right to push the platform images. A newer
+  # run on main ends this one's builds.
+  build-main:
+    name: Build and push
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    concurrency:
+      group: build-main-${{ matrix.arch }}
+      cancel-in-progress: true
+    strategy: *platforms
+    permissions:
+      contents: read # checkout
+      packages: write # push platform images by digest
+      security-events: write # upload SARIF to code scanning
+    steps: *build-steps
+
   publish:
     name: Sign, attest and publish
-    needs: build
+    needs: [lint, build-main]
     # Add a required reviewer to this environment so a merge alone cannot
     # publish a signed image. Keyless signing is unaffected: the certificate
     # identity is the workflow file and ref, not the environment.
     environment: release
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # One at a time, and never cut short; a newer run waits here for an older one
+    concurrency:
+      group: publish
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -417,8 +458,6 @@ jobs:
           pattern: sidecar-scan-*
           path: sidecar-scans
 
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -434,6 +473,7 @@ jobs:
         env:
           IMAGE: ${{ steps.name.outputs.image }}
           SHA: ${{ github.sha }}
+          RUN: ${{ github.run_number }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
         run: ci/publish.sh index
 
@@ -456,6 +496,7 @@ jobs:
           IMAGE: ${{ steps.name.outputs.sidecar }}
           SCANS: sidecar-scans
           SHA: ${{ github.sha }}
+          RUN: ${{ github.run_number }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
           DESCRIPTION: Detectors and vulnerability enrichment for Geophone
         run: ci/publish.sh index
@@ -474,9 +515,9 @@ jobs:
           subject-digest: ${{ steps.sidecar-index.outputs.digest }}
           push-to-registry: true
 
-      # Verifies signature, SBOMs, vulnerability reports and provenance before
-      # any public tag moves, then checks every tag resolves to the signed
-      # digest. Both images are verified before either image's tags move.
+      # Verifies signature, SBOMs, vulnerability reports and provenance of both
+      # images before any public tag of either moves, then checks that every tag
+      # resolves to the signed digest.
       - name: Verify and promote tags
         id: promote
         env:
@@ -485,11 +526,9 @@ jobs:
           SIDECAR: ${{ steps.name.outputs.sidecar }}
           SIDECAR_DIGEST: ${{ steps.sidecar-index.outputs.digest }}
           SHA: ${{ github.sha }}
+          RUN: ${{ github.run_number }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          IMAGE="$SIDECAR" VERIFIED_DIR=verified/sidecar ci/publish.sh verify "$SIDECAR_DIGEST"
-          ci/publish.sh promote "$DIGEST"
-          IMAGE="$SIDECAR" VERSION_TAG='' VERIFIED_DIR=verified/sidecar GITHUB_OUTPUT='' ci/publish.sh promote "$SIDECAR_DIGEST"
+        run: ci/publish.sh promote "$IMAGE@$DIGEST" "$SIDECAR@$SIDECAR_DIGEST"
 
       - name: Summary
         if: ${{ !cancelled() }}
@@ -523,12 +562,6 @@ jobs:
             echo "scripts/verify-image.sh $IMAGE@$DIGEST"
             echo "scripts/verify-image.sh $SIDECAR@$SIDECAR_DIGEST"
             echo '```'
-            echo
-            echo "## Pinned versions"
-            echo
-            echo '```'
-            scripts/bump-versions.sh 2>&1 || echo "version check failed (network?)"
-            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload verified attestations
@@ -539,3 +572,32 @@ jobs:
           path: verified/
           if-no-files-found: warn
           retention-days: 90
+
+  # What scripts/bump-versions.sh would change, for information. A job of its
+  # own, so that a check that failed shows in the run, and so that what it
+  # downloads is never next to the credentials of the publish job.
+  versions:
+    name: Pinned versions
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    continue-on-error: true
+    permissions:
+      contents: read # checkout
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare the pins with the newest releases
+        run: |
+          rc=0
+          scripts/bump-versions.sh > report.txt 2>&1 || rc=$?
+          cat report.txt
+          { echo "## Pinned versions"; echo; echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" != 0 ]; then echo "::warning::The check for newer versions failed; its report is incomplete."; fi
+          exit "$rc"

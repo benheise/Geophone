@@ -27,11 +27,13 @@ done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Maven Central and GitHub rate-limit CI runners now and then
+get() { curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$@"; }
 current() { sed -n "s/^ARG $1=//p" Dockerfile; }
 zap_cur=$(current ZAP_VERSION)
 
 # --- ZAP core -----------------------------------------------------------------
-curl -fsSL "$admin/ZapVersions.xml" -o "$tmp/core.xml"
+get "$admin/ZapVersions.xml" -o "$tmp/core.xml"
 read -r zap_new zap_sha < <(python3 - "$tmp/core.xml" <<'PY'
 import sys, xml.etree.ElementTree as ET
 core = ET.parse(sys.argv[1]).getroot().find("core")
@@ -44,7 +46,7 @@ printf '%-22s %-16s %s%s\n' "ZAP" "$zap_cur" "$zap_new" "$(mark "$zap_cur" "$zap
 
 # --- add-ons (index for the ZAP major.minor that will be pinned) ---------------
 series=$(cut -d. -f1-2 <<<"$zap_new")
-curl -fsSL "$admin/ZapVersions-$series.xml" -o "$tmp/addons.xml"
+get "$admin/ZapVersions-$series.xml" -o "$tmp/addons.xml"
 python3 - "$tmp/addons.xml" addons.lock > "$tmp/addons.new" <<'PY'
 import sys, xml.etree.ElementTree as ET
 root = ET.parse(sys.argv[1]).getroot()
@@ -66,10 +68,11 @@ done < addons.lock
 
 # --- Netty --------------------------------------------------------------------
 netty_cur=$(awk '/^netty/ {print $2; exit}' netty.lock)
-netty_new=$(curl -fsSL "$maven/io/netty/netty-handler/maven-metadata.xml" \
+netty_new=$(get "$maven/io/netty/netty-handler/maven-metadata.xml" \
   | sed -n 's#.*<version>\(4\.1\.[0-9]*\.Final\)</version>.*#\1#p' | sort -V | tail -1)
-net_url=$(awk '$1 == "network" {print $4}' "$tmp/addons.new")
-curl -fsSL "$net_url" -o "$tmp/network.zap"
+read -r net_sha net_url < <(awk '$1 == "network" {print $3, $4}' "$tmp/addons.new")
+get "$net_url" -o "$tmp/network.zap"
+echo "$net_sha  $tmp/network.zap" | sha256sum -c --quiet - || { echo "the network add-on does not match the marketplace's SHA-256" >&2; exit 1; }
 shaded=$(unzip -p "$tmp/network.zap" bom.json | jq -r '[.components[] | select(.group == "io.netty") | .version] | unique | join(",")')
 printf '%-22s %-16s %s%s\n' "Netty (netty.lock)" "${netty_cur:-none}" "$netty_new" "$(mark "${netty_cur:-none}" "$netty_new")"
 echo "network ${net_url##*/} shades Netty $shaded"
@@ -78,9 +81,9 @@ if [[ -n "$netty_cur" ]] && [[ "$(printf '%s\n%s\n' "$shaded" "$netty_cur" | sor
 fi
 
 # --- tool pins (report only) ----------------------------------------------------
-gh_latest() { # owner/repo -> newest vX.Y.Z tag without the v
+gh_latest() { # owner/repo [tag prefix, default v] -> newest X.Y.Z it has a tag for
   git ls-remote --tags "https://github.com/$1" 2>/dev/null \
-    | sed -n 's#.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -1
+    | sed -n "s#.*refs/tags/${2:-v}\([0-9]*\.[0-9]*\.[0-9]*\)\$#\1#p" | sort -V | tail -1
 }
 pin() { sed -n "$2" "$1" | sed -n 1p; }  # not head: SIGPIPE under pipefail
 workflow=.github/workflows/build.yml
@@ -89,10 +92,13 @@ tools=(
   "grype|$(pin ci/scan.sh 's/.*grype:v\([0-9.]*\)@.*/\1/p')|$(gh_latest anchore/grype)"
   "syft|$(pin ci/scan.sh 's/.*syft:v\([0-9.]*\)@.*/\1/p')|$(gh_latest anchore/syft)"
   "hadolint|$(pin "$workflow" 's/.*hadolint:v\([0-9.]*\)@.*/\1/p')|$(gh_latest hadolint/hadolint)"
+  "shellcheck|$(pin "$workflow" 's/.*shellcheck:v\([0-9.]*\)@.*/\1/p')|$(gh_latest koalaman/shellcheck)"
+  "BuildKit|$(pin "$workflow" 's/.*buildkit:v\([0-9.]*\)@.*/\1/p')|$(gh_latest moby/buildkit)"
+  "Dockerfile syntax|$(pin Dockerfile 's/^# syntax=.*dockerfile:\([0-9.]*\)@.*/\1/p')|$(gh_latest moby/buildkit dockerfile/)"
   "actionlint|$(pin "$workflow" 's/.*ACTIONLINT_VERSION: v\([0-9.]*\).*/\1/p')|$(gh_latest rhysd/actionlint)"
   "cosign|$(pin "$workflow" 's/.*cosign-release: v\([0-9.]*\).*/\1/p')|$(gh_latest sigstore/cosign)"
-  "zizmor|$(pin "$workflow" 's/.*ZIZMOR_VERSION: \([0-9.]*\).*/\1/p')|$(curl -fsS https://pypi.org/pypi/zizmor/json | jq -r .info.version)"
-  "govulncheck|$(current GOVULNCHECK_VERSION | tr -d v)|$(curl -fsS https://proxy.golang.org/golang.org/x/vuln/@latest | jq -r .Version | tr -d v)"
+  "zizmor|$(pin "$workflow" 's/.*ZIZMOR_VERSION: \([0-9.]*\).*/\1/p')|$(get https://pypi.org/pypi/zizmor/json | jq -r .info.version)"
+  "govulncheck|$(current GOVULNCHECK_VERSION | tr -d v)|$(get https://proxy.golang.org/golang.org/x/vuln/@latest | jq -r .Version | tr -d v)"
   # Sidecar data files (sidecar/data.lock). Updating one means a new URL and
   # SHA-256 there, then the sidecar's tests and smoke test.
   "gitleaks rules|$(pin sidecar/data.lock 's#.*gitleaks/v\([0-9.]*\)/config/.*#\1#p')|$(gh_latest gitleaks/gitleaks)"
@@ -117,8 +123,8 @@ if [[ -n "$netty_cur" && "$netty_cur" != "$netty_new" ]]; then
   while read -r mod _ _; do
     [[ "$mod" == netty* ]] || continue
     url="$maven/io/netty/$mod/$netty_new/$mod-$netty_new.jar"
-    curl -fsSL --retry 5 --retry-delay 3 "$url" -o "$tmp/$mod.jar"
-    want=$(curl -fsSL --retry 5 --retry-delay 3 "$url.sha1" | cut -c1-40)
+    get "$url" -o "$tmp/$mod.jar"
+    want=$(get "$url.sha1" | cut -c1-40)
     [[ "$(sha1sum "$tmp/$mod.jar" | cut -c1-40)" == "$want" ]] || { echo "$mod: SHA-1 mismatch against Maven Central" >&2; exit 1; }
     echo "$mod $netty_new $(sha256sum "$tmp/$mod.jar" | cut -c1-64)" >> "$tmp/netty.body"
   done < netty.lock

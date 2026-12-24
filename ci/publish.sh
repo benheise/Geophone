@@ -1,39 +1,53 @@
 #!/usr/bin/env bash
 # Publish steps for the build workflow, kept here so they can be run against
-# a test registry with the same code.
+# a test registry with the same code, and tested (ci/test-publish.sh).
 #
-#   ci/publish.sh index            create the index from $SCANS/scan-*/digest,
-#                                  tagged sha-<commit> only (a candidate)
+#   ci/publish.sh index            create the index from the tested amd64 and
+#                                  arm64 images ($SCANS/*-<arch>/digest),
+#                                  tagged "candidate" only
 #   ci/publish.sh sign DIGEST      sign the index and each platform image;
 #                                  attest each platform's SBOM and vuln report
-#   ci/publish.sh verify DIGEST    verify everything as a consumer would
-#   ci/publish.sh promote DIGEST   verify, then tag latest, zap-<version>,
-#                                  <YYYY-MM-DD> and check that every tag
-#                                  resolves to DIGEST
+#   ci/publish.sh promote REF...   verify every IMAGE@DIGEST as a consumer
+#                                  would, and only then move the tags of all
+#                                  of them: latest, <YYYY-MM-DD>, sha-<commit>
+#                                  and, for the ZAP image, zap-<version>.
+#                                  Checks that each tag resolves to its digest
 #
-# Env: IMAGE (registry/name, no tag), SHA (commit), SOURCE (repository URL),
-#      SCANS (default: scans; one directory per platform), VERIFIED_DIR
-#      (default: verified), DESCRIPTION (index annotation), VERSION_TAG
-#      (default zap-<version>; empty for none, as for the sidecar),
-#      GITHUB_OUTPUT (set by Actions; outputs are also printed).
+# Env: SHA (commit), RUN (number of the workflow run: an older run can't take
+#      the tags back from a newer one), VERIFIED_DIR (default: verified; gets
+#      the verified SBOMs and reports), GITHUB_OUTPUT (set by Actions; outputs
+#      are also printed). For index and sign also IMAGE (registry/name, no
+#      tag) and SCANS (default: scans; one directory per platform), and for
+#      index SOURCE (repository URL) and DESCRIPTION (annotation).
 # Test only: TEST_SIGNING_KEY and TEST_PUBLIC_KEY sign and verify with a key
 # pair, without the transparency log, instead of keyless signing.
 set -euo pipefail
 
-cmd=${1:?usage: publish.sh index | sign DIGEST | verify DIGEST | promote DIGEST}
-: "${IMAGE:?IMAGE is required}"
+cmd=${1:?usage: publish.sh index | sign DIGEST | promote IMAGE@DIGEST...}
+shift
 scans=${SCANS:-scans}
 root=$(cd "$(dirname "$0")/.." && pwd)
 
-out() { [[ -n "${GITHUB_OUTPUT:-}" ]] && echo "$1" >> "$GITHUB_OUTPUT"; echo "$1"; }
+out() { [[ -z "${GITHUB_OUTPUT:-}" ]] || echo "$1" >> "$GITHUB_OUTPUT"; echo "$1"; }
 die() { echo "::error::$*" >&2; exit 1; }
 digest_of() { docker buildx imagetools inspect "$1" --format '{{json .Manifest}}' | jq -r '.digest'; }
-platform_digests() { # sorted list of the scanned platform digests
-  local dir
-  for dir in "$scans"/*/; do
-    [[ -s "$dir/digest" ]] || die "$dir has no platform digest"
-    cat "$dir/digest"
-  done | sort
+run_of() { # tag; the number of the workflow run it was published by, 0 if unknown
+  local n
+  n=$(docker buildx imagetools inspect "$1" --raw 2>/dev/null | jq -r '.annotations["dev.geophone.build.run"] // 0') || n=0
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  echo "$n"
+}
+# Sets dirs and digests: the scans of the images that were tested, one for
+# each platform. Not a function that prints them: "die" would end only the
+# $( ) or <( ) it runs in, and one platform would be published as if it were all.
+tested_images() {
+  local arch dir
+  dirs=() digests=()
+  for arch in amd64 arm64; do
+    dir=$(find "$scans" -mindepth 1 -maxdepth 1 -type d -name "*-$arch")
+    [[ -s "$dir/digest" && $(<"$dir/digest") =~ ^sha256:[0-9a-f]{64}$ ]] || die "$scans has no digest of a tested $arch image"
+    dirs+=("$dir") digests+=("$(<"$dir/digest")")
+  done
 }
 
 signing=()
@@ -44,59 +58,68 @@ fi
 
 case $cmd in
   index)
-    : "${SHA:?SHA is required}" "${SOURCE:?SOURCE is required}"
-    mapfile -t digests < <(platform_digests)
-    [[ ${#digests[@]} -gt 0 ]] || die "no platform scans found in $scans"
-    short=${SHA:0:12}
+    : "${IMAGE:?IMAGE is required}" "${SHA:?SHA is required}" "${SOURCE:?SOURCE is required}"
+    tested_images
     docker buildx imagetools create \
       --annotation "index:org.opencontainers.image.source=$SOURCE" \
       --annotation "index:org.opencontainers.image.revision=$SHA" \
       --annotation "index:org.opencontainers.image.description=${DESCRIPTION:-OWASP ZAP passive-scanning proxy on Wolfi OpenJDK (LTS)}" \
-      --tag "$IMAGE:sha-$short" "${digests[@]/#/$IMAGE@}"
-    digest=$(digest_of "$IMAGE:sha-$short")
+      --annotation "index:dev.geophone.build.run=${RUN:-0}" \
+      --tag "$IMAGE:candidate" "${digests[@]/#/$IMAGE@}"
+    digest=$(digest_of "$IMAGE:candidate")
     [[ "$digest" == sha256:* ]] || die "could not read the index digest"
     # The index must reference exactly the images that were tested and scanned.
     listed=$(docker buildx imagetools inspect "$IMAGE@$digest" --raw | jq -r '.manifests[].digest' | sort)
-    [[ "$listed" == "$(printf '%s\n' "${digests[@]}")" ]] || die "index manifests differ from the scanned digests"
+    [[ "$listed" == "$(printf '%s\n' "${digests[@]}" | sort)" ]] || die "index manifests differ from the scanned digests"
     out "digest=$digest"
-    out "short=$short"
     ;;
 
   sign)
-    digest=${2:?usage: publish.sh sign DIGEST}
+    : "${IMAGE:?IMAGE is required}"
+    digest=${1:?usage: publish.sh sign DIGEST}
+    tested_images
     cosign sign --yes "${signing[@]}" --recursive "$IMAGE@$digest"
-    for dir in "$scans"/*/; do
-      platform=$(cat "$dir/digest")
-      cosign attest --yes "${signing[@]}" --type spdxjson --predicate "$dir/sbom.spdx.json" "$IMAGE@$platform"
-      cosign attest --yes "${signing[@]}" --type vuln --predicate "$dir/trivy.cosign-vuln.json" "$IMAGE@$platform"
+    for i in "${!digests[@]}"; do
+      cosign attest --yes "${signing[@]}" --type spdxjson --predicate "${dirs[i]}/sbom.spdx.json" "$IMAGE@${digests[i]}"
+      cosign attest --yes "${signing[@]}" --type vuln --predicate "${dirs[i]}/trivy.cosign-vuln.json" "$IMAGE@${digests[i]}"
     done
-    ;;
-
-  verify)
-    digest=${2:?usage: publish.sh verify DIGEST}
-    COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
-      "$root/scripts/verify-image.sh" "$IMAGE@$digest" "${VERIFIED_DIR:-verified}"
     ;;
 
   promote)
-    digest=${2:?usage: publish.sh promote DIGEST}
+    [[ $# -gt 0 ]] || die "usage: publish.sh promote IMAGE@DIGEST..."
     : "${SHA:?SHA is required}"
-    COSIGN_KEY=${TEST_PUBLIC_KEY:-} COSIGN_IGNORE_TLOG=${TEST_PUBLIC_KEY:+1} \
-      "$root/scripts/verify-image.sh" "$IMAGE@$digest" "${VERIFIED_DIR:-verified}"
     zapver=$(sed -n 's/^ARG ZAP_VERSION=//p' "$root/Dockerfile")
     [[ -n "$zapver" ]] || die "ZAP_VERSION not found in the Dockerfile"
-    tags=(latest "$(date -u +%F)")
-    vtag=${VERSION_TAG-zap-$zapver}
-    [[ -n "$vtag" ]] && tags+=("$vtag")
-    args=()
-    for t in "${tags[@]}"; do args+=(--tag "$IMAGE:$t"); done
-    docker buildx imagetools create "${args[@]}" "$IMAGE@$digest"
-    for t in "${tags[@]}" "sha-${SHA:0:12}"; do
-      got=$(digest_of "$IMAGE:$t")
-      [[ "$got" == "$digest" ]] || die "$IMAGE:$t resolves to $got, not the signed digest $digest"
-      echo "publish.sh: $IMAGE:$t -> $digest"
+    for ref in "$@"; do
+      newest=$(run_of "${ref%@*}:latest")
+      [[ "$newest" -le "${RUN:-$newest}" ]] || die "${ref%@*}:latest is from run $newest, which is newer than this one ($RUN); not going back"
+      # The sidecar is verified without the GitHub login, as on a machine that
+      # runs deploy/update.sh: cosign then checks the build provenance. So each
+      # publish tests both ways in which verify-image.sh does that.
+      dir=${VERIFIED_DIR:-verified} login=()
+      if [[ "$ref" == *-sidecar@* ]]; then dir+=/sidecar login=(-u GH_TOKEN -u GITHUB_TOKEN); fi
+      env "${login[@]}" COSIGN_KEY="${TEST_PUBLIC_KEY:-}" COSIGN_IGNORE_TLOG="${TEST_PUBLIC_KEY:+1}" \
+        "$root/scripts/verify-image.sh" "$ref" "$dir"
     done
-    out "tags=${tags[*]} sha-${SHA:0:12}"
+    # From here to the end takes seconds, so that hardly anyone sees one image
+    # of this build next to the other of the last. deploy/update.sh waits then.
+    tags=(latest "$(date -u +%F)" "sha-${SHA:0:12}")
+    for ref in "$@"; do
+      args=()
+      for t in "${tags[@]}"; do args+=(--tag "${ref%@*}:$t"); done
+      [[ "$ref" == *-sidecar@* ]] || args+=(--tag "${ref%@*}:zap-$zapver")
+      docker buildx imagetools create "${args[@]}" "$ref"
+    done
+    for ref in "$@"; do
+      check=("${tags[@]}")
+      [[ "$ref" == *-sidecar@* ]] || check+=("zap-$zapver")
+      for t in "${check[@]}"; do
+        got=$(digest_of "${ref%@*}:$t")
+        [[ "$got" == "${ref#*@}" ]] || die "${ref%@*}:$t resolves to $got, not the signed digest ${ref#*@}"
+        echo "publish.sh: ${ref%@*}:$t -> $got"
+      done
+    done
+    out "tags=${tags[*]} zap-$zapver"
     ;;
 
   *) die "unknown command $cmd" ;;
