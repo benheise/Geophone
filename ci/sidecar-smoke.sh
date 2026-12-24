@@ -159,11 +159,14 @@ done
 pcurl -o /dev/null -H 'Origin: https://evil.example' -H "Authorization: Bearer $jwt_none" "http://target:8080/sc/api/me"
 pcurl -o /dev/null "http://target:8080/sc/authorize?response_type=token&client_id=web&redirect_uri=https%3A%2F%2Fshop.example%2Fcb"
 # What a page of "target" uses, and then sends to another site
-session="s1$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')"; reset="r1$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')"
+secret() { printf '%s%s' "$1" "$(od -An -N20 -tx1 /dev/urandom | tr -d ' \n')"; }
+session=$(secret s1) reset=$(secret r1) cookie=$(secret c1)
 from_page=(-o /dev/null -H 'Origin: http://target:8080' -H 'Referer: http://target:8080/')
-pcurl "${from_page[@]}" -H "Authorization: Bearer $session" "http://target:8080/sc/api/me"
+pcurl "${from_page[@]}" -H "Authorization: Bearer $session" -H "Cookie: session=$cookie" "http://target:8080/sc/api/me"
 pcurl "${from_page[@]}" -H 'Content-Type: application/json' -d "{\"request\":{\"headers\":{\"authorization\":\"Bearer $session\"}}}" "http://tracker:8080/errors"
-pcurl "${from_page[@]}" --data-urlencode "dl=http://target:8080/reset?lang=en&token=$reset" --data-urlencode 'user[password]=correct-horse-9' "http://tracker:8080/collect"
+pcurl "${from_page[@]}" --data-urlencode "dl=http://target:8080/reset?lang=en&token=$reset" "http://tracker:8080/collect"
+pcurl "${from_page[@]}" -G --data-urlencode "d=$(printf '[{"id":"%s"}]' "$cookie" | base64 -w0)" "http://tracker:8080/pixel"
+pcurl "${from_page[@]}" -G --data-urlencode 'e={"user":{"password":"correct&hor\"se-9"}}' "http://tracker:8080/event"
 pcurl --cacert "$tmp/ca.crt" -o /dev/null "https://target:8443/sc/" || true
 pcurl --cacert "$tmp/ca.crt" -o /dev/null "https://target:8446/" 2>/dev/null || true   # expired: the guard refuses it
 
@@ -177,7 +180,8 @@ want=(
   "Cloud Storage Referenced" "Internal Hostname Referenced" "Endpoints Referenced in JavaScript"
   "Favicon Hash" "JWT Accepts No Signature (alg none)" "Internal Address in F5 BIG-IP Cookie"
   "CORS Reflects a Cross-Site Origin With Credentials" "OAuth Implicit Flow"
-  "Access Token Sent to Another Site" "Page Address With a Credential Sent to Another Site" "Password Sent to Another Site"
+  "Access Token Sent to Another Site" "Session Cookie Sent to Another Site"
+  "Page Address With a Credential Sent to Another Site" "Password Sent to Another Site"
   "Site Certificate Expires Within 7 Days" "Site Certificate Failed Verification"
   "Known Exploited Vulnerability (CISA KEV)"
 )
@@ -201,7 +205,8 @@ check "secret finding is High with an HMAC fingerprint" bash -c 'jq -e ".risk ==
 check "planted token never written to findings.jsonl" bash -c '! grep -qF "$1" "$2"' _ "$token" "$tmp/findings.jsonl"
 check "planted .env password never written to findings.jsonl" bash -c '! grep -qF "$1" "$2"' _ "$password" "$tmp/findings.jsonl"
 check "the leaks are about requests to the other site" bash -c '[[ $(jq -r "select(.detector == \"leaks\") | .host + \" \" + .data.page" "$1" | sort -u) == "http://tracker:8080 target" ]]' _ "$tmp/findings.jsonl"
-check "nor are the page's token, the one in its address and the password" bash -c '! grep -qF -e "$1" -e "$2" -e correct-horse "$3"' _ "$session" "$reset" "$tmp/findings.jsonl"
+check "nor are the page's token and cookie, the token in its address and the password, not even escaped or in base64" \
+  python3 "$root/ci/reveals.py" "$tmp/findings.jsonl" "$session" "$cookie" "$reset" correct 'se-9' "$token" "$password"
 check "no Technology finding without a message ID" bash -c '! jq -e "select(.message_id == null or .message_id == 0)" "$1" >/dev/null' _ "$tmp/findings.jsonl"
 
 # --- in ZAP -------------------------------------------------------------------

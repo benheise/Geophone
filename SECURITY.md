@@ -62,9 +62,10 @@ applying, so every waiver is revisited.
   findings, never captured traffic. The session cookies and tokens by which
   it recognises a leak (`leaks`) are kept in memory only. Of a secret it
   stores the first four and the last two characters (less of a short one),
-  the length, and an HMAC fingerprint keyed by `/data/hmac.key`. A secret it
-  finds in a message is also taken out of the URL and text of every finding
-  about that message, and so are the values of parameters named like a
+  the length, and an HMAC fingerprint keyed by `/data/hmac.key` (`leaks`
+  doesn't tell even that of a password). A secret it finds in a message is
+  also taken out of the URL and text of every finding about that message, and
+  so are the values of parameters and of fields in JSON that are named like a
   credential, and user names and passwords in URLs. Findings keep the rest
   of the URL, query string included: a credential that no rule knows, in the
   path or in a parameter with an ordinary name, is in them as it is in ZAP's

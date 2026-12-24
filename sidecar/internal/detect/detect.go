@@ -221,6 +221,7 @@ func (m *Message) IsText() bool {
 // ZAP session.
 type Finding struct {
 	Detector    string         `json:"detector"`
+	Source      string         `json:"-"` // the site whose limits it counts towards; "": that of Host
 	Name        string         `json:"name"`
 	Risk        Risk           `json:"risk"`
 	Confidence  Confidence     `json:"confidence"`

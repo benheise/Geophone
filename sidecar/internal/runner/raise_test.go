@@ -129,6 +129,57 @@ func TestLimitsSurviveARestart(t *testing.T) {
 	}
 }
 
+// What a page sends to another site counts for the page's site: it can't use
+// up what is recorded for the other one, nor hide what other pages send there.
+// To which host of that site it goes makes no difference.
+func TestLimitsOfAPage(t *testing.T) {
+	dir := t.TempDir()
+	s := NewSink(dir, "", 60, nil)
+	s.setLimits(10)
+	if err := s.SetSession("x"); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	emit := func(detector, source, host, key string) (recorded bool) {
+		before, _, _, _ := s.Stats()
+		f := detect.Finding{Detector: detector, Source: source, Host: "https://" + host + ":443", Name: "N", Key: key}
+		seen := s.Seen(f)
+		s.Emit(f)
+		after, _, _, _ := s.Stats()
+		if seen && after > before {
+			t.Errorf("%+v is recorded, but was seen", f)
+		}
+		return after > before
+	}
+	for i := range 300 {
+		emit("leaks", "hostile.example", fmt.Sprintf("t%d.tracker.example", i), fmt.Sprint(i))
+	}
+	if n, _, _, _ := s.Stats(); n != 11 {
+		t.Errorf("%d findings of the hostile page are recorded", n)
+	}
+	if !emit("leaks", "shop.test", "t1.tracker.example", "a") || !emit("leaks", "tracker.example", "t1.tracker.example", "b") || !emit("refs", "", "t1.tracker.example", "c") {
+		t.Error("a finding of another page, or about the tracker itself, is left out")
+	}
+	if emit("leaks", "shop.test", "t2.tracker.example", "a") {
+		t.Error("the same for another host of the tracker is recorded again")
+	}
+	if !emit("leaks", "shop.test", "other.example", "a") {
+		t.Error("the same for another tracker is left out")
+	}
+	// It counts towards the limit for the page's site and its subdomains, with
+	// what is found about that itself.
+	s.perDomainMax = 15 // 11 are recorded
+	n := 0
+	for i := range 10 {
+		if emit("refs", "", "www.hostile.example", fmt.Sprint(i)) {
+			n++
+		}
+	}
+	if b := findings(dir); n != 5 || strings.Count(b, `"Finding Limit Reached"`) != 2 {
+		t.Errorf("%d more of the hostile site are recorded", n)
+	}
+}
+
 // An address has no domain; each is a site of its own.
 func TestDomainOf(t *testing.T) {
 	for host, want := range map[string]string{

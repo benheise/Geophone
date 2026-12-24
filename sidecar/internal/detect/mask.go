@@ -32,18 +32,18 @@ const spare = 64
 var credentialRe = regexp.MustCompile(`^(?i:` +
 	`_*(?:(?:access|refresh|id|auth|oauth|bearer|session|api|csrf|xsrf|csrfmiddleware|authenticity|requestverification|reset|login` +
 	`|(?:reset[_.-]?)?password(?:[_.-]?reset)?|confirm(?:ation)?|activat(?:e|ion)|invit(?:e|ation)|verif(?:y|ication)|unlock|remember|magic(?:[_.-]?link)?|sso)[_.-]?)?token|jwt|bearer` +
-	`|[\w.-]*(?:password|passwd|secret|signature)|pass|pwd|passphrase|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
-	`|auth(?:orization)?|credentials?|code_verifier|otp|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
+	`|[\w.-]*(?:password|passwd|passphrase|passcode|pwd|secret|signature)|pass|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
+	`|auth(?:orization)?|credentials?|code_verifier|oob_?code|otp|token_hash|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
 
 // isCredential reports whether a parameter carries a credential by its name:
 // token, but also token[] and user[password].
 func isCredential(name string) bool {
-	return len(name) <= 100 && slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), credentialRe.MatchString)
+	return len(name) <= maxParamName && slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), credentialRe.MatchString)
 }
 
 // Mask replaces credentials in texts: the secrets it was made from, and what
-// URL parameters carry that is one by the parameter's name. A nil Mask knows
-// no secrets.
+// URL parameters and fields in JSON have that is one by their name. A nil Mask
+// knows no secrets.
 type Mask struct {
 	secrets []string        // as plain leaves them, in order; the first is ""
 	shorter []int           // the longest other secret that each begins with
@@ -119,6 +119,7 @@ func (k *Mask) clean(s string, limit int, isURL bool) string {
 	if d.at != nil {
 		d.named(isURL, cut, func(p span) { hide = append(hide, d.raw(p)) })
 	}
+	d.fieldsNamed(func(p span) { hide = append(hide, d.raw(p)) })
 	if k != nil {
 		d = d.plain(cut)
 		k.find(d.text, cut, func(p span) { hide = append(hide, d.raw(p)) })
@@ -255,19 +256,86 @@ func (d decoded) named(isURL, cut bool, found func(span)) {
 	}
 }
 
+// stringInJSON matches what stands between the name of a field in JSON and its
+// value, up to the quote before that and the backslashes before the quote,
+// which it has if the JSON itself is in a string. In a form, a "+" is a space.
+var stringInJSON = regexp.MustCompile(`^:[\s+]{0,9}(?:\[[\s+]{0,9})?(\\*)["']`)
+
+// fieldsNamed calls found with the places of the strings in JSON that are
+// credentials by the name of the field.
+func (d decoded) fieldsNamed(found func(span)) {
+	for at := 0; at < len(d.text); at++ {
+		i := strings.IndexByte(d.text[at:], ':')
+		if i < 0 {
+			return
+		}
+		at += i
+		before := strings.TrimRight(d.text[max(0, at-maxParamName):at], " +\t\r\n")
+		name := strings.TrimRight(before, `"'`)
+		if name == before {
+			continue
+		}
+		name = strings.TrimRight(name, `\`)
+		if !isCredential(name[strings.LastIndexFunc(name, func(c rune) bool { return !isAlnum(c) && !strings.ContainsRune("_.-[]", c) })+1:]) {
+			continue
+		}
+		if m := stringInJSON.FindStringSubmatchIndex(d.text[at:]); m != nil {
+			from := at + m[1]
+			if at = d.endOfString(from, len(d.text), m[3]-m[2]); at > from {
+				found(span{from, at})
+			}
+		}
+	}
+}
+
+// endOfString returns where a string ends that begins at from: before to, the
+// end of the line, or where the text was cut, at the latest. Its quotes have
+// some backslashes before them. Those in it have more or are escaped in
+// another way, and those of what it is in have fewer.
+func (d decoded) endOfString(from, to, slashes int) int {
+	quote, width, n := d.text[from-1], d.width(from-1), 0
+	for i := from; i < to; i++ {
+		switch c := d.text[i]; {
+		case c == '\\':
+			n++
+			continue
+		case c == quote && d.width(i) <= width && (n < slashes || (n-slashes)%(2*slashes+2) == 0):
+			return i - min(n, slashes)
+		case c == '\n' && d.width(i) <= width, c == cutMark[0] && strings.HasPrefix(d.text[i:], cutMark) && !d.isPercent(i):
+			return i
+		}
+		n = 0
+	}
+	return to
+}
+
+// endsURL are characters that a URL ends before.
+const endsURL = " \t\r\n\"'`<>" + cutMark
+
 // urlEnd returns where a URL ends that begins at from: before a space or a
 // quote, unless that is percent-encoded and so part of the URL.
 func (d decoded) urlEnd(from int) int {
+	return d.until(endsURL, from, func(i int) bool { return !d.isPercent(i) })
+}
+
+// until returns where the first one of some characters stands from a place on
+// that is one of those meant, or the length of the text.
+func (d decoded) until(chars string, from int, meant func(i int) bool) int {
 	for {
-		i := strings.IndexAny(d.text[from:], " \t\r\n\"'`<>"+cutMark)
+		i := strings.IndexAny(d.text[from:], chars)
 		if i < 0 {
 			return len(d.text)
 		}
-		if from += i; d.at == nil || d.original[d.at[from]] != '%' {
+		if from += i; meant(from) {
 			return from
 		}
 		from++
 	}
+}
+
+// isPercent reports whether a character is percent-encoded in the original.
+func (d decoded) isPercent(i int) bool {
+	return d.at != nil && d.original[d.at[i]] == '%'
 }
 
 // users calls found with the places of user names and passwords in a URL that
@@ -348,7 +416,13 @@ func maybeHost(name string) bool {
 
 // byName calls found with the places of the values in a URL that are
 // credentials by the name of the parameter.
-func byName(u string, found func(span)) {
+func byName(u string, found func(span)) { byNames(u, isCredential, found) }
+
+// maxParamName is how long the name of such a parameter is at most.
+const maxParamName = 100
+
+// byNames is byName for other parameters.
+func byNames(u string, is func(name string) bool, found func(span)) {
 	var codes []span
 	callback := false
 	path := true // up to the first "?" or "#"
@@ -362,9 +436,10 @@ func byName(u string, found func(span)) {
 			end = at + i
 		}
 		for from := at; 0 < from && from < end; {
-			name, value, ok := strings.Cut(u[from:end], "=")
+			// Not all of it, because each "?" can be followed by many more
+			name, _, ok := strings.Cut(u[from:min(end, from+maxParamName+1)], "=")
 			place := span{from + len(name) + 1, end}
-			if ok && value != "" && value != "{var}" && isCredential(name) {
+			if ok && place.from < end && u[place.from:end] != "{var}" && is(name) {
 				found(place)
 				break
 			}
@@ -442,7 +517,7 @@ func (d decoded) plain(cut bool) decoded {
 		n--
 		b[n], at[n], ends[n] = d.text[i], d.at[i], d.at[i+1]
 	}
-	return decoded{text: string(b[n:]), at: at[n:], ends: ends[n:]}
+	return decoded{text: string(b[n:]), original: d.original, at: at[n:], ends: ends[n:]}
 }
 
 // decode resolves percent-encoding and the escapes of JavaScript and HTML,

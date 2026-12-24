@@ -221,6 +221,16 @@ func TestMaskByName(t *testing.T) {
 		"https://a.b." + strings.Repeat("c", 64) + "…":                       "https://[redacted]…",
 		"/x?token[]=abc&user[password]=x&user%5Bpassword%5D=y":               "/x?token[]=[redacted]&user[password]=[redacted]&user%5Bpassword%5D=[redacted]",
 		"/x?Authorization=Basic%20abc&user[name]=z&new_password=1":           "/x?Authorization=[redacted]&user[name]=z&new_password=[redacted]",
+		// Fields in JSON, also in an address, and in JSON that is a string.
+		`{"a":"b","access_token":"c:\"d\\","sid" : "","n":1}`:                 `{"a":"b","access_token":"[redacted]","sid" : "","n":1}`,
+		`{'token': ['a', 1], "page_token": "2", "sid":3, "otp": ""}`:          `{'token': ['[redacted]', 1], "page_token": "2", "sid":3, "otp": ""}`,
+		`/x?d={"password":+"a"}&e=%7B%22user%5Bpwd%5D%22%3A%22b%5C%22c%22%7D`: `/x?d={"password":+"[redacted]"}&e=%7B%22user%5Bpwd%5D%22%3A%22[redacted]%22%7D`,
+		`{"a":"{\"api_key\":\"b\\\"c\",\"d\":\"{\\\"jwt\\\":\\\"e\\\"}\"}"}`:  `{"a":"{\"api_key\":\"[redacted]\",\"d\":\"{\\\"jwt\\\":\\\"[redacted]\\\"}\"}"}`,
+		`{"token":"a%22b\u0022c%0Ad","e":1}`:                                  `{"token":"[redacted]","e":1}`,
+		"/x?d=%7B%22jwt%22%3A%22a%2522b%255C%2522c%22%2C%22e%22%3A1%7D&f=%22": "/x?d=%7B%22jwt%22%3A%22[redacted]%22%2C%22e%22%3A1%7D&f=%22",
+		`"{\"token\":\"a" "b" <a href="/x?d=%22token%22:%22c">"d"`:            `"{\"token\":\"[redacted]" "b" <a href="/x?d=%22token%22:%22[redacted]">"d"`,
+		"{&quot;secret&quot;:&quot;a&amp;b&quot;,&quot;c&quot;:1}":            "{&quot;secret&quot;:&quot;[redacted]&quot;,&quot;c&quot;:1}",
+		"\"token\":\"a… \"b\":\"c\" \"token\":\"d\n\"e\":\"f\" \"token\":\"g": "\"token\":\"[redacted]… \"b\":\"c\" \"token\":\"[redacted]\n\"e\":\"f\" \"token\":\"[redacted]",
 	} {
 		if got := none.clean(in, 1000, false); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
@@ -325,6 +335,8 @@ func TestMaskHostileTexts(t *testing.T) {
 		"percent":          strings.Repeat("%25", 300<<10),
 		"half an escape":   strings.Repeat("%2", 300<<10),
 		"semicolons":       strings.Repeat("&;", 300<<10),
+		"fields in JSON":   strings.Repeat(`"token":"`, 100<<10),
+		"with more quotes": strings.Repeat(`\"token\":\\\"`, 100<<10),
 		"the key, cut":     strings.Repeat(long[:90]+cutMark, 3000),
 		"the key, encoded": url.QueryEscape(long),
 	}
