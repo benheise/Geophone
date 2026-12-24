@@ -107,11 +107,75 @@ func TestFullQueueKeepsTheGravest(t *testing.T) {
 	q.close()
 	q = open(t, p)
 	defer q.close()
-	if q.len() != queueLen || len(q.waiting[0]) != 0 || len(q.waiting[1]) != queueLen-2 || len(q.waiting[3]) != 2 {
-		t.Errorf("%d waiting, by risk: %d %d %d %d", q.len(), len(q.waiting[0]), len(q.waiting[1]), len(q.waiting[2]), len(q.waiting[3]))
+	var n [4]int
+	for i, r := range q.ranks {
+		n[i] = len(r.waiting)
 	}
-	if last := q.waiting[1][queueLen-3].Key; last != fmt.Sprintf("low%d", queueLen-3) {
+	if n != [4]int{0, queueLen - 2, 0, 2} {
+		t.Fatalf("waiting, by risk: %v", n)
+	}
+	if last := q.ranks[1].waiting[queueLen-3].key; last != fmt.Sprintf("low%d", queueLen-3) {
 		t.Errorf("the newest of risk 1 is %s", last)
+	}
+}
+
+// Pages choose how long an alert is. What waits must fit in the container's
+// memory, and the file must not grow without end, nor be written anew for
+// each alert.
+func TestQueueIsLimitedInBytes(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "alerts-x.jsonl")
+	q := open(t, p)
+	big := func(key string, risk int) queued {
+		a := alertFor(key, risk)
+		a.Alert.OtherInfo = strings.Repeat("<a&b>", 20<<10)
+		return a
+	}
+	dropped := 0
+	for i := range 1000 {
+		n, err := q.add(big(fmt.Sprint(i), i%2))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dropped += n
+	}
+	n, live := q.from(0)
+	if n+dropped != 1000 || live > queueBytes || live < queueBytes-200<<10 {
+		t.Errorf("%d waiting with %d bytes, %d left out", n, live, dropped)
+	}
+	put(t, q, alertFor("small", 3), 0)
+	put(t, q, big("grave", 3), 1)
+	put(t, q, big("not graver", 0), 1)
+	file, err := os.Stat(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anew := 0
+	for range 100 {
+		a, _ := q.next()
+		if err := q.done(a.Key); err != nil {
+			t.Fatal(err)
+		}
+		now, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(file, now) {
+			anew++
+		}
+		file = now
+	}
+	if anew > 3 {
+		t.Errorf("while 100 alerts were taken out, the file was written anew %d times", anew)
+	}
+	if n := size(t, p); n > 2*queueBytes+slack+200<<10 {
+		t.Errorf("the file has %d MiB", n>>20)
+	}
+	want, _ := q.from(0)
+	q.close()
+	q = open(t, p)
+	defer q.close()
+	if n, _ := q.from(0); n != want {
+		t.Errorf("%d waiting after a restart, %d before", n, want)
 	}
 }
 
@@ -130,8 +194,8 @@ func TestQueueFileIsCompacted(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := size(t, p); n > 33<<20 || n != q.size {
-		t.Errorf("the file has %d bytes, the queue counts %d", n, q.size)
+	if n := size(t, p); n > slack+2<<20 || n != q.file.size {
+		t.Errorf("the file has %d bytes, the queue counts %d", n, q.file.size)
 	}
 	put(t, q, alertFor("after", 0), 0)
 	if got := drain(t, open(t, p)); got != "stays after" {

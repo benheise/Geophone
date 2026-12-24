@@ -49,6 +49,7 @@ type fakeZAP struct {
 	added   []addedAlert   // alerts raised through the API
 	refuse  map[string]int // alert name or path -> HTTP status to answer with
 	hold    chan struct{}  // if set, an alert is answered when it is closed
+	before  func()         // if set, is called once, before an alert is added
 	asked   map[string]int // requests by path, and "har:ID"
 	clock   time.Time
 }
@@ -198,6 +199,10 @@ func (z *fakeZAP) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
 			io.WriteString(w, `{"code":"illegal_parameter","message":"Provided parameter has illegal or unrecognized value"}`)
 			return
+		}
+		if z.before != nil {
+			z.before()
+			z.before = nil
 		}
 		id, _ := strconv.Atoi(r.PostForm.Get("messageId"))
 		if _, ok := z.msgs[id]; !ok {

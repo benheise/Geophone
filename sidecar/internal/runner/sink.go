@@ -55,6 +55,7 @@ type Sink struct {
 	mu        sync.Mutex
 	session   string
 	open      bool // a session was set
+	era       int  // counts the histories ZAP has had (Era)
 	seen      map[findingKey]bool
 	perHost   map[group]int // site and detector -> findings this session
 	perDomain map[group]int // registrable domain -> findings this session
@@ -69,15 +70,21 @@ type Sink struct {
 	perHostMax   int
 	perDomainMax int
 	seenMax      int
-	seenFile     *os.File
-	out          *os.File
-	outSize      int64
+	seenFile     *lineFile
+	out          *lineFile
 	queue        *alertQueue
 	wake         chan struct{} // the queue has something, or is another one
 	dropped      int
 	raised       int
 	recorded     int
 	trouble      repeated // writing to the data directory
+
+	// The message that an alert was last raised on. Only RaiseLoop uses it.
+	last struct {
+		id     int
+		at     int64
+		looked time.Time
+	}
 }
 
 const (
@@ -162,6 +169,7 @@ func (s *Sink) setSession(session string) error {
 	}
 	s.closeSession()
 	s.session, s.open = session, true
+	s.era++
 	s.clear()
 	defer s.signal()
 	if s.dir == "" {
@@ -169,16 +177,13 @@ func (s *Sink) setSession(session string) error {
 	}
 	seen, alerts := s.sessionFiles(session)
 	var errs []error
-	if f, err := os.Open(seen); err == nil {
-		sc := bufio.NewScanner(f)
+	f, err := openLines(seen)
+	if err == nil {
+		sc := bufio.NewScanner(f.f)
 		for sc.Scan() {
 			s.recall(sc.Text())
 		}
-		errs = append(errs, sc.Err())
-		f.Close()
-	}
-	f, err := os.OpenFile(seen, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err == nil {
+		err = sc.Err()
 		s.seenFile = f
 		now := time.Now()
 		os.Chtimes(seen, now, now)
@@ -206,7 +211,7 @@ func (s *Sink) Forget() error {
 
 func (s *Sink) closeSession() {
 	if s.seenFile != nil {
-		s.seenFile.Close()
+		s.seenFile.close()
 		s.seenFile = nil
 	}
 	s.queue.close()
@@ -239,38 +244,36 @@ func (s *Sink) prune() {
 	}
 }
 
-// remember writes a finding to the session's seen file, and recall reads one
-// back: its key and the two groups it counts towards. Files of earlier
-// versions hold only the key.
+// remember writes a finding to the session's seen file: its key and, on a
+// line of their own, the two groups it counts towards. Earlier versions, to
+// which the updater can go back, write and read lines with a key only.
 func (s *Sink) remember(k findingKey, host, domain group) error {
 	if s.seenFile == nil {
 		return nil
 	}
-	_, err := fmt.Fprintf(s.seenFile, "%x %x %x\n", k, host, domain)
-	return err
+	return s.seenFile.write(fmt.Appendf(nil, "%x\n%x %x\n", k, host, domain))
 }
 
+// recall reads a line of that file.
 func (s *Sink) recall(line string) {
 	var k findingKey
-	var g [2]group
-	f := strings.Fields(line)
-	if len(f) == 0 || len(f[0]) != 2*len(k) {
-		return
+	var host, domain group
+	h, d, groups := strings.Cut(line, " ")
+	switch {
+	case !groups && unhex(k[:], line):
+		s.seen[k] = true
+	case groups && unhex(host[:], h) && unhex(domain[:], d):
+		s.perHost[host]++
+		s.perDomain[domain]++
 	}
-	if _, err := hex.Decode(k[:], []byte(f[0])); err != nil {
-		return
+}
+
+func unhex(to []byte, s string) bool {
+	if len(s) != 2*len(to) {
+		return false
 	}
-	s.seen[k] = true
-	if len(f) != 3 || len(f[1]) != 2*len(g[0]) || len(f[2]) != 2*len(g[1]) {
-		return
-	}
-	for i := range g {
-		if _, err := hex.Decode(g[i][:], []byte(f[i+1])); err != nil {
-			return
-		}
-	}
-	s.perHost[g[0]]++
-	s.perDomain[g[1]]++
+	_, err := hex.Decode(to, []byte(s))
+	return err == nil
 }
 
 // signal wakes RaiseLoop.
@@ -285,22 +288,13 @@ func (s *Sink) openOut() error {
 	if s.out != nil || s.dir == "" {
 		return nil
 	}
-	p := filepath.Join(s.dir, "findings.jsonl")
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		f.Close()
-		return err
-	}
-	s.out, s.outSize = f, st.Size()
-	return nil
+	var err error
+	s.out, err = openLines(filepath.Join(s.dir, "findings.jsonl"))
+	return err
 }
 
 func (s *Sink) rotate() {
-	s.out.Close()
+	s.out.close()
 	s.out = nil
 	p := filepath.Join(s.dir, "findings.jsonl")
 	for i := findingsKeep - 1; i >= 1; i-- {
@@ -322,9 +316,8 @@ func (s *Sink) write(rec Record) error {
 	if err != nil {
 		return err
 	}
-	n, err := s.out.Write(append(b, '\n'))
-	s.outSize += int64(n)
-	if s.outSize > findingsMax {
+	err = s.out.write(append(b, '\n'))
+	if s.out.size > findingsMax {
 		s.rotate()
 	}
 	return err
@@ -338,15 +331,22 @@ func (s *Sink) Seen(f detect.Finding) bool {
 	return s.seen[dedupeKey(f)]
 }
 
-// EmitIn is Emit for a finding made in the given session. One that comes
-// after ZAP has gone on to another is dropped: its message ID means something
-// else there.
-func (s *Sink) EmitIn(session string, f detect.Finding) {
+// Era identifies the history that findings are recorded for. It changes when
+// ZAP goes to another session, or starts one anew.
+func (s *Sink) Era() int {
 	s.mu.Lock()
-	same := session == s.session
-	s.mu.Unlock()
-	if same {
-		s.Emit(f)
+	defer s.mu.Unlock()
+	return s.era
+}
+
+// EmitIn is Emit for a finding made in the given era. One that comes after it
+// is dropped: its message ID means something else now.
+func (s *Sink) EmitIn(era int, f detect.Finding) {
+	f.Scrub(nil)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if era == s.era {
+		s.record(f)
 	}
 }
 
@@ -354,9 +354,13 @@ func (s *Sink) EmitIn(session string, f detect.Finding) {
 // domain and per session.
 func (s *Sink) Emit(f detect.Finding) {
 	f.Scrub(nil) // findings that did not come through Set.Inspect (origins, enrichment)
-	k := dedupeKey(f)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.record(f)
+}
+
+func (s *Sink) record(f detect.Finding) {
+	k := dedupeKey(f)
 	if s.seen[k] {
 		return
 	}
@@ -364,7 +368,7 @@ func (s *Sink) Emit(f detect.Finding) {
 	host, dom := groupOf(f.Host, f.Detector), groupOf(domain)
 	limit := func(key, what string, n int, setting string) {
 		log.Printf("findings: %s reached %d %s in this session; further ones are counted, not recorded", detect.CleanText(f.Host), n, what)
-		f = detect.Finding{Detector: f.Detector, MessageID: f.MessageID, URL: f.URL, Host: f.Host, Key: key, Risk: detect.Info, Confidence: detect.ConfHigh,
+		f = detect.Finding{Detector: f.Detector, MessageID: f.MessageID, MessageTime: f.MessageTime, URL: f.URL, Host: f.Host, Key: key, Risk: detect.Info, Confidence: detect.ConfHigh,
 			Name:        "Finding Limit Reached",
 			Description: fmt.Sprintf("%d %s were recorded in this session, the limit%s. Further ones are not recorded or raised until the session rotates. A site that produces this many distinct findings may be doing so deliberately.", n, what, setting)}
 		k = dedupeKey(f)
@@ -391,6 +395,7 @@ func (s *Sink) Emit(f detect.Finding) {
 	s.seen[k] = true
 
 	// In this order a crash in between can repeat a finding, but not lose it.
+	// One that can't be written is found again after a restart.
 	var errs []error
 	rec := Record{Time: time.Now().UTC(), Session: s.session, Detector: f.Detector, Name: f.Name, Risk: f.Risk.String(), Confidence: int(f.Confidence),
 		MessageID: f.MessageID, URL: f.URL, Host: f.Host, Param: f.Param, Evidence: f.Evidence, OtherInfo: f.OtherInfo, CWE: f.CWE, Data: f.Data}
@@ -401,12 +406,18 @@ func (s *Sink) Emit(f detect.Finding) {
 		s.recorded++
 	}
 	if s.api != nil && f.MessageID > 0 {
-		n, err := s.queue.add(queued{Key: hex.EncodeToString(k[:]), Alert: s.alertText(f)})
+		a := queued{Key: hex.EncodeToString(k[:]), Alert: s.alertText(f)}
+		if !f.MessageTime.IsZero() {
+			a.At = f.MessageTime.UnixMilli()
+		}
+		n, err := s.queue.add(a)
 		s.dropped += n
 		errs = append(errs, err)
 		s.signal()
 	}
-	errs = append(errs, s.remember(k, host, dom))
+	if errors.Join(errs...) == nil {
+		errs = append(errs, s.remember(k, host, dom))
+	}
 	s.report(errs...)
 }
 
@@ -442,46 +453,87 @@ func (s *Sink) alertText(f detect.Finding) zapapi.NewAlert {
 
 var errOtherSession = errors.New("ZAP is on another session")
 
-// raise adds an alert in ZAP, if ZAP is on the alert's session: message IDs
-// start at 1 in each, so in another it would land on an unrelated message.
-func (s *Sink) raise(ctx context.Context, session string, a zapapi.NewAlert) error {
+// check makes sure that the message an alert is about is the one that ZAP has
+// under its ID. Message IDs start at 1 in each session and, with
+// ZAP_SESSION=none, whenever ZAP starts; in another history, the alert would
+// land on an unrelated message.
+func (s *Sink) check(ctx context.Context, session string, a queued) error {
+	// ZAP reads the whole message for this, so for the next alerts about it
+	// the session is enough: ZAP takes longer than ten seconds to start.
+	id := a.Alert.MessageID
+	known := a.At == 0 || id == s.last.id && a.At == s.last.at && time.Since(s.last.looked) < 10*time.Second
+	for again := false; ; again = true {
+		if !known {
+			at, err := s.api.MessageTime(ctx, id)
+			if err == nil && at.UnixMilli() == a.At {
+				s.last.id, s.last.at, s.last.looked = id, a.At, time.Now()
+				return nil
+			}
+			if err != nil && !errors.Is(err, zapapi.ErrNotExist) {
+				return err
+			}
+		}
+		loc, err := s.api.SessionLocation(ctx)
+		switch {
+		case err != nil:
+			return err
+		case loc != session:
+			return errOtherSession
+		case known:
+			return nil
+		case again:
+			return zapapi.ErrNotExist
+		}
+		// When ZAP changes sessions, its messages are those of the new one a
+		// moment before it says so.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(raiseRetry / 5):
+		}
+	}
+}
+
+// raise adds an alert in ZAP.
+func (s *Sink) raise(ctx context.Context, session string, a queued) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	loc, err := s.api.SessionLocation(ctx)
-	if err != nil {
-		return err
-	}
-	if loc != session {
-		return errOtherSession
-	}
 	// ZAP may have acted on a request that is cut off, and would get the same
 	// alert once more after a restart. So when the sidecar stops, this
 	// request has five seconds more.
 	add, stop := context.WithCancel(context.WithoutCancel(ctx))
 	defer stop()
 	defer context.AfterFunc(ctx, func() { time.AfterFunc(5*time.Second, stop) })()
-	_, err = s.api.AddAlert(add, a)
-	return err
+	for range 2 {
+		if err := s.check(ctx, session, a); err != nil {
+			return err
+		}
+		if _, err := s.api.AddAlert(add, a.Alert); !errors.Is(err, zapapi.ErrNotExist) {
+			return err
+		}
+		s.last.id = 0 // it was there a moment ago: did ZAP change sessions?
+	}
+	return zapapi.ErrNotExist
 }
 
-// next returns the alert to raise next, and the session it belongs to.
-func (s *Sink) next() (string, queued, bool) {
+// next returns the alert to raise next, and the era and session it is from.
+func (s *Sink) next() (era int, session string, a queued, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, ok := s.queue.next()
-	return s.session, a, ok
+	a, ok = s.queue.next()
+	return s.era, s.session, a, ok
 }
 
 // finish takes an alert out of the queue. If ZAP has gone to another session
 // since, it stays in that session's file and is raised once more when ZAP is
 // back on it; ZAP lists equal alerts once.
-func (s *Sink) finish(session, key string, raised bool) {
+func (s *Sink) finish(era int, key string, raised bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if raised {
 		s.raised++
 	}
-	if session == s.session {
+	if era == s.era {
 		s.report(s.queue.done(key))
 	}
 }
@@ -502,7 +554,7 @@ func (s *Sink) RaiseLoop(ctx context.Context) {
 	var trouble repeated
 	failed, refused := 0, 0
 	for {
-		session, a, ok := s.next()
+		era, session, a, ok := s.next()
 		if !ok {
 			select {
 			case <-ctx.Done():
@@ -511,11 +563,11 @@ func (s *Sink) RaiseLoop(ctx context.Context) {
 			}
 			continue
 		}
-		err := s.raise(ctx, session, a.Alert)
+		err := s.raise(ctx, session, a)
 		if err != nil && ctx.Err() != nil {
 			return
 		}
-		if err != nil && !errors.Is(err, zapapi.ErrNotExist) { // that message was deleted in ZAP
+		if err != nil && !errors.Is(err, zapapi.ErrNotExist) { // the message is gone
 			failed++
 			if zapapi.Answered(err) {
 				refused++
@@ -534,7 +586,7 @@ func (s *Sink) RaiseLoop(ctx context.Context) {
 			log.Printf("raising %q on message %d: %v; given up", a.Alert.Name, a.Alert.MessageID, err)
 		}
 		failed, refused = 0, 0
-		s.finish(session, a.Key, err == nil)
+		s.finish(era, a.Key, err == nil)
 		select {
 		case <-ctx.Done():
 			return
@@ -549,7 +601,7 @@ func (s *Sink) Close() {
 	defer s.mu.Unlock()
 	s.closeSession()
 	if s.out != nil {
-		s.out.Close()
+		s.out.close()
 		s.out = nil
 	}
 }

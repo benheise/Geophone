@@ -7,17 +7,23 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 
 	"github.com/benheise/geophone/sidecar/internal/detect"
 	"github.com/benheise/geophone/sidecar/internal/zapapi"
 )
 
-// queueLen is how many findings can wait to be raised in ZAP.
-const queueLen = 5000
+// How many findings can wait to be raised in ZAP, and how many bytes they can
+// take together. A page chooses how long much of an alert is.
+const (
+	queueLen   = 5000
+	queueBytes = 16 << 20
+)
 
 // queued is a finding waiting to be raised as an alert.
 type queued struct {
 	Key   string          `json:"key"`
+	At    int64           `json:"at"` // the time of its message (Unix milliseconds)
 	Alert zapapi.NewAlert `json:"alert"`
 }
 
@@ -26,10 +32,22 @@ type queued struct {
 // neither a restart nor a look at another session loses any of them. Each
 // line of the file adds an alert or, with "done", takes one out.
 type alertQueue struct {
-	path    string // "": in memory only
-	file    *os.File
-	size    int64
-	waiting [detect.High + 1][]queued // by risk, oldest first
+	path    string
+	file    *lineFile             // nil: in memory only
+	ranks   [detect.High + 1]rank // by risk
+	compact int64                 // the size from which the file is written anew
+}
+
+// rank holds the alerts of one risk, oldest first, and the bytes they take.
+type rank struct {
+	waiting []waiter
+	bytes   int
+}
+
+// waiter is an alert in the queue, as its line in the file.
+type waiter struct {
+	key  string
+	line []byte
 }
 
 // openQueue reads the queue kept at path. The queue can be used also when it
@@ -39,180 +57,203 @@ func openQueue(path string) (*alertQueue, error) {
 	if path == "" {
 		return q, nil
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	file, err := openLines(path)
 	if err != nil {
 		return q, err
 	}
-	var all []queued
-	done := map[string]bool{}
-	r := bufio.NewReader(f)
-	whole := true
-	for {
-		b, err := r.ReadBytes('\n')
-		q.size += int64(len(b))
-		if len(b) > 0 {
-			var l struct {
-				queued
-				Done string `json:"done"`
-			}
-			whole = b[len(b)-1] == '\n'
-			// A line cut off by a crash is not JSON and is left out.
-			if json.Unmarshal(b, &l) == nil {
-				if l.Done != "" {
-					done[l.Done] = true
-				} else if l.Key != "" {
-					all = append(all, l.queued)
-				}
+	for r := bufio.NewReader(file.f); ; {
+		line, err := r.ReadBytes('\n')
+		// A line cut off by a crash is not JSON and is left out.
+		var l struct {
+			queued
+			Done string `json:"done"`
+		}
+		if err == nil && json.Unmarshal(line, &l) == nil {
+			if l.Done != "" {
+				q.take(l.Done)
+			} else if l.Key != "" {
+				q.put(l.Alert.Risk, waiter{l.Key, line})
 			}
 		}
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			f.Close()
+			file.close()
 			return q, err
 		}
 	}
-	for _, a := range all {
-		if !done[a.Key] && q.len() < queueLen {
-			q.push(a)
-		}
-	}
-	q.file = f
-	if !whole {
-		if err := q.write([]byte("\n")); err != nil {
-			return q, err
-		}
-	}
+	q.file = file
 	return q, q.trim()
 }
 
-func (q *alertQueue) len() int {
-	n := 0
-	for _, w := range q.waiting {
-		n += len(w)
+func (q *alertQueue) len() int { n, _ := q.from(0); return n }
+
+// from returns how many alerts of a risk or a graver one are waiting, and
+// their bytes.
+func (q *alertQueue) from(risk int) (n, bytes int) {
+	for _, r := range q.ranks[risk:] {
+		n += len(r.waiting)
+		bytes += r.bytes
 	}
-	return n
+	return n, bytes
 }
 
-func (q *alertQueue) push(a queued) {
-	r := max(int(detect.Info), min(a.Alert.Risk, int(detect.High)))
-	q.waiting[r] = append(q.waiting[r], a)
+// put adds an alert. When the queue is full, the newest of the least grave
+// ones make room for it, and are returned; if there are none less grave, it
+// stays out.
+func (q *alertQueue) put(risk int, a waiter) (out []waiter, ok bool) {
+	risk = max(int(detect.Info), min(risk, int(detect.High)))
+	fits := func(n, bytes int) bool { return n < queueLen && bytes+len(a.line) <= queueBytes }
+	if !fits(q.from(risk)) {
+		return nil, false
+	}
+	for i := 0; !fits(q.from(0)); {
+		r := &q.ranks[i]
+		last := len(r.waiting) - 1
+		if last < 0 {
+			i++
+			continue
+		}
+		out = append(out, r.waiting[last])
+		r.bytes -= len(r.waiting[last].line)
+		r.waiting[last] = waiter{}
+		r.waiting = r.waiting[:last]
+	}
+	r := &q.ranks[risk]
+	r.waiting = append(r.waiting, a)
+	r.bytes += len(a.line)
+	return out, true
+}
+
+// take removes an alert, and reports whether it was there.
+func (q *alertQueue) take(key string) bool {
+	for i := len(q.ranks) - 1; i >= 0; i-- { // most often it is the next one
+		r := &q.ranks[i]
+		at := slices.IndexFunc(r.waiting, func(w waiter) bool { return w.key == key })
+		if at < 0 {
+			continue
+		}
+		r.bytes -= len(r.waiting[at].line)
+		copy(r.waiting[1:at+1], r.waiting[:at])
+		r.waiting[0] = waiter{}
+		r.waiting = r.waiting[1:]
+		return true
+	}
+	return false
 }
 
 func (q *alertQueue) write(b []byte) error {
 	if q.file == nil {
 		return nil
 	}
-	n, err := q.file.Write(b)
-	q.size += int64(n)
-	return err
+	return q.file.write(b)
 }
 
-func (q *alertQueue) line(v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return q.write(append(b, '\n'))
+// line returns v as a line of the file.
+func line(v any) ([]byte, error) {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // it makes six bytes of each &
+	err := enc.Encode(v)
+	return b.Bytes(), err
+}
+
+func doneLine(key string) []byte {
+	b, _ := line(map[string]string{"done": key})
+	return b
 }
 
 // add queues an alert. When the queue is full, the newest of the least grave
-// alerts makes room for a graver one; add returns how many were left out.
+// alerts make room for a graver one; add returns how many were left out.
 func (q *alertQueue) add(a queued) (dropped int, err error) {
-	if q.len() >= queueLen {
-		for r := range q.waiting {
-			w := q.waiting[r]
-			if len(w) == 0 {
-				continue
-			}
-			if r >= a.Alert.Risk {
-				return 1, nil
-			}
-			q.waiting[r] = w[:len(w)-1]
-			dropped, err = 1, q.line(map[string]string{"done": w[len(w)-1].Key})
-			break
-		}
+	b, err := line(a)
+	if err != nil {
+		return 1, err
 	}
-	q.push(a)
-	return dropped, errors.Join(err, q.line(a))
+	out, ok := q.put(a.Alert.Risk, waiter{a.Key, b})
+	if !ok {
+		return 1, nil
+	}
+	for _, o := range out {
+		err = errors.Join(err, q.write(doneLine(o.key)))
+	}
+	return len(out), errors.Join(err, q.write(b), q.trim())
 }
 
 // next returns the alert to raise next. It stays in the queue until done.
-func (q *alertQueue) next() (queued, bool) {
-	for r := len(q.waiting) - 1; r >= 0; r-- {
-		if len(q.waiting[r]) > 0 {
-			return q.waiting[r][0], true
+func (q *alertQueue) next() (a queued, ok bool) {
+	for i := len(q.ranks) - 1; i >= 0; i-- {
+		if w := q.ranks[i].waiting; len(w) > 0 {
+			err := json.Unmarshal(w[0].line, &a)
+			return a, err == nil
 		}
 	}
-	return queued{}, false
+	return a, false
 }
 
 // done takes an alert out of the queue.
 func (q *alertQueue) done(key string) error {
-	for r, w := range q.waiting {
-		for i := range w {
-			if w[i].Key != key {
-				continue
-			}
-			if i == 0 {
-				w[0] = queued{}
-				q.waiting[r] = w[1:]
-			} else {
-				q.waiting[r] = append(w[:i], w[i+1:]...)
-			}
-			if err := q.line(map[string]string{"done": key}); err != nil {
-				return err
-			}
-			return q.trim()
-		}
+	if !q.take(key) {
+		return nil
 	}
-	return nil
+	return errors.Join(q.write(doneLine(key)), q.trim())
 }
 
+// slack is how much of the file can be lines that say nothing any more.
+const slack = 4 << 20
+
 // trim writes the file anew without the alerts that are done: when none is
-// waiting, which is most of the time, or when it has grown large.
+// waiting, which is most of the time, or when they take up most of it.
 func (q *alertQueue) trim() error {
-	if q.file == nil || q.size == 0 {
+	if q.file == nil || q.file.size == 0 {
 		return nil
 	}
-	if q.len() == 0 {
-		q.size = 0
-		return q.file.Truncate(0)
-	}
-	if q.size < 32<<20 {
-		return nil
-	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	for _, w := range q.waiting {
-		for _, a := range w {
-			if err := enc.Encode(a); err != nil {
-				return err
-			}
+	n, live := q.from(0)
+	if n == 0 {
+		if err := q.file.f.Truncate(0); err != nil {
+			return err
 		}
+		q.file.size, q.file.torn = 0, false
+		return nil
 	}
-	if int64(b.Len()) > q.size/2 {
-		return nil // little to gain
+	if q.file.size < max(q.compact, 2*int64(live)+slack) {
+		return nil
 	}
-	if err := os.WriteFile(q.path+".tmp", b.Bytes(), 0o600); err != nil {
+	q.compact = q.file.size + slack // when this fails
+	tmp := q.path + ".tmp"
+	err := q.writeTo(tmp)
+	if err == nil {
+		err = os.Rename(tmp, q.path)
+	}
+	if err != nil {
+		os.Remove(tmp) // it may have filled the disk
 		return err
 	}
-	if err := os.Rename(q.path+".tmp", q.path); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(q.path, os.O_WRONLY|os.O_APPEND, 0o600)
+	q.compact = 0
+	q.file.close()
+	q.file, err = openLines(q.path)
+	return err
+}
+
+// writeTo writes the alerts that are waiting to a file.
+func (q *alertQueue) writeTo(p string) error {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
-	q.file.Close()
-	q.file, q.size = f, int64(b.Len())
-	return nil
+	b := bufio.NewWriterSize(f, 64<<10)
+	for _, r := range q.ranks {
+		for _, w := range r.waiting {
+			b.Write(w.line) // Flush returns the error
+		}
+	}
+	return errors.Join(b.Flush(), f.Close())
 }
 
 func (q *alertQueue) close() {
 	if q.file != nil {
-		q.file.Close()
+		q.file.close()
 		q.file = nil
 	}
 }

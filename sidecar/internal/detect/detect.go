@@ -182,6 +182,7 @@ type Finding struct {
 	Risk        Risk           `json:"risk"`
 	Confidence  Confidence     `json:"confidence"`
 	MessageID   int            `json:"message_id"`
+	MessageTime time.Time      `json:"message_time"` // it tells the message from one of another history
 	URL         string         `json:"url"`
 	Host        string         `json:"host"`
 	Key         string         `json:"key"`
@@ -207,7 +208,7 @@ type Detector interface {
 
 // Base fills the fields every finding about m shares.
 func Base(detector string, m *Message, key string) Finding {
-	return Finding{Detector: detector, MessageID: m.ID, URL: m.URL.String(), Host: m.Host(), Key: key, Confidence: ConfMedium}
+	return Finding{Detector: detector, MessageID: m.ID, MessageTime: m.Time, URL: m.URL.String(), Host: m.Host(), Key: key, Confidence: ConfMedium}
 }
 
 // Scrub prepares a finding for storage: it takes the user name and password

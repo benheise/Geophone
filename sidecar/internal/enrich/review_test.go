@@ -133,6 +133,10 @@ func TestDamagedFeedIsDownloadedAgain(t *testing.T) {
 	if e = f.enricher(t, dir, false); e.Refresh(context.Background()) != nil || !e.Complete() {
 		t.Error("the new copies were not cached")
 	}
+	os.Remove(filepath.Join(dir, "epss.csv.gz"))
+	if e = f.enricher(t, dir, false); e.Refresh(context.Background()) == nil || !e.Ready() || e.Complete() {
+		t.Errorf("with one feed: ready %v, complete %v", e.Ready(), e.Complete())
+	}
 }
 
 // The NVD gives its results in pages.

@@ -3,10 +3,14 @@ package detect
 import (
 	"fmt"
 	"math/rand"
+	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
+	"weak"
 )
 
 // A secret is found in whatever way a page, a script or a URL writes it, and
@@ -227,4 +231,29 @@ func TestMaskHostileTexts(t *testing.T) {
 		}
 	}
 	t.Logf("%d findings in %s", 3*len(texts), time.Since(start).Round(time.Millisecond))
+}
+
+// A finding that waits, for its lookup or to be raised, must not keep the
+// page it is from in memory.
+func TestFindingsDoNotKeepThePage(t *testing.T) {
+	page := func() (weak.Pointer[byte], Finding) {
+		m := &Message{URL: &url.URL{Scheme: "https", Host: "a.example", Path: "/"}, Status: 200, MIME: "text/html",
+			RespHeader: http.Header{"Content-Type": {"text/html"}}, RespBody: []byte("version 1.2.3" + strings.Repeat("x", 1<<20))}
+		f := Base("d", m, "k")
+		text := m.Text()
+		f.Evidence = text[8:13]
+		f.Data = map[string]any{"version": text[8:13], "list": []string{text[:3]}}
+		f.Scrub(m.Mask())
+		return weak.Make(unsafe.StringData(text)), f
+	}
+	p, f := page()
+	for range 10 {
+		runtime.GC()
+	}
+	if p.Value() != nil {
+		t.Error("the page is still in memory")
+	}
+	if f.Evidence != "1.2.3" || f.Data["version"] != "1.2.3" {
+		t.Errorf("%+v", f)
+	}
 }

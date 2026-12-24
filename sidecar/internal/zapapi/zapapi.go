@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -272,25 +273,47 @@ func (c *Client) LastVisibleID(ctx context.Context) (int, error) {
 
 const messageHAR = "/OTHER/core/other/messageHar/"
 
-// Exists reports whether ZAP has a message with this ID, without reading the
-// message. For ZAP it is one indexed lookup.
+// Exists reports whether ZAP has a message with this ID.
 func (c *Client) Exists(ctx context.Context, id int) (bool, error) {
+	_, err := c.beginning(ctx, id)
+	if errors.Is(err, ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+var startedRe = regexp.MustCompile(`"startedDateTime"\s*:\s*"([^"]*)"`)
+
+// MessageTime returns when a message was sent, which with its ID identifies
+// it.
+func (c *Client) MessageTime(ctx context.Context, id int) (time.Time, error) {
+	b, err := c.beginning(ctx, id)
+	if err != nil {
+		return time.Time{}, err
+	}
+	m := startedRe.FindSubmatch(b)
+	if m == nil {
+		return time.Time{}, &APIError{Path: messageHAR, Code: "no_time", Message: "the answer doesn't begin with the message's time"}
+	}
+	return har.ParseTime(string(m[1])), nil
+}
+
+// beginning returns the first kilobyte of a message as MessageHAR has it. For
+// ZAP it is one indexed lookup.
+func (c *Client) beginning(ctx context.Context, id int) ([]byte, error) {
 	resp, err := c.send(ctx, http.MethodGet, messageHAR, url.Values{"id": {strconv.Itoa(id)}})
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 512))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<10))
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	switch err := answer(messageHAR, resp.StatusCode, b); {
-	case errors.Is(err, ErrNotExist):
-		return false, nil
-	case err != nil:
-		return false, err
-	}
-	return true, nil
+	// The connection can be used again only when the answer is read to its
+	// end, which for most messages takes less than a new one.
+	io.CopyN(io.Discard, resp.Body, 256<<10)
+	return b, answer(messageHAR, resp.StatusCode, b)
 }
 
 // MessageHAR fetches one message as a HAR entry.

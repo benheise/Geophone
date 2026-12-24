@@ -90,7 +90,9 @@ func (k *Mask) clean(s string, limit int, isURL bool) string {
 	if cut && len(s) <= limit {
 		return s + cutMark
 	}
-	return Truncate(s, limit)
+	// A copy, because a part of a page keeps the whole page in memory, and
+	// findings can wait for a long time.
+	return strings.Clone(Truncate(s, limit))
 }
 
 func replace(s string, hide []span) string {

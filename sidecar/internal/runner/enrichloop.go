@@ -2,7 +2,9 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"log"
+	"os"
 	"path/filepath"
 	"sync"
 	"time"
@@ -15,18 +17,76 @@ import (
 // downloaded once a day). After a failure the wait is feedRetry, and twice as
 // long each time after that. For feedGrace after the start, versions and
 // ZAP's alerts wait for both feeds: what is rated without them is rated too
-// low.
+// low. A lookup that failed is made again when the version is seen after
+// lookupRetry.
 var (
-	feedEvery = 6 * time.Hour
-	feedRetry = time.Minute
-	feedGrace = 30 * time.Minute
+	feedEvery   = 6 * time.Hour
+	feedRetry   = time.Minute
+	feedGrace   = 30 * time.Minute
+	lookupRetry = 10 * time.Minute
 )
 
 // lookup is a technology finding whose version is to be looked up.
 type lookup struct {
-	session string
-	f       detect.Finding
+	era int // the history that it is from (Sink.Era)
+	f   detect.Finding
 }
+
+// The versions that are still to be looked up when the sidecar stops are kept
+// for its next start: they can be half an hour's.
+type savedLookups struct {
+	Session  string           `json:"session"`
+	Findings []detect.Finding `json:"findings"`
+}
+
+func (r *Runner) saveLookups() {
+	left := savedLookups{Session: r.st.Session}
+	era := r.sink.Era()
+	for _, l := range append(r.unfinished, r.waitingLookups()...) {
+		if l.era == era {
+			left.Findings = append(left.Findings, l.f)
+		}
+	}
+	if len(left.Findings) == 0 || r.c.DataDir == "" {
+		return
+	}
+	b, err := json.Marshal(left)
+	if err == nil {
+		err = os.WriteFile(r.lookupsFile(), b, 0o600)
+	}
+	if err != nil {
+		log.Printf("enrichment: %d versions that wait for a lookup can't be kept: %v", len(left.Findings), err)
+	}
+}
+
+func (r *Runner) waitingLookups() (list []lookup) {
+	for len(r.enrichQ) > 0 {
+		list = append(list, <-r.enrichQ)
+	}
+	return list
+}
+
+// loadLookups takes up what saveLookups has left, once ZAP is known to have
+// the same history still.
+func (r *Runner) loadLookups() {
+	if r.set.Enrich == nil || r.c.DataDir == "" {
+		return
+	}
+	b, err := os.ReadFile(r.lookupsFile())
+	if err != nil {
+		return
+	}
+	os.Remove(r.lookupsFile())
+	var left savedLookups
+	if json.Unmarshal(b, &left) != nil || left.Session != r.st.Session || r.st.LastID == 0 {
+		return
+	}
+	for _, f := range left.Findings {
+		r.lookUp(f)
+	}
+}
+
+func (r *Runner) lookupsFile() string { return filepath.Join(r.c.DataDir, "lookups.json") }
 
 // feedsSettled reports whether findings can be rated: with both feeds, or
 // with what there is.
@@ -41,9 +101,13 @@ func (r *Runner) emit(f detect.Finding) {
 	if f.Detector != "tech" || r.set.Enrich == nil {
 		return
 	}
-	if v, _ := f.Data["version"].(string); v == "" {
-		return
+	if v, _ := f.Data["version"].(string); v != "" {
+		r.lookUp(f)
 	}
+}
+
+// lookUp queues a technology finding for enrichment.
+func (r *Runner) lookUp(f detect.Finding) {
 	ok, over := r.gate.admit(f.Host, f.Key)
 	if over {
 		log.Printf("enrichment: %s showed more than %d component versions; no more are looked up for it for now", detect.CleanText(f.Host), enrichPerHost)
@@ -52,7 +116,7 @@ func (r *Runner) emit(f detect.Finding) {
 		return
 	}
 	select {
-	case r.enrichQ <- lookup{r.st.Session, f}:
+	case r.enrichQ <- lookup{r.sink.Era(), f}:
 	default:
 		r.gate.retry(f.Host, f.Key, 0)
 	}
@@ -100,16 +164,18 @@ func (r *Runner) enrichLoop(ctx context.Context) {
 			}
 		case l := <-queue:
 			cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-			err := r.set.Enrich.Component(cctx, l.f, func(f detect.Finding) { r.sink.EmitIn(l.session, f) })
+			err := r.set.Enrich.Component(cctx, l.f, func(f detect.Finding) { r.sink.EmitIn(l.era, f) })
 			cancel()
 			switch {
-			case err == nil, enrich.IsOffline(err), ctx.Err() != nil:
+			case ctx.Err() != nil:
+				r.unfinished = append(r.unfinished, l)
+			case err == nil, enrich.IsOffline(err):
 			case enrich.IsLimited(err):
 				limited.log("enrichment: lookup limit reached: the versions come from pages, so at most %d answers an hour are fetched; the rest are looked up when they are seen again", enrich.LookupsPerHour)
-				r.gate.retry(l.f.Host, l.f.Key, 10*time.Minute)
+				r.gate.retry(l.f.Host, l.f.Key, lookupRetry)
 			default:
 				trouble.log("enrichment: %s", oneLine(err))
-				r.gate.retry(l.f.Host, l.f.Key, 10*time.Minute)
+				r.gate.retry(l.f.Host, l.f.Key, lookupRetry)
 			}
 		}
 	}

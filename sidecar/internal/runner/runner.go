@@ -189,6 +189,7 @@ func inspect(ctx context.Context, d detect.Detector, m *detect.Message, emit det
 
 type hostMsg struct {
 	id  int
+	at  time.Time
 	url string
 }
 
@@ -211,6 +212,7 @@ type Runner struct {
 	checked      bool               // the history was checked since ZAP last failed to answer
 	lastCheck    time.Time          // and when
 	unreadable   int                // failed tries at the next message
+	readable     int                // a later one that ZAP could give (skippable)
 	look, list   pacer              // for messages after a gap (laterMessage)
 	alerts       pacer              // for ZAP's alerts
 	hosts        map[string]hostMsg // scheme://host:port -> newest message
@@ -225,6 +227,7 @@ type Runner struct {
 	started    time.Time
 	gate       *enrichGate
 	enrichQ    chan lookup
+	unfinished []lookup // cut off when the sidecar stopped
 	feedsTried atomic.Bool
 }
 
@@ -275,6 +278,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	others.Go(func() { r.enrichLoop(ctx) })
 	defer func() {
 		others.Wait() // they use the sink
+		r.saveLookups()
 		r.saveState()
 		r.sink.Close()
 	}()
@@ -343,6 +347,7 @@ func (r *Runner) tick(ctx context.Context) error {
 			r.look.now()
 			r.list.now()
 			r.alerts.now()
+			r.loadLookups()
 		}
 		r.checked, r.lastCheck = true, time.Now()
 	}
@@ -394,20 +399,20 @@ func (r *Runner) pollOrigins(ctx context.Context) error {
 		r.st.OriginsInode = inode(fi)
 		r.origins, r.originsRd = f, bufio.NewReaderSize(f, 64<<10)
 	}
-	r.readOrigins(ctx)
-	// Rotated? Finish the old file, then open the new one next time.
-	if fi, err := os.Stat(p); err == nil {
-		if cur, _ := r.origins.Stat(); cur != nil && !os.SameFile(fi, cur) {
-			r.readOrigins(ctx)
-			r.origins.Close()
-			r.origins, r.st.OriginsInode, r.st.OriginsOff = nil, 0, 0
-		}
+	// A log that has another name by now is complete: this reads the rest of
+	// it, and the next poll the new one.
+	fi, err := os.Stat(p)
+	cur, _ := r.origins.Stat()
+	r.readOrigins()
+	if err == nil && cur != nil && !os.SameFile(fi, cur) {
+		r.origins.Close()
+		r.origins, r.st.OriginsInode, r.st.OriginsOff = nil, 0, 0
 	}
 	r.flushOrigins(ctx)
 	return nil
 }
 
-func (r *Runner) readOrigins(ctx context.Context) {
+func (r *Runner) readOrigins() {
 	for {
 		line, err := r.originsRd.ReadBytes('\n')
 		if err != nil {
@@ -437,7 +442,10 @@ func (r *Runner) flushOrigins(ctx context.Context) {
 		switch {
 		case ok:
 			for _, d := range r.set.Origin {
-				d.InspectOrigin(ctx, &p.o, h.id, h.url, r.sink.Emit)
+				d.InspectOrigin(ctx, &p.o, h.id, h.url, func(f detect.Finding) {
+					f.MessageTime = h.at
+					r.sink.Emit(f)
+				})
 			}
 		case time.Since(p.since) < 10*time.Minute:
 			keep = append(keep, p)

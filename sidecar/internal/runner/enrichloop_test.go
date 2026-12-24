@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -251,4 +252,140 @@ func TestSecretsInURLsAreNotStored(t *testing.T) {
 			t.Errorf("%s holds the secret", filepath.Base(p))
 		}
 	}
+}
+
+// online returns the detector jquery with an enricher that gets its data from
+// sources.
+func online(data string, e enrich.Endpoints) *Set {
+	return &Set{Message: []detect.Detector{jquery{}}, Enrich: enrich.New(enrich.Config{Dir: filepath.Join(data, "cache"), Online: true, NVDKey: "k", Endpoints: e})}
+}
+
+// What a version was found to be in one history is found in the next as well.
+func TestVersionsAreRatedInEachHistory(t *testing.T) {
+	z := newFakeZAP(t)
+	z.newSession("")
+	data := t.TempDir()
+	endpoints, up := sources(t)
+	up.Store(true)
+	set := online(data, endpoints)
+	start(t, testConfig(z, data), set)
+	eventually(t, "the feeds", set.Enrich.Complete)
+	page := func(host string) { z.message(1, "https://"+host+"/", "text/html", "x") }
+	page("shop.example")
+	eventually(t, "3 findings", func() bool { return len(z.raised()) == 3 })
+	for i, next := range []string{"", "/s/w1"} { // a new history under the same name, and another session
+		z.restart(t, func() {
+			z.newSession(next)
+			page("shop.example")
+		})
+		eventually(t, "the same in a new history", func() bool { return len(z.raised()) == 3*(i+2) })
+	}
+}
+
+// Versions that wait for the feeds when the sidecar stops are looked up when
+// it is back, unless ZAP has a new history then.
+func TestWaitingVersionsSurviveARestart(t *testing.T) {
+	setTo(t, &feedRetry, 5*time.Millisecond)
+	for _, same := range []bool{true, false} {
+		z := newFakeZAP(t)
+		z.message(1, "https://shop.example/", "text/html", "x")
+		data := t.TempDir()
+		endpoints, up := sources(t)
+		stop := start(t, testConfig(z, data), online(data, endpoints))
+		eventually(t, "the detection", func() bool { return len(records(t, data)) == 1 })
+		eventually(t, "the position", func() bool { return savedState(t, data).LastID == 1 })
+		stop()
+		if !same {
+			z.newSession("/s/w52")
+			z.message(1, "https://other.example/", "text/html", "x")
+		}
+		up.Store(true)
+		want := 3 // the version, its rating, KEV
+		stop = start(t, testConfig(z, data), online(data, endpoints))
+		if !same {
+			want = 4
+		}
+		eventually(t, "the ratings", func() bool { return len(records(t, data)) == want })
+		z.polls(t, 5)
+		stop()
+		for _, r := range records(t, data)[1:] {
+			if other := r.Host == "https://other.example:443"; other == same {
+				t.Errorf("same history: %v; %s about %s", same, r.Name, r.Host)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(data, "lookups.json")); !os.IsNotExist(err) {
+			t.Errorf("lookups.json: %v", err)
+		}
+	}
+}
+
+// A lookup that failed, or found the queue full, is made when the version is
+// seen again, and with newer feeds all are.
+func TestLookupsAreMadeAgain(t *testing.T) {
+	setTo(t, &lookupRetry, 0)
+	var asked atomic.Int32
+	nvd := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer nvd.Close()
+	data := t.TempDir()
+	endpoints, up := sources(t)
+	endpoints.NVD = nvd.URL
+	r := New(testConfig(newFakeZAP(t), data), online(data, endpoints))
+	defer r.sink.Close()
+	see := func() {
+		m := &detect.Message{ID: 1, URL: &url.URL{Scheme: "https", Host: "a.example"}}
+		r.set.Message[0].Inspect(t.Context(), m, r.emit)
+	}
+	see()
+	see()
+	if n := len(r.enrichQ); n != 1 {
+		t.Fatalf("queued %d times", n)
+	}
+	<-r.enrichQ
+	q := r.enrichQ
+	r.gate.reset()
+	r.enrichQ = make(chan lookup) // full
+	see()
+	r.enrichQ = q
+	see()
+	if n := len(r.enrichQ); n != 1 {
+		t.Fatalf("after the queue was full: queued %d times", n)
+	}
+
+	r.gate.admit("rated before", "x")
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { r.enrichLoop(ctx); close(done) }()
+	defer func() { cancel(); <-done }()
+	up.Store(true)
+	eventually(t, "versions to be rated with the new feeds", func() bool { ok, _ := r.gate.admit("rated before", "x"); return ok })
+	eventually(t, "a lookup", func() bool { see(); return asked.Load() > 0 })
+	for i := range int32(3) {
+		eventually(t, "another one after it failed", func() bool { see(); return asked.Load() > i+1 })
+	}
+}
+
+// A lookup that is cut off when the sidecar stops is not lost.
+func TestLookupCutOffAtAStop(t *testing.T) {
+	asked := make(chan bool, 1)
+	nvd := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		asked <- true
+		<-r.Context().Done()
+	}))
+	defer nvd.Close()
+	z := newFakeZAP(t)
+	z.message(1, "https://shop.example/", "text/html", "x")
+	data := t.TempDir()
+	endpoints, up := sources(t)
+	up.Store(true)
+	hangs := endpoints
+	hangs.NVD = nvd.URL
+	stop := start(t, testConfig(z, data), online(data, hangs))
+	<-asked
+	eventually(t, "the position", func() bool { return savedState(t, data).LastID == 1 })
+	stop()
+	start(t, testConfig(z, data), online(data, endpoints))
+	eventually(t, "the rating", func() bool { return strings.Contains(findings(data), "Vulnerable Component: jQuery") })
 }

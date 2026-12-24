@@ -122,12 +122,18 @@ func (r *Runner) openSession(loc string) {
 		}
 	}
 	r.opened, r.checked = true, false
-	r.hosts = map[string]hostMsg{}
-	r.unreadable = 0
-	r.gate.reset()
+	r.newHistory()
 	if err := r.sink.SetSession(loc); err != nil {
 		log.Printf("WARNING: what was found in this session can't be kept in %s: %s", r.c.DataDir, oneLine(err))
 	}
+}
+
+// newHistory forgets what refers to messages of another history, and that
+// versions were looked up in it.
+func (r *Runner) newHistory() {
+	r.hosts = map[string]hostMsg{}
+	r.unreadable, r.readable = 0, 0
+	r.gate.reset()
 }
 
 // checkHistory makes sure that the position is one in the history ZAP has.
@@ -177,6 +183,7 @@ func (r *Runner) checkHistory(ctx context.Context) error {
 	}
 	log.Printf("ZAP has a new history in the same session; starting over in it")
 	*p = position{Session: p.Session}
+	r.newHistory()
 	if err := r.sink.Forget(); err != nil {
 		log.Printf("WARNING: what was found in this session can't be kept in %s: %s", r.c.DataDir, oneLine(err))
 	}
@@ -231,14 +238,43 @@ func (r *Runner) laterMessage(ctx context.Context, id int) (int, error) {
 	return 0, nil
 }
 
-// readableAfter reports whether ZAP can give one of the next messages.
-func (r *Runner) readableAfter(ctx context.Context, id int) bool {
-	for _, d := range ahead[:10] {
-		if ok, err := r.api.Exists(ctx, id+d); ok || err != nil && !zapapi.Answered(err) {
-			return ok
+// skippable reports whether it is only this message that ZAP can't give:
+// after five tries, and if ZAP can give a later one. Then those after it must
+// not wait for ever. Where there are many such messages in a row, each is
+// tried once.
+func (r *Runner) skippable(ctx context.Context, id int) bool {
+	r.unreadable++
+	if r.unreadable < 5 && r.readable <= id {
+		return false
+	}
+	can := func(id int) bool {
+		ok, err := r.api.Exists(ctx, id)
+		return ok && err == nil
+	}
+	if r.readable > id && can(r.readable) {
+		return true
+	}
+	r.readable = 0
+	if !r.look.due() {
+		return false
+	}
+	start := time.Now()
+	for _, d := range ahead {
+		if can(id + d) {
+			r.readable = id + d
+			break
 		}
 	}
-	return false
+	r.look.asked(time.Since(start), r.readable > 0)
+	if r.readable == 0 && r.list.due() {
+		start := time.Now()
+		last, err := r.api.LastVisibleID(ctx)
+		if err == nil && last > id && can(last) {
+			r.readable = last
+		}
+		r.list.asked(time.Since(start), r.readable > 0)
+	}
+	return r.readable > 0
 }
 
 // pollMessages walks message IDs upward and inspects each one. ZAP's list of
@@ -268,9 +304,7 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 			r.st.LastID = id
 			continue
 		case err != nil:
-			// If it is only this message that ZAP fails at, those after it
-			// must not wait for ever.
-			if r.unreadable++; r.unreadable < 5 || !r.readableAfter(ctx, id) {
+			if !r.skippable(ctx, id) {
 				return fmt.Errorf("message %d: %w", id, err)
 			}
 			log.Printf("message %d can't be read and is skipped: %v", id, err)
@@ -306,7 +340,7 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 		if len(r.hosts) >= 20000 {
 			clear(r.hosts)
 		}
-		r.hosts[m.Host()] = hostMsg{id: zid, url: detect.Truncate(m.SafeURL(), 1000)}
+		r.hosts[m.Host()] = hostMsg{id: zid, at: m.Time, url: detect.Truncate(m.SafeURL(), 1000)}
 	}
 	return nil
 }
@@ -329,21 +363,33 @@ func (r *Runner) pollAlerts(ctx context.Context) error {
 	}
 	start := time.Now()
 	found := false
-	for size, shifts := 1000, 0; ctx.Err() == nil; {
+	const most = 1000
+	for size, shifts := most, 0; ctx.Err() == nil; {
+		// ZAP counts from 1: the page starts with the last alert read. A page
+		// of one is the next alert alone.
+		from := p.AlertOffset
+		if size == 1 {
+			from++
+		}
 		cctx, cancel := context.WithTimeout(ctx, listTimeout)
-		// ZAP counts from 1: the page starts with the last alert read.
-		alerts, err := r.api.Alerts(cctx, p.AlertOffset, size)
+		alerts, err := r.api.Alerts(cctx, from, size)
 		cancel()
-		if errors.Is(err, zapapi.ErrTooLarge) && size > 2 {
-			size = max(2, size/5)
+		if errors.Is(err, zapapi.ErrTooLarge) {
+			if size > 1 {
+				size = max(size/4, 1)
+				continue
+			}
+			log.Printf("ZAP's alert number %d is larger than SIDECAR_MAX_HAR_MB; skipped", from)
+			p.AlertOffset++
 			continue
 		}
 		if err != nil {
 			r.alerts.asked(time.Since(start), false)
 			return fmt.Errorf("alerts: %w", err)
 		}
+		r.alive()
 		more := len(alerts) == size
-		if p.AlertOffset > 0 {
+		if size > 1 && p.AlertOffset > 0 {
 			// If it doesn't, alerts before it were deleted: go through the
 			// list, which is ordered by ID, again.
 			if len(alerts) == 0 || alertID(alerts[0]) >= p.NextAlert {
@@ -368,6 +414,7 @@ func (r *Runner) pollAlerts(ctx context.Context) error {
 		if !more {
 			break
 		}
+		size = min(2*size, most)
 	}
 	r.alerts.asked(time.Since(start), found)
 	return nil
@@ -413,6 +460,7 @@ func (r *Runner) redact(ctx context.Context, f *detect.Finding) {
 	defer cancel()
 	e, err := r.api.MessageHAR(ctx, f.MessageID)
 	if err == nil {
+		f.MessageTime = e.Time()
 		var m *detect.Message
 		if m, err = e.Message(r.c.MaxBody); err == nil {
 			f.Scrub(r.set.Mask(ctx, m))

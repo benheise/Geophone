@@ -69,9 +69,12 @@ func (e *Entry) ZAP() (id, typ int) {
 }
 
 // Time is when the request was sent (zero when the entry doesn't say).
-func (e *Entry) Time() time.Time {
+func (e *Entry) Time() time.Time { return ParseTime(e.Started) }
+
+// ParseTime reads a HAR's time, or returns the zero time.
+func ParseTime(s string) time.Time {
 	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05.000-07:00"} {
-		if t, err := time.Parse(layout, e.Started); err == nil {
+		if t, err := time.Parse(layout, s); err == nil {
 			return t
 		}
 	}
