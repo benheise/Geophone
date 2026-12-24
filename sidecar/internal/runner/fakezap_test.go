@@ -44,7 +44,8 @@ type fakeZAP struct {
 	away    bool // connections and requests get no answer
 	missed  int  // how many did not
 	session string
-	msgs    map[int]string // ID -> HAR entry, or "!code" for an error
+	msgs    map[int]string // ID -> HAR entry, "!code" for an error, "!cut" for an answer cut short
+	missing func()         // if set, is called once, when a message was asked for that is not there
 	urls    map[int]string // of the messages in ZAP's list
 	alerts  []string       // JSON objects, in the order of their IDs
 	added   []addedAlert   // alerts raised through the API
@@ -138,15 +139,18 @@ func (z *fakeZAP) restart(t *testing.T, change func()) {
 }
 
 func (z *fakeZAP) message(id int, rawurl, mime, body string) {
-	z.do(func() {
-		z.clock = z.clock.Add(time.Second) // no two messages have the same time
-		b, _ := json.Marshal(body)
-		u, _ := json.Marshal(rawurl)
-		z.msgs[id] = fmt.Sprintf(`{"startedDateTime":%q,"request":{"method":"GET","url":%s,"headers":[]},`+
-			`"response":{"status":200,"headers":[{"name":"Content-Type","value":%q}],"content":{"size":%d,"mimeType":%q,"text":%s}},`+
-			`"_zapMessageId":"%d","_zapMessageType":"1"}`, z.clock.Format("2006-01-02T15:04:05.000-07:00"), u, mime, len(body), mime, b, id)
-		z.urls[id] = rawurl
-	})
+	z.do(func() { z.store(id, rawurl, mime, body) })
+}
+
+// store is message for functions that z calls while it is serving.
+func (z *fakeZAP) store(id int, rawurl, mime, body string) {
+	z.clock = z.clock.Add(time.Second) // no two messages have the same time
+	b, _ := json.Marshal(body)
+	u, _ := json.Marshal(rawurl)
+	z.msgs[id] = fmt.Sprintf(`{"startedDateTime":%q,"request":{"method":"GET","url":%s,"headers":[]},`+
+		`"response":{"status":200,"headers":[{"name":"Content-Type","value":%q}],"content":{"size":%d,"mimeType":%q,"text":%s}},`+
+		`"_zapMessageId":"%d","_zapMessageType":"1"}`, z.clock.Format("2006-01-02T15:04:05.000-07:00"), u, mime, len(body), mime, b, id)
+	z.urls[id] = rawurl
 }
 
 // placeholder adds a node of ZAP's site tree: it takes an ID, but the list of
@@ -202,6 +206,14 @@ func (z *fakeZAP) serve(w http.ResponseWriter, r *http.Request) {
 		switch e, ok := z.msgs[id]; {
 		case !ok:
 			notExist()
+			if f := z.missing; f != nil {
+				z.missing = nil
+				f()
+			}
+		case e == "!cut":
+			io.WriteString(w, `{"log":`)
+			http.NewResponseController(w).Flush()
+			panic(http.ErrAbortHandler)
 		case strings.HasPrefix(e, "!"):
 			w.WriteHeader(http.StatusInternalServerError)
 			fmt.Fprintf(w, `{"code":%q,"message":"Internal Error"}`, e[1:])

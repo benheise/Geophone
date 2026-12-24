@@ -155,7 +155,10 @@ func Build(c *Config) (*Set, error) {
 func (s *Set) Inspect(ctx context.Context, m *detect.Message, emit detect.Emit) {
 	var found []detect.Finding
 	for _, d := range s.Message {
-		inspect(ctx, d, m, func(f detect.Finding) { found = append(found, f) })
+		inspect(ctx, d, m, func(f detect.Finding) {
+			f.Shorten()
+			found = append(found, f)
+		})
 	}
 	mask := m.Mask()
 	for i := range found {
@@ -210,11 +213,13 @@ type Runner struct {
 	stateTrouble repeated
 	opened       bool               // a session was opened in this process
 	checked      bool               // the history was checked since ZAP last failed to answer
+	proven       bool               // a whole poll was done since the start (reached)
 	lastCheck    time.Time          // and when
 	unreadable   int                // failed tries at the next message
 	readable     int                // a later one that ZAP could give (skippable)
 	look, list   pacer              // for messages after a gap (laterMessage)
 	alerts       pacer              // for ZAP's alerts
+	maskTries    int                // failed tries at the message of the next one (inspectAlert)
 	hosts        map[string]hostMsg // scheme://host:port -> newest message
 	pending      []pendingOrigin
 	origins      *os.File
@@ -363,6 +368,7 @@ func (r *Runner) tick(ctx context.Context) error {
 	}
 	errO := r.pollOrigins(ctx)
 	r.saveState()
+	r.proven = r.proven || ctx.Err() == nil
 	return errors.Join(errM, errA, errO)
 }
 

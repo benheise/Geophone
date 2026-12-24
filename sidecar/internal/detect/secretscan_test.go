@@ -2,6 +2,7 @@ package detect
 
 import (
 	"math/rand"
+	"net/url"
 	"os"
 	"reflect"
 	"regexp"
@@ -366,6 +367,81 @@ path = '''\.p12$'''
 	}
 }
 
+// The line that a match is on, as strings.Split finds it, unless it is too
+// long. On a page of one line, looking for its ends must not take long.
+func TestLineOfAMatch(t *testing.T) {
+	text := strings.Join([]string{"", "a", strings.Repeat("b", maxLine-1), strings.Repeat("c", maxLine), strings.Repeat("d", maxLine+1), strings.Repeat("e", 3*maxLine), "f"}, "\n")
+	for _, last := range []string{"", "\n"} {
+		text := text + last
+		from := 0
+		for _, line := range strings.Split(text, "\n") {
+			for at := range len(line) {
+				for _, n := range []int{1, 7} {
+					if at+n > len(line) {
+						continue
+					}
+					want := line
+					if len(line) > maxLine {
+						want = line[at : at+n]
+					}
+					if got := lineAt(text, from+at, from+at+n); got != want {
+						t.Fatalf("%d bytes at %d of a line of %d: got %d bytes", n, at, len(line), len(got))
+					}
+				}
+			}
+			from += len(line) + 1
+		}
+	}
+	long := strings.Repeat("x", 64<<20)
+	start := time.Now()
+	for i := range 100 {
+		lineAt(long, len(long)/2+i, len(long)/2+i+1)
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Errorf("a hundred matches took %s", d)
+	}
+}
+
+// An allowlist's answer about a line or a path is asked for once, and doesn't
+// carry over to another.
+func TestAllowlistVerdicts(t *testing.T) {
+	sr, err := ParseSecretRules(`
+[[rules]]
+id = "token"
+regex = '''tok_[a-z0-9]{10}'''
+keywords = ["tok_"]
+[[rules.allowlists]]
+regexTarget = "line"
+regexes = ['''sample''']
+[[rules.allowlists]]
+condition = "AND"
+regexTarget = "line"
+paths = ['''\.md$''']
+regexes = ['''maybe''']
+[[rules.allowlists]]
+condition = "AND"
+stopwords = ["zzz"]
+regexTarget = "match"
+regexes = ['''tok_z''']
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const page = "tok_a000000001 tok_a000000002\nsample: tok_b000000001 tok_b000000002\ntok_c000000001 maybe tok_c000000002\ntok_zzz0000001 tok_yzzz000001\ntok_d000000001"
+	for path, want := range map[string]string{
+		"/x.txt": "tok_a000000001 tok_a000000002 tok_c000000001 tok_c000000002 tok_yzzz000001 tok_d000000001",
+		"/x.md":  "tok_a000000001 tok_a000000002 tok_yzzz000001 tok_d000000001",
+	} {
+		var got []string
+		for _, h := range sr.Scan(path, page) {
+			got = append(got, h.Secret)
+		}
+		if strings.Join(got, " ") != want {
+			t.Errorf("%s: %q, want %q", path, got, want)
+		}
+	}
+}
+
 // A browser encodes most of what is not a letter or digit in a URL. The
 // secret is found all the same, once, and is gone from every finding.
 func TestSecretsInURLs(t *testing.T) {
@@ -399,6 +475,7 @@ keywords = ["tok_"]
 		"in the path":            {"https://app.test/d/" + tok, tok, "path"},
 		"in host and path":       {"https://" + hook, hook, "path"},
 		"path, encoded":          {"https://app.test/go/" + encode("https://"+hook), hook, "path"},
+		"path, encoded twice":    {"https://app.test/go/" + url.QueryEscape(encode("https://"+hook)), hook, "path"},
 	} {
 		m := msg(t, c.url, "text/html", nil, "<p>ok</p>")
 		var found []Finding

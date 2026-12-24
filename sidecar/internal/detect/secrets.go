@@ -163,79 +163,95 @@ func shannon(s string) float64 {
 	return h
 }
 
+// maxLine is how long a line can be for an allowlist to look at all of it.
+const maxLine = 2000
+
+// lineAt returns the line that a match is on or, if that is longer than
+// maxLine, the match alone. It looks no further than it has to: a page can be
+// one line, with a match everywhere.
 func lineAt(text string, start, end int) string {
-	ls := strings.LastIndexByte(text[:start], '\n') + 1
-	le := strings.IndexByte(text[end:], '\n')
-	if le < 0 {
-		le = len(text)
-	} else {
-		le += end
+	from, to := max(0, start-maxLine), min(len(text), end+maxLine)
+	ls := strings.LastIndexByte(text[from:start], '\n')
+	le := strings.IndexByte(text[end:to], '\n')
+	if ls < 0 && from > 0 || le < 0 && to < len(text) {
+		return text[start:end]
 	}
-	if le-ls > 2000 {
+	if le < 0 {
+		le = to - end
+	}
+	if ls, le = from+ls+1, end+le; le-ls > maxLine {
 		return text[start:end]
 	}
 	return text[ls:le]
 }
 
-// allowed applies one allowlist. With condition AND every configured check
-// must hit; otherwise any one does.
-func (a *glAllowlist) allowed(path, secret, match, line string) bool {
-	target := secret
-	switch a.RegexTarget {
-	case "match":
-		target = match
-	case "line":
-		target = line
+// verdicts remembers what the allowlists said about what matches have in
+// common: all of them the path, and many of them often the line.
+type verdicts struct {
+	path, line     string
+	onPath, onLine map[*glAllowlist]bool
+}
+
+func newVerdicts(path string) *verdicts {
+	return &verdicts{path: path, onPath: map[*glAllowlist]bool{}, onLine: map[*glAllowlist]bool{}}
+}
+
+// goTo says which line the next match is on.
+func (v *verdicts) goTo(line string) {
+	if line != v.line {
+		v.line = line
+		clear(v.onLine)
 	}
-	var checks []bool
-	if len(a.paths) > 0 {
-		hit := false
-		for _, re := range a.paths {
-			if re.MatchString(path) {
-				hit = true
-				break
-			}
+}
+
+// allows applies one allowlist to a match. With condition AND every check it
+// has must hit; otherwise any one does.
+func (v *verdicts) allows(a *glAllowlist, secret, match string) bool {
+	and := strings.EqualFold(a.Condition, "AND")
+	checks := 0
+	if len(a.Stopwords) > 0 {
+		checks++
+		ls := strings.ToLower(secret)
+		if hit := slices.ContainsFunc(a.Stopwords, func(w string) bool { return strings.Contains(ls, w) }); hit != and {
+			return hit
 		}
-		checks = append(checks, hit)
 	}
 	if len(a.regexes) > 0 {
+		checks++
 		hit := false
-		for _, re := range a.regexes {
-			if re.MatchString(target) {
-				hit = true
-				break
-			}
+		switch a.RegexTarget {
+		case "match":
+			hit = anyMatches(a.regexes, match)
+		case "line":
+			hit = once(v.onLine, a, a.regexes, v.line)
+		default:
+			hit = anyMatches(a.regexes, secret)
 		}
-		checks = append(checks, hit)
-	}
-	if len(a.Stopwords) > 0 {
-		hit := false
-		ls := strings.ToLower(secret)
-		for _, w := range a.Stopwords {
-			if strings.Contains(ls, w) {
-				hit = true
-				break
-			}
-		}
-		checks = append(checks, hit)
-	}
-	if len(checks) == 0 {
-		return false
-	}
-	if strings.EqualFold(a.Condition, "AND") {
-		for _, c := range checks {
-			if !c {
-				return false
-			}
-		}
-		return true
-	}
-	for _, c := range checks {
-		if c {
-			return true
+		if hit != and {
+			return hit
 		}
 	}
-	return false
+	if len(a.paths) > 0 {
+		checks++
+		if hit := once(v.onPath, a, a.paths, v.path); hit != and {
+			return hit
+		}
+	}
+	return and && checks > 0
+}
+
+func anyMatches(res []*regexp.Regexp, text string) bool {
+	return slices.ContainsFunc(res, func(re *regexp.Regexp) bool { return re.MatchString(text) })
+}
+
+// once is anyMatches with the answer kept in seen.
+func once(seen map[*glAllowlist]bool, a *glAllowlist, res []*regexp.Regexp, text string) bool {
+	hit, ok := seen[a]
+	if !ok {
+		hit = anyMatches(res, text)
+		seen[a] = hit
+	}
+	return hit
 }
 
 // SecretHit is one secret found in a text.
@@ -289,6 +305,7 @@ func (sr *SecretRules) scan(deadline time.Time, path, text, lower string) (hits 
 		return nil, 0
 	}
 	more := func() bool { return time.Now().Before(deadline) }
+	v := newVerdicts(path)
 	named, at := sr.lookup(lower)
 	for i := range sr.rules {
 		r := &sr.rules[i]
@@ -303,7 +320,7 @@ func (sr *SecretRules) scan(deadline time.Time, path, text, lower string) (hits 
 		looked := 0
 		found := func(loc []int) bool {
 			looked++
-			if secret, ok := sr.accept(r, path, text, loc); ok && !seen[secret] {
+			if secret, ok := sr.accept(r, v, text, loc); ok && !seen[secret] {
 				hits = append(hits, SecretHit{RuleID: r.ID, Description: r.Description, Secret: secret, Match: text[loc[0]:loc[1]], N: len(seen)})
 				seen[secret] = true
 			}
@@ -329,7 +346,7 @@ func (sr *SecretRules) scan(deadline time.Time, path, text, lower string) (hits 
 
 // accept returns the secret in a match of the rule's regexp, unless it has
 // too little entropy or is on an allowlist.
-func (sr *SecretRules) accept(r *glRule, path, text string, loc []int) (string, bool) {
+func (sr *SecretRules) accept(r *glRule, v *verdicts, text string, loc []int) (string, bool) {
 	match := text[loc[0]:loc[1]]
 	secret := match
 	if g := r.SecretGroup; g > 0 && 2*g+1 < len(loc) && loc[2*g] >= 0 {
@@ -345,18 +362,18 @@ func (sr *SecretRules) accept(r *glRule, path, text string, loc []int) (string, 
 	if r.Entropy > 0 && shannon(secret) < r.Entropy {
 		return "", false
 	}
-	line := lineAt(text, loc[0], loc[1])
+	v.goTo(lineAt(text, loc[0], loc[1]))
 	for i := range sr.global {
 		a := &sr.global[i]
 		if len(a.TargetRules) > 0 && !slices.Contains(a.TargetRules, r.ID) {
 			continue
 		}
-		if a.allowed(path, secret, match, line) {
+		if v.allows(a, secret, match) {
 			return "", false
 		}
 	}
 	for i := range r.Allowlists {
-		if r.Allowlists[i].allowed(path, secret, match, line) {
+		if v.allows(&r.Allowlists[i], secret, match) {
 			return "", false
 		}
 	}
@@ -489,7 +506,8 @@ func (d *SecretsDetector) inStrings(m *Message, text string, emit Emit) bool {
 type urlText struct{ where, text string }
 
 // urlTexts returns what to look for secrets in: the query decoded, with each
-// parameter on a line of its own, and as it is, and the host and path.
+// parameter on a line of its own, and as it is, and the same for the host and
+// path.
 func urlTexts(u *url.URL) []urlText {
 	var texts []urlText
 	if u.RawQuery != "" {
@@ -499,8 +517,11 @@ func urlTexts(u *url.URL) []urlText {
 		}
 		texts = append(texts, urlText{"URL query string", strings.Join(params, "\n")}, urlText{"URL query string", u.RawQuery})
 	}
-	if len(u.Path) > 1 {
-		texts = append(texts, urlText{"URL path", u.Host + u.Path})
+	if path := u.EscapedPath(); len(path) > 1 {
+		texts = append(texts, urlText{"URL path", u.Host + decode(path).text})
+		if strings.ContainsAny(path, `%\&`) {
+			texts = append(texts, urlText{"URL path", u.Host + path})
+		}
 	}
 	return texts
 }

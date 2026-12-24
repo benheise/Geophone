@@ -5,6 +5,7 @@ package har
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -31,6 +32,8 @@ type Entry struct {
 		PostData *struct {
 			MimeType string `json:"mimeType"`
 			Text     string `json:"text"`
+			// ZAP writes the fields of a form here, decoded, and no text.
+			Params []nv `json:"params"`
 		} `json:"postData"`
 	} `json:"request"`
 	Response struct {
@@ -89,6 +92,48 @@ func headers(list []nv) http.Header {
 	return h
 }
 
+// parseURL reads a URL as browsers do, for which a "%" that begins no escape
+// stands for itself.
+func parseURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		u, err = url.Parse(escapeStray(raw))
+	}
+	if err != nil {
+		// The error itself quotes the URL, which can hold credentials.
+		return nil, errors.New("its URL can't be read")
+	}
+	return u, nil
+}
+
+func escapeStray(s string) string {
+	hex := func(i int) bool { return i < len(s) && strings.IndexByte("0123456789abcdefABCDEF", s[i]) >= 0 }
+	var b strings.Builder
+	for i := range len(s) {
+		b.WriteByte(s[i])
+		if s[i] == '%' && !(hex(i+1) && hex(i+2)) {
+			b.WriteString("25")
+		}
+	}
+	return b.String()
+}
+
+// form writes the fields of a form as a request's body has them, up to about
+// limit bytes.
+func form(fields []nv, limit int) string {
+	var b strings.Builder
+	for _, f := range fields {
+		if b.Len() >= limit {
+			break
+		}
+		if b.Len() > 0 {
+			b.WriteByte('&')
+		}
+		b.WriteString(url.QueryEscape(f.Name) + "=" + url.QueryEscape(f.Value))
+	}
+	return b.String()
+}
+
 // MaxString is how many characters of a body Message needs to make maxBody
 // bytes: base64 takes four for three.
 func MaxString(maxBody int) int { return (maxBody/3 + 1) * 4 }
@@ -96,9 +141,9 @@ func MaxString(maxBody int) int { return (maxBody/3 + 1) * 4 }
 // Message converts an entry. Request and response bodies longer than maxBody
 // are cut (the detectors look at the start of a body only).
 func (e *Entry) Message(maxBody int) (*detect.Message, error) {
-	u, err := url.Parse(e.Request.URL)
+	u, err := parseURL(e.Request.URL)
 	if err != nil {
-		return nil, fmt.Errorf("url: %w", err)
+		return nil, err
 	}
 	m := &detect.Message{
 		Time:       e.Time(),
@@ -110,7 +155,11 @@ func (e *Entry) Message(maxBody int) (*detect.Message, error) {
 	}
 	m.ID, _ = e.ZAP()
 	if pd := e.Request.PostData; pd != nil {
-		m.ReqBody = []byte(pd.Text[:min(len(pd.Text), maxBody)])
+		body := pd.Text
+		if body == "" {
+			body = form(pd.Params, maxBody)
+		}
+		m.ReqBody = []byte(body[:min(len(body), maxBody)])
 	}
 	c := e.Response.Content
 	text := c.Text

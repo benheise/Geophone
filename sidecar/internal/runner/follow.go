@@ -277,6 +277,17 @@ func (r *Runner) skippable(ctx context.Context, id int) bool {
 	return r.readable > 0
 }
 
+// reached records, before the detectors read a message, that they got to it.
+// If one of them exhausts the memory on it, the restarted sidecar then goes on
+// after it, instead of dying on it again and again. That is done for large
+// messages, and for all of them in the first poll after a start: a message
+// that kills the sidecar is reached in that one the next time.
+func (r *Runner) reached(m *detect.Message) {
+	if !r.proven || m.Size() >= 128<<10 {
+		r.saveState()
+	}
+}
+
 // pollMessages walks message IDs upward and inspects each one. ZAP's list of
 // messages leaves out some types, and IDs can have gaps, so a missing ID is
 // skipped only when a later one is known to exist.
@@ -296,6 +307,7 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 				if later, err = r.laterMessage(ctx, id); err != nil || later == 0 {
 					return err
 				}
+				continue // ZAP may have stored both just now: ask for it again
 			}
 			r.st.LastID = id // a gap
 			continue
@@ -329,12 +341,7 @@ func (r *Runner) pollMessages(ctx context.Context) error {
 		r.look.soon()
 		r.list.soon()
 		r.alerts.soon()
-		// Before a large message, record that it was reached: if a detector
-		// exhausts memory on it, the restarted sidecar goes on with the next
-		// message instead of dying on this one again.
-		if len(m.RespBody) >= 128<<10 {
-			r.saveState()
-		}
+		r.reached(m)
 		r.set.Inspect(ctx, m, r.emit)
 		// After the detectors: the URL is kept without what they redact.
 		if len(r.hosts) >= 20000 {
@@ -402,14 +409,19 @@ func (r *Runner) pollAlerts(ctx context.Context) error {
 			alerts = alerts[1:]
 		}
 		for _, a := range alerts {
+			offset, next := p.AlertOffset, p.NextAlert
 			p.AlertOffset++
 			id := alertID(a)
-			if id < p.NextAlert {
+			if id < next {
 				continue // read before
 			}
 			p.NextAlert = id + 1
 			found = true
-			r.inspectAlert(ctx, a)
+			if err := r.inspectAlert(ctx, a); err != nil {
+				p.AlertOffset, p.NextAlert = offset, next // it is read again
+				r.alerts.asked(time.Since(start), true)
+				return fmt.Errorf("alert %d: %w", id, err)
+			}
 		}
 		if !more {
 			break
@@ -428,48 +440,78 @@ func alertID(a zapapi.Alert) int {
 	return id
 }
 
-func (r *Runner) inspectAlert(ctx context.Context, a zapapi.Alert) {
+// inspectAlert adds KEV and EPSS context to an alert. An error says that ZAP
+// didn't answer, and that the alert should be looked at again.
+func (r *Runner) inspectAlert(ctx context.Context, a zapapi.Alert) error {
 	if a.PluginID == "-1" {
-		return // added through the API, ours included
+		return nil // added through the API, ours included
 	}
 	text := a.Description + "\n" + a.OtherInfo + "\n" + a.Reference
 	for k := range a.Tags {
 		text += "\n" + k
 	}
 	if len(enrich.CVEsIn(text)) == 0 {
-		return
+		return nil
 	}
 	mid, _ := strconv.Atoi(a.MessageID)
+	host := ""
+	u, err := url.Parse(a.URL)
+	if err == nil {
+		host = (&detect.Message{URL: u}).Host()
+	}
+	finding := func(a enrich.ZAPAlert) (f detect.Finding, ok bool) {
+		r.set.Enrich.Alert(a, func(g detect.Finding) { f, ok = g, true })
+		f.Host = host
+		return f, ok
+	}
 	za := enrich.ZAPAlert{ID: a.ID, PluginID: a.PluginID, Name: a.Name, URL: a.URL, Param: a.Param, Evidence: a.Evidence, MessageID: mid, Text: text}
-	r.set.Enrich.Alert(za, func(f detect.Finding) {
-		if u, err := url.Parse(a.URL); err == nil {
-			f.Host = (&detect.Message{URL: u}).Host()
+	f, ok := finding(za)
+	if !ok || r.sink.Seen(f) {
+		return nil
+	}
+	// The alert quotes the message's URL as it is, and the finding the alert.
+	mask, at, err := r.maskOf(ctx, mid)
+	if err != nil && !zapapi.Answered(err) {
+		if r.maskTries++; r.maskTries < 5 || ctx.Err() != nil {
+			return err
 		}
-		if r.sink.Seen(f) {
-			return
+	}
+	r.maskTries = 0
+	if mask == nil {
+		// Without the message, no part of them is known to be harmless.
+		za.Param, za.Evidence, za.URL = "", "", ""
+		if u != nil {
+			za.URL = (&url.URL{Scheme: u.Scheme, Host: u.Host}).String() + "/"
 		}
-		r.redact(ctx, &f)
-		r.sink.Emit(f)
-	})
+		key := f.Key
+		f, _ = finding(za)
+		f.Key = key
+	}
+	if f.MessageTime = at; err != nil {
+		f.MessageID = 0 // it is recorded, but there is no message to raise it on
+	}
+	f.Scrub(mask)
+	r.sink.Emit(f)
+	return nil
 }
 
-// redact takes the secrets of the message a finding is about out of it. The
-// finding was made from ZAP's alert, which quotes the message's URL as it is.
-func (r *Runner) redact(ctx context.Context, f *detect.Finding) {
+// maskOf returns the mask for the secrets of a message, and when it was sent.
+// The mask is nil if ZAP has the message and can't give it now: it can be
+// larger than SIDECAR_MAX_HAR_MB.
+func (r *Runner) maskOf(ctx context.Context, id int) (*detect.Mask, time.Time, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	e, err := r.api.MessageHAR(ctx, f.MessageID)
+	e, err := r.api.MessageHAR(ctx, id)
 	if err == nil {
-		f.MessageTime = e.Time()
-		var m *detect.Message
-		if m, err = e.Message(r.c.MaxBody); err == nil {
-			f.Scrub(r.set.Mask(ctx, m))
-			return
+		if m, err := e.Message(r.c.MaxBody); err == nil {
+			r.reached(m)
+			return r.set.Mask(ctx, m), e.Time(), nil
 		}
+		return nil, e.Time(), nil
 	}
-	// Without the message, no part of the URL is known to be harmless.
-	if u, perr := url.Parse(f.URL); perr == nil {
-		f.URL = (&url.URL{Scheme: u.Scheme, Host: u.Host}).String() + "/"
+	if !zapapi.Answered(err) {
+		return nil, time.Time{}, err
 	}
-	f.Evidence, f.Param = "", ""
+	at, err := r.api.MessageTime(ctx, id)
+	return nil, at, err
 }

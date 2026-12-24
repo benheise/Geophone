@@ -223,12 +223,14 @@ func TestAlertsLandOnTheirMessage(t *testing.T) {
 	if n := z.requests("har:1"); n != asked {
 		t.Errorf("the same message was read %d times more", n-asked)
 	}
-	raise("a message whose time isn't known", on(time.Time{}), nil, 1)
+	raise("a message whose time isn't known", on(time.Time{}), zapapi.ErrNotExist, 0)
+	z.do(func() { z.msgs[1] = strings.Replace(z.msgs[1], `"startedDateTime":"`, `"startedDateTime":"?`, 1) })
+	raise("a message whose time ZAP doesn't tell either", on(time.Time{}), nil, 1)
 
 	// ZAP has started anew, under the same name.
 	z.newSession("/s/w52")
 	z.message(1, "https://b.example/", "text/html", "x")
-	s.last.looked = time.Now().Add(-time.Minute) // it takes ZAP longer
+	s.last.looked = time.Now().Add(-5 * time.Second) // it takes ZAP that long
 	raise("a message of the old history", on(first), zapapi.ErrNotExist, 0)
 	raise("one of the new history", on(z.clock), nil, 1)
 

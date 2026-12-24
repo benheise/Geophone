@@ -57,10 +57,36 @@ type Message struct {
 	hidden map[string]bool
 	mask   *Mask // made from them; nil: not yet
 
+	// address is URL as a string, made once: a finding needs it, and one
+	// message can have thousands of them and a URL of a megabyte.
+	address   string
+	addressOf *url.URL
+
 	// text and lower are the response body as the detectors read it, made
 	// once for all of them, from the body that begins at textOf.
 	text, lower string
 	textOf      *byte
+}
+
+// Address is the message's URL as a string.
+func (m *Message) Address() string {
+	if m.addressOf != m.URL {
+		m.address, m.addressOf = m.URL.String(), m.URL
+	}
+	return m.address
+}
+
+// Size is about how many bytes the message has.
+func (m *Message) Size() int {
+	n := len(m.Address()) + len(m.ReqBody) + len(m.RespBody)
+	for _, h := range []http.Header{m.ReqHeader, m.RespHeader} {
+		for name, values := range h {
+			for _, v := range values {
+				n += len(name) + len(v)
+			}
+		}
+	}
+	return n
 }
 
 // maxScan is how much of a response body the detectors read.
@@ -139,9 +165,7 @@ func (m *Message) Host() string {
 // SafeURL is the message's URL without credentials and without the secret
 // values found so far.
 func (m *Message) SafeURL() string {
-	f := Finding{URL: m.URL.String()}
-	f.Scrub(m.Mask())
-	return f.URL
+	return m.Mask().cleanURL(m.Address())
 }
 
 // IsHTML reports whether the response is an HTML document.
@@ -208,7 +232,44 @@ type Detector interface {
 
 // Base fills the fields every finding about m shares.
 func Base(detector string, m *Message, key string) Finding {
-	return Finding{Detector: detector, MessageID: m.ID, MessageTime: m.Time, URL: m.URL.String(), Host: m.Host(), Key: key, Confidence: ConfMedium}
+	return Finding{Detector: detector, MessageID: m.ID, MessageTime: m.Time, URL: m.Address(), Host: m.Host(), Key: key, Confidence: ConfMedium}
+}
+
+// How long the texts of a finding can be, in bytes.
+const (
+	maxURL         = 4000
+	maxParam       = 200
+	maxEvidence    = 1000
+	maxDescription = 4000
+	maxOther       = 20000
+	maxData        = 1000 // each text in it
+	maxKey         = 1000
+)
+
+// texts puts every text of a finding through a function that is told how long
+// it can be, except for the URL, which has rules of its own.
+func (f *Finding) texts(change func(s string, limit int) string) {
+	f.Param = change(f.Param, maxParam)
+	f.Evidence = change(f.Evidence, maxEvidence)
+	f.Description = change(f.Description, maxDescription)
+	f.OtherInfo = change(f.OtherInfo, maxOther)
+	if f.Data != nil {
+		f.Data = cleanData(f.Data, func(s string) string { return change(s, maxData) }).(map[string]any)
+	}
+}
+
+// Shorten cuts what Scrub won't read. Findings about a message wait for each
+// other, and a page chooses how long the texts are that they quote.
+func (f *Finding) Shorten() {
+	f.texts(func(s string, limit int) string {
+		if n := limit + 2*spare; len(s) > n {
+			return strings.Clone(s[:n])
+		}
+		return s
+	})
+	if len(f.Key) > maxKey {
+		f.Key = f.Key[:maxKey-20] + ":" + shortHash(f.Key)
+	}
 }
 
 // Scrub prepares a finding for storage: it takes the user name and password
@@ -216,16 +277,9 @@ func Base(detector string, m *Message, key string) Finding {
 // control characters as escapes and limits the length of each field (pages
 // choose much of this text, and it ends up in logs, terminals and reports).
 func (f *Finding) Scrub(k *Mask) {
-	clean := func(s string, limit int) string { return k.clean(s, limit, false) }
-	f.URL = k.clean(withoutUser(f.URL), 4000, true)
+	f.URL = k.cleanURL(f.URL)
 	f.Name = CleanText(f.Name)
-	f.Param = clean(f.Param, 200)
-	f.Evidence = clean(f.Evidence, 1000)
-	f.Description = clean(f.Description, 4000)
-	f.OtherInfo = clean(f.OtherInfo, 20000)
-	if f.Data != nil {
-		f.Data = cleanData(f.Data, func(s string) string { return clean(s, 1000) }).(map[string]any)
-	}
+	f.texts(func(s string, limit int) string { return k.clean(s, limit, false) })
 }
 
 // cleanData returns v with every string in it cleaned.

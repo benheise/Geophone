@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -125,37 +126,6 @@ func TestUnreadableMessages(t *testing.T) {
 	}
 }
 
-// saves is a detector that notes how far state.json was when it got a
-// message.
-type saves struct {
-	data string
-	at   *[]int
-}
-
-func (saves) Name() string { return "saves" }
-func (d saves) Inspect(_ context.Context, _ *detect.Message, _ detect.Emit) {
-	b, _ := os.ReadFile(filepath.Join(d.data, "state.json"))
-	var st state
-	json.Unmarshal(b, &st)
-	*d.at = append(*d.at, st.LastID)
-}
-
-// A message that kills the sidecar must not be the first one after its
-// restart again.
-func TestLargeMessageIsNotReadTwice(t *testing.T) {
-	z := newFakeZAP(t)
-	for i, size := range []int{10, 128 << 10, 10} {
-		z.message(i+1, "https://a.example/", "text/html", strings.Repeat("x", size))
-	}
-	var at []int
-	r := follower(t, z, nil)
-	r.set = &Set{Message: []detect.Detector{saves{r.c.DataDir, &at}}}
-	tick(t, r)
-	if want := []int{0, 2, 2}; !slices.Equal(at, want) {
-		t.Errorf("state.json was at %v, want %v", at, want)
-	}
-}
-
 const zapAlerts = "/JSON/alert/view/alerts/"
 
 // withFeeds gives a runner the KEV feed.
@@ -250,15 +220,117 @@ func TestLargeAlerts(t *testing.T) {
 	}
 }
 
-// When ZAP has deleted the message of one of its alerts, nothing says which
-// part of the alert's address is a secret.
-func TestAlertOfADeletedMessage(t *testing.T) {
+// When ZAP can't give the message of one of its alerts, nothing says which
+// part of the alert is a secret. The finding is raised on that message all the
+// same, but not when ZAP has deleted it: another one can get its ID.
+func TestAlertWithoutItsMessage(t *testing.T) {
+	const secret = "s3cretvalue"
+	setTo(t, &raiseRetry, time.Millisecond)
+	for _, deleted := range []bool{false, true} {
+		z := newFakeZAP(t)
+		z.newSession("")
+		z.message(1, "https://a.example/reset/"+secret+"?x=1", "text/html", strings.Repeat("x", 3<<20)) // more than SIDECAR_MAX_HAR_MB
+		at := z.clock
+		alert := strings.NewReplacer(`"param":""`, `"param":"`+secret+`"`, "jquery-1.8.1.min.js", secret).Replace(zapAlert(0, "10003", "1", "https://a.example/reset/"+secret, "CVE-2020-11023"))
+		z.do(func() {
+			z.alerts = []string{alert}
+			if deleted {
+				delete(z.msgs, 1)
+			}
+		})
+		r := follower(t, z, nil)
+		r.c.MaxHAR = 2 << 20
+		r.api = New(r.c, &Set{}).api
+		withFeeds(t, r)
+		tick(t, r)
+		found := findings(r.c.DataDir)
+		if !strings.Contains(found, "CISA KEV") || !strings.Contains(found, "https://a.example/") || strings.Contains(found, secret) {
+			t.Errorf("deleted %v: found %s", deleted, found)
+		}
+		_, _, a, waits := r.sink.next()
+		if waits == deleted || waits && a.At != at.UnixMilli() {
+			t.Errorf("deleted %v: waiting to be raised: %v, on a message from %d, not %d", deleted, waits, a.At, at.UnixMilli())
+		}
+	}
+}
+
+// If ZAP goes away while an alert is looked at, the alert is looked at again.
+// But one whose message ZAP never sends doesn't hold up those after it.
+func TestAlertWaitsForItsMessage(t *testing.T) {
 	z := newFakeZAP(t)
-	r := follower(t, z, &Set{})
-	f := detect.Finding{MessageID: 5, URL: "https://a.example/reset/s3cretvalue?x=1", Evidence: "s3cretvalue", Param: "s3cretvalue", Name: "N"}
-	r.redact(t.Context(), &f)
-	if f.URL != "https://a.example/" || f.Evidence != "" || f.Param != "" {
-		t.Errorf("%+v", f)
+	z.message(1, "https://a.example/?token=s3cretvalue", "text/html", "x")
+	z.message(2, "https://b.example/", "text/html", "x")
+	z.do(func() {
+		z.alerts = []string{zapAlert(0, "10003", "1", "https://a.example/?token=s3cretvalue", "CVE-2020-11023"), zapAlert(1, "10003", "2", "https://b.example/", "CVE-2020-11023")}
+	})
+	r := follower(t, z, nil)
+	withFeeds(t, r)
+	r.st.LastID = 2
+	z.do(func() { z.msgs[1] = "!cut" })
+	for try := 1; try <= 6; try++ {
+		r.alerts = pacer{}
+		err := r.pollAlerts(t.Context())
+		n := strings.Count(findings(r.c.DataDir), "\n")
+		if want := map[bool]int{true: 2}[try >= 5]; n != want || (err != nil) != (try < 5) {
+			t.Errorf("poll %d: %d findings (%v)", try, n, err)
+		}
+	}
+	if strings.Contains(findings(r.c.DataDir), "s3cretvalue") {
+		t.Errorf("a secret: %s", findings(r.c.DataDir))
+	}
+}
+
+// ZAP can store a message just after it was asked for it, and the next one
+// too, before it is asked for that.
+func TestMessageStoredAfterTheQuestion(t *testing.T) {
+	z := newFakeZAP(t)
+	z.message(1, "https://1.example/", "text/html", "x")
+	z.do(func() {
+		z.missing = func() {
+			z.store(2, "https://2.example/", "text/html", "x")
+			z.store(3, "https://3.example/", "text/html", "x")
+		}
+	})
+	s := newStub(0)
+	r := follower(t, z, &Set{Message: []detect.Detector{s}})
+	tick(t, r)
+	if s.seen() != "[1 2 3]" {
+		t.Errorf("read %s", s.seen())
+	}
+}
+
+// deadly records what state.json said when it was given each message: that is
+// where the sidecar would go on if it died there.
+type deadly struct {
+	dir     string
+	reached map[int]int
+}
+
+func (deadly) Name() string { return "deadly" }
+
+func (d deadly) Inspect(_ context.Context, m *detect.Message, _ detect.Emit) {
+	var st state
+	b, _ := os.ReadFile(filepath.Join(d.dir, "state.json"))
+	json.Unmarshal(b, &st)
+	d.reached[m.ID] = st.LastID
+}
+
+// A message that kills the sidecar must not do it at every start.
+func TestDeadlyMessage(t *testing.T) {
+	z := newFakeZAP(t)
+	d := deadly{t.TempDir(), map[int]int{}}
+	r := New(testConfig(z, d.dir), &Set{Message: []detect.Detector{d}})
+	for id := range 3 {
+		z.message(id+1, "https://a.example/", "text/html", "x")
+	}
+	tick(t, r)
+	z.message(4, "https://a.example/", "text/html", "x")
+	z.message(5, "https://a.example/?"+strings.Repeat("x", 200<<10), "text/html", "x")
+	z.message(6, "https://a.example/", "text/html", strings.Repeat("x", 200<<10))
+	tick(t, r)
+	// In the first poll, all of them; then, only large ones.
+	if want := map[int]int{1: 1, 2: 2, 3: 3, 4: 3, 5: 5, 6: 6}; !maps.Equal(d.reached, want) {
+		t.Errorf("the sidecar would go on after: %v", d.reached)
 	}
 }
 

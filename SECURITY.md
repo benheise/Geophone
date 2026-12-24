@@ -57,9 +57,11 @@ applying, so every waiver is revisited.
   never captured traffic. Of a secret it stores the first four and the last
   two characters (less of a short one), the length, and an HMAC fingerprint
   keyed by `/data/hmac.key`. A secret it finds in a message is also taken out
-  of the URL and text of every finding about that message, and user names and
-  passwords are taken out of URLs. Findings keep the rest of the URL, query
-  string included, as ZAP's own session does.
+  of the URL and text of every finding about that message, and so are the
+  values of parameters named like a credential, and user names and passwords
+  in URLs. Findings keep the rest of the URL, query string included: a
+  credential that no rule knows, in the path or in a parameter with an
+  ordinary name, is in them as it is in ZAP's own session.
 - **What sites can make the sidecar do** is bounded: findings per site,
   version lookups per site and per hour, time spent scanning one response,
   and the size of script it parses. Only ZAP's Retire.js alerts get KEV and

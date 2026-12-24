@@ -22,9 +22,23 @@ const minSecret = 6
 
 const redacted = "[redacted]"
 
+// spare is how much more of a text is read than what is kept of it, to
+// recognise a secret that begins just before the end.
+const spare = 64
+
 // credentialRe matches the names of URL parameters whose value is a
-// credential, whatever it looks like.
-var credentialRe = regexp.MustCompile(`^(?i:(?:(?:access|refresh|id|auth|session|api|csrf|xsrf)[_.-]?)?token|jwt|(?:x-)?api[_.-]?key|sig|signature|x-(?:amz|goog)-(?:signature|security-token)|client[_-]?secret|code_verifier|pass(?:word|wd)?|pwd|secret|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
+// credential, whatever it looks like. Not every token is one: page_token is
+// not.
+var credentialRe = regexp.MustCompile(`^(?i:` +
+	`_*(?:(?:access|refresh|id|auth|oauth|bearer|session|api|csrf|xsrf|csrfmiddleware|authenticity|requestverification|reset|login)[_.-]?)?token|jwt|bearer` +
+	`|[\w.-]*(?:password|passwd|secret|signature)|pass|pwd|passphrase|sig|(?:[\w.-]*[_.-])?(?:api|access|private|secret)[_.-]?key|x-(?:amz|goog)-security-token` +
+	`|auth(?:orization)?|credentials?|code_verifier|otp|j?session[_-]?id|phpsessid|sid|ticket|samlresponse)$`)
+
+// isCredential reports whether a parameter carries a credential by its name:
+// token, but also token[] and user[password].
+func isCredential(name string) bool {
+	return len(name) <= 100 && slices.ContainsFunc(strings.FieldsFunc(name, func(r rune) bool { return r == '[' || r == ']' }), credentialRe.MatchString)
+}
 
 // Mask replaces credentials in texts: the secrets it was made from, and what
 // URL parameters carry that is one by the parameter's name. A nil Mask knows
@@ -33,6 +47,8 @@ type Mask struct {
 	secrets []string        // as same leaves them, in order
 	shorter []int           // the longest other secret that each begins with, or -1
 	heads   map[string]bool // the first minSecret bytes of each
+
+	url, cleaned string // see cleanURL
 }
 
 func newMask(secrets []string) *Mask {
@@ -69,7 +85,7 @@ type span struct{ from, to int }
 func (k *Mask) clean(s string, limit int, isURL bool) string {
 	// What is cut off is not read: a page can make a text very long. A secret
 	// that begins before the limit still has its first characters after this.
-	n := limit + 64
+	n := limit + spare
 	cut := len(s) > n
 	if cut {
 		for !utf8.RuneStart(s[n]) {
@@ -95,6 +111,19 @@ func (k *Mask) clean(s string, limit int, isURL bool) string {
 	return strings.Clone(Truncate(s, limit))
 }
 
+// cleanURL returns a finding's URL without credentials. All findings about a
+// message have the same one, and there can be many, so the last one is kept.
+func (k *Mask) cleanURL(raw string) string {
+	if k != nil && raw == k.url && k.cleaned != "" {
+		return k.cleaned
+	}
+	s := k.clean(withoutUser(raw), maxURL, true)
+	if k != nil {
+		k.url, k.cleaned = raw, s
+	}
+	return s
+}
+
 func replace(s string, hide []span) string {
 	if len(hide) == 0 {
 		return s
@@ -117,6 +146,15 @@ func replace(s string, hide []span) string {
 func (k *Mask) find(text string, cut bool, found func(span)) {
 	if len(k.secrets) == 0 {
 		return
+	}
+	var marks []int // where the text has cut marks
+	for i := strings.Index(text, cutMark); i >= 0; {
+		marks = append(marks, i)
+		next := strings.Index(text[i+1:], cutMark)
+		if next < 0 {
+			break
+		}
+		i += 1 + next
 	}
 	for i := 0; i+minSecret <= len(text); i++ {
 		if !k.heads[text[i:i+minSecret]] {
@@ -141,7 +179,15 @@ func (k *Mask) find(text string, cut bool, found func(span)) {
 			}
 			begins = max(begins, n)
 		}
-		if end = max(end, cutShort(rest, begins, cut)); end > 0 {
+		if begins < minSecret {
+			continue
+		}
+		if m := sort.SearchInts(marks, i+begins+1) - 1; m >= 0 && marks[m] >= i+minSecret {
+			end = max(end, marks[m]-i)
+		} else {
+			end = max(end, cutShort(rest, begins, cut))
+		}
+		if end > 0 {
 			found(span{i, i + end})
 		}
 	}
@@ -161,19 +207,14 @@ func common(a, b string) int {
 }
 
 // halfEscape matches the beginning of an escape that was cut.
-var halfEscape = regexp.MustCompile(`^(?:%[0-9A-Fa-f]?|\\(?:u[0-9A-Fa-f]{0,3}|x[0-9A-Fa-f]?)?|&#?\w{0,7})?$`)
+var halfEscape = regexp.MustCompile(`^(?:%(?:[0-9A-Fa-f]|u[0-9A-Fa-f]{0,3})?|\\+(?:u[0-9A-Fa-f]{0,3}|u\{[0-9A-Fa-f]{0,6}|x[0-9A-Fa-f]?)?|&#?\w{0,7})?$`)
 
 // cutShort returns where a secret ends that text begins with n bytes of, if
-// it was cut there, and otherwise 0.
+// it was cut there in the middle of an escape, or the text ends there, and
+// otherwise 0.
 func cutShort(text string, n int, cut bool) int {
-	if n < minSecret {
-		return 0
-	}
-	if i := strings.LastIndex(text[minSecret:min(len(text), n+len(cutMark))], cutMark); i >= 0 {
-		return minSecret + i
-	}
 	for _, at := range []int{n, n - 1} { // "&amp;" begins with what it stands for
-		tail, _, marked := strings.Cut(text[at:min(len(text), at+12)], cutMark)
+		tail, _, marked := strings.Cut(text[at:min(len(text), at+20)], cutMark)
 		if (marked || cut && at+len(tail) == len(text)) && halfEscape.MatchString(tail) {
 			return at + len(tail)
 		}
@@ -202,13 +243,15 @@ func named(s string, isURL bool, found func(span)) {
 
 // namedIn is named for one URL.
 func namedIn(u string, found func(span)) {
-	if i := strings.Index(u, "://"); i >= 0 {
-		host := u[i+3:]
-		if n := strings.IndexAny(host, "/?#"); n >= 0 {
-			host = host[:n]
+	// A URL can be the value of a parameter in another one.
+	for at := 0; ; {
+		i := strings.Index(u[at:], "://")
+		if i < 0 {
+			break
 		}
-		if n := strings.LastIndex(host, "@"); n >= 0 && strings.Contains(host[:n], ":") {
-			found(span{i + 3, i + 3 + n})
+		at += i + 3
+		if n := userInfo(u[at:]); n > 0 {
+			found(span{at, at + n})
 		}
 	}
 	var codes []span
@@ -226,7 +269,7 @@ func namedIn(u string, found func(span)) {
 		for from := at; 0 < from && from < end; {
 			name, value, ok := strings.Cut(u[from:end], "=")
 			place := span{from + len(name) + 1, end}
-			if ok && value != "" && value != "{var}" && credentialRe.MatchString(name) {
+			if ok && value != "" && value != "{var}" && isCredential(name) {
 				found(place)
 				break
 			}
@@ -253,6 +296,31 @@ func namedIn(u string, found func(span)) {
 			found(p)
 		}
 	}
+}
+
+// minUserToken is the length from which a user name without a password is
+// taken for a token.
+const minUserToken = 16
+
+// userInfo returns the length of the user name and password that what follows
+// a URL's "://" begins with, or 0.
+func userInfo(s string) int {
+	host := s
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		host = s[:i]
+	}
+	if i := strings.LastIndexByte(host, '@'); i >= 0 {
+		if i < minUserToken && !strings.Contains(host[:i], ":") {
+			return 0 // git@
+		}
+		return i
+	}
+	// In a decoded text, the password can hold a "/" that was escaped: what
+	// stands in the port's place is no number then.
+	if _, port, ok := strings.Cut(host, ":"); ok && host[0] != '[' && strings.Trim(port, "0123456789") != "" {
+		return max(0, strings.IndexByte(s, '@'))
+	}
+	return 0
 }
 
 // decoded is a text with its escapes resolved.
@@ -299,10 +367,7 @@ func escape(b []byte) (n int, c byte) {
 	last := b[len(b)-1]
 	switch {
 	case last == '/':
-		n = 2
-		if len(b) >= n && b[len(b)-n] == '\\' {
-			return n, '/'
-		}
+		return withBackslashes(b, 1), '/'
 	case last == ';':
 		for n = 4; n <= 10 && n <= len(b); n++ {
 			if b[len(b)-n] == '&' {
@@ -312,21 +377,43 @@ func escape(b []byte) (n int, c byte) {
 				return 0, 0
 			}
 		}
+	case last == '}': // \u{2b}, with up to six digits
+		end := b[max(0, len(b)-len("u{00002b}")):]
+		_, digits, ok := bytes.Cut(end[:len(end)-1], []byte("u{"))
+		n = len("u{}") + len(digits)
+		if digits = bytes.TrimLeft(digits, "0"); ok && len(digits) == 2 && isHex(digits[0]) && isHex(digits[1]) {
+			return withBackslashes(b, n), hexByte(digits)
+		}
 	case isHex(last) && len(b) >= 3 && isHex(b[len(b)-2]):
+		digits := b[len(b)-2:]
 		switch before := b[:len(b)-2]; {
 		case before[len(before)-1] == '%':
-			n = 3
-		case bytes.HasSuffix(before, []byte(`\x`)):
-			n = 4
-		case bytes.HasSuffix(before, []byte(`\u00`)):
-			n = 6
-		default:
-			return 0, 0
+			return 3, hexByte(digits)
+		case before[len(before)-1] == 'x':
+			return withBackslashes(b, 3), hexByte(digits)
+		case bytes.HasSuffix(before, []byte("%u00")): // of the old escape()
+			return 6, hexByte(digits)
+		case bytes.HasSuffix(before, []byte("u00")):
+			return withBackslashes(b, 5), hexByte(digits)
 		}
-		v, _ := strconv.ParseUint(string(b[len(b)-2:]), 16, 8)
-		return n, byte(v)
 	}
 	return 0, 0
+}
+
+// withBackslashes returns the length of the escape that b ends with, of which
+// the last n bytes come after its backslash, or 0 if there is none. In a
+// string within a string, the backslash is written twice.
+func withBackslashes(b []byte, n int) int {
+	rest := len(bytes.TrimRight(b[:len(b)-n], `\`))
+	if rest == len(b)-n {
+		return 0
+	}
+	return len(b) - rest
+}
+
+func hexByte(digits []byte) byte {
+	v, _ := strconv.ParseUint(string(digits), 16, 8)
+	return byte(v)
 }
 
 func isHex(c byte) bool {

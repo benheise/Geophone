@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -41,6 +42,11 @@ func TestMaskSeesThroughEscapes(t *testing.T) {
 		"JSON by Go or .NET":    each(secret, func(c byte) string { return fmt.Sprintf(`\u%04x`, c) }),
 		"JSON in capitals":      each(secret, func(c byte) string { return fmt.Sprintf(`\u%04X`, c) }),
 		"a script's escapes":    each(secret, func(c byte) string { return fmt.Sprintf(`\x%02x`, c) }),
+		"and its newer ones":    each(secret, func(c byte) string { return fmt.Sprintf(`\u{%x}`, c) }),
+		"with leading zeros":    each(secret, func(c byte) string { return fmt.Sprintf(`\u{%06X}`, c) }),
+		"escape() of old":       each(secret, func(c byte) string { return fmt.Sprintf(`%%u%04X`, c) }),
+		"JSON within JSON":      each(secret, func(c byte) string { return fmt.Sprintf(`\\u%04x`, c) }),
+		"and within that":       strings.ReplaceAll(each(secret, func(c byte) string { return fmt.Sprintf(`\\\\x%02x`, c) }), "/", `\\\\/`),
 		"an attribute":          strings.NewReplacer("&", "&amp;", `"`, "&quot;").Replace(secret),
 		"entities by number":    each(secret, func(c byte) string { return fmt.Sprintf("&#%d;", c) }),
 		"entities in base 16":   each(secret, func(c byte) string { return fmt.Sprintf("&#x%X;", c) }),
@@ -57,7 +63,7 @@ func TestMaskSeesThroughEscapes(t *testing.T) {
 		// Cut anywhere, but with six characters or more. What is left of an
 		// escape goes too.
 		for n := range len(form) {
-			if len(decode(form[:n]).text) < minSecret+6 {
+			if len(decode(form[:n]).text) < minSecret+len(`\u{00003A`) {
 				continue // six characters and half an escape, at most
 			}
 			if got := k.clean("a "+form[:n]+"… b", 1000, false); got != "a [redacted]… b" {
@@ -145,6 +151,14 @@ func TestMaskByName(t *testing.T) {
 		"access_token=eyJh******Xy (120 chars)":                        "access_token=eyJh******Xy (120 chars)",
 		"/x?token=abcd… /y?page_token=1&mytoken=2&token=":              "/x?token=[redacted]… /y?page_token=1&mytoken=2&token=",
 		"a = b == c & d; token = 5":                                    "a = b == c & d; token = 5",
+		// URLs in URLs, and what has no value of its own to be known by.
+		"https://a.test/?next=https://ci:t0k@b.test/x":             "https://a.test/?next=https://[redacted]@b.test/x",
+		"https://a.test/?next=https%3A%2F%2Fci%3At0k%40b.test%2Fx": "https://a.test/?next=https%3A%2F%2F[redacted]%40b.test%2Fx",
+		"/?next=https%3A%2F%2Fci%3At0k%252Fen%40b.test%2F&page=2":  "/?next=https%3A%2F%2F[redacted]%40b.test%2F&page=2",
+		"https://ghp_0123456789abcdef@git.test/x":                  "https://[redacted]@git.test/x",
+		"https://a.test:8443/@user/x?y=a@b https://[::1]:80/@x":    "https://a.test:8443/@user/x?y=a@b https://[::1]:80/@x",
+		"/x?token[]=abc&user[password]=x&user%5Bpassword%5D=y":     "/x?token[]=[redacted]&user[password]=[redacted]&user%5Bpassword%5D=[redacted]",
+		"/x?Authorization=Basic%20abc&user[name]=z&new_password=1": "/x?Authorization=[redacted]&user[name]=z&new_password=[redacted]",
 	} {
 		if got := none.clean(in, 1000, false); got != want {
 			t.Errorf("%s\n got %s\nwant %s", in, got, want)
@@ -231,6 +245,55 @@ func TestMaskHostileTexts(t *testing.T) {
 		}
 	}
 	t.Logf("%d findings in %s", 3*len(texts), time.Since(start).Round(time.Millisecond))
+}
+
+// One message can have many findings, each with the message's URL. To take
+// the secrets out of it once is enough: a thousand findings took 23 seconds.
+func TestMaskManyFindings(t *testing.T) {
+	m := &Message{URL: &url.URL{Scheme: "https", Host: "a.example", Path: "/" + strings.Repeat("a", 3900)}}
+	for n := minSecret; n < 1400; n++ {
+		m.Hide(strings.Repeat("a", n))
+	}
+	m.Mask()
+	scrub := func(findings int) time.Duration {
+		start := time.Now()
+		for i := range findings {
+			f := Base("d", m, fmt.Sprint(i))
+			if f.Scrub(m.Mask()); f.URL != "https://a.example/[redacted]" {
+				t.Fatalf("%.80s", f.URL)
+			}
+		}
+		return time.Since(start)
+	}
+	if first, more := scrub(1), scrub(1000); more > 100*first {
+		t.Errorf("the first finding took %s, a thousand more %s", first, more)
+	}
+}
+
+// Shorten frees memory, and changes nothing that Scrub would keep.
+func TestShortenedFindings(t *testing.T) {
+	const secret = "s3cr3tvalue"
+	for _, unit := range []string{"a", "é", "%2D", "a " + secret + " "} {
+		text := strings.Repeat(unit, 100000/len(unit))
+		long := Finding{Key: "k", URL: "https://a.example/", Param: text, Evidence: text, Description: text, OtherInfo: text, Data: map[string]any{"a": []string{text, "b"}, "n": 1}}
+		short := long
+		short.Shorten()
+		if n := len(short.Param) + len(short.Evidence) + len(short.Description) + len(short.OtherInfo) + len(short.Data["a"].([]string)[0]); n > 30000 {
+			t.Errorf("%q: %d bytes are left", unit, n)
+		}
+		k := newMask([]string{secret})
+		long.Scrub(k)
+		short.Scrub(k)
+		if !reflect.DeepEqual(long, short) {
+			t.Errorf("%q: the finding is another one", unit)
+		}
+	}
+	a, b := Finding{Key: strings.Repeat("k", 1<<20) + "a"}, Finding{Key: strings.Repeat("k", 1<<20) + "b"}
+	a.Shorten()
+	b.Shorten()
+	if len(a.Key) > maxKey || a.Key == b.Key {
+		t.Errorf("keys of %d bytes, the same: %v", len(a.Key), a.Key == b.Key)
+	}
 }
 
 // A finding that waits, for its lookup or to be raised, must not keep the

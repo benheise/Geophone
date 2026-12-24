@@ -459,13 +459,14 @@ var errOtherSession = errors.New("ZAP is on another session")
 // land on an unrelated message.
 func (s *Sink) check(ctx context.Context, session string, a queued) error {
 	// ZAP reads the whole message for this, so for the next alerts about it
-	// the session is enough: ZAP takes longer than ten seconds to start.
+	// the session is enough, for less time than ZAP takes to start: 5 s on a
+	// fast PC.
 	id := a.Alert.MessageID
-	known := a.At == 0 || id == s.last.id && a.At == s.last.at && time.Since(s.last.looked) < 10*time.Second
+	known := id == s.last.id && a.At == s.last.at && time.Since(s.last.looked) < 3*time.Second
 	for again := false; ; again = true {
 		if !known {
 			at, err := s.api.MessageTime(ctx, id)
-			if err == nil && at.UnixMilli() == a.At {
+			if err == nil && (at.UnixMilli() == a.At || at.IsZero() && a.At == 0) {
 				s.last.id, s.last.at, s.last.looked = id, a.At, time.Now()
 				return nil
 			}

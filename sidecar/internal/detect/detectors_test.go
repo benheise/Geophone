@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -743,11 +744,56 @@ func TestParams(t *testing.T) {
 		}
 	}
 	// It can also come in a form.
-	m := msg(t, "https://s.test/cb", "text/html", nil, "")
-	m.ReqHeader.Set("Content-Type", "application/x-www-form-urlencoded")
-	m.ReqBody = []byte("code=4/0Aabc&state=xyz&next=/home")
-	if got := collect(ParamsDetector{}, m); len(got) != 1 || strings.Contains(fmt.Sprint(got), "0Aabc") {
+	form := func(body string) map[string]Finding { // by parameter
+		m := msg(t, "https://s.test/cb?file=a.txt", "text/html", nil, "")
+		m.ReqHeader.Set("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+		m.ReqBody = []byte(body)
+		found := map[string]Finding{}
+		ParamsDetector{}.Inspect(t.Context(), m, func(f Finding) { found[f.Param] = f })
+		return found
+	}
+	// Neither the code that the browser brings back in it, nor the one that is
+	// traded for tokens, is a program.
+	for _, body := range []string{"code=4/0Aabc&state=xyz&next=/home", "grant_type=authorization_code&code=4/0Aabc&next=/home"} {
+		if got := form(body); len(got) != 2 || strings.Contains(fmt.Sprint(got), "0Aabc") {
+			t.Errorf("%s: %v", body, got)
+		}
+	}
+	// What was typed into a form is not copied.
+	got = form("webhook=https://hooks.example.test/T0/s3cret&code=123456&file=b.txt")
+	if len(got) != 3 || got["code"].Evidence != "code=" || got["webhook"].Evidence != "webhook=" || got["file"].Evidence != "file=a.txt" ||
+		got["webhook"].Confidence != ConfMedium || strings.Contains(fmt.Sprint(got), "s3cret") {
 		t.Errorf("a form: %v", got)
+	}
+}
+
+// One address can name a parameter in thousands of ways, and each finding
+// has the address: that took all the memory there was.
+func TestParamsHostileURL(t *testing.T) {
+	var q strings.Builder
+	const word = "redirecturl"
+	for i := range 1 << len(word) {
+		for j := range len(word) {
+			c := word[j]
+			if i>>j&1 == 1 {
+				c -= 'a' - 'A'
+			}
+			q.WriteByte(c)
+		}
+		q.WriteByte('&')
+	}
+	m := msg(t, "https://s.test/"+strings.Repeat("a", 1<<20)+"?"+q.String(), "text/html", nil, "")
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	n := 0
+	ParamsDetector{}.Inspect(t.Context(), m, func(f Finding) {
+		f.Shorten()
+		f.Scrub(m.Mask())
+		n++
+	})
+	runtime.ReadMemStats(&after)
+	if took := (after.TotalAlloc - before.TotalAlloc) >> 20; n != maxLeads || took > 100 {
+		t.Errorf("%d findings, %d MiB", n, took)
 	}
 }
 

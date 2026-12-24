@@ -13,9 +13,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +31,10 @@ import (
 var jwtRe = mustLitRegexp(`\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]*`)
 
 var sensitiveClaims = regexp.MustCompile(`(?i)^(?:password|passwd|pwd|secret|client_secret|ssn|social_security|credit_?card|card_?number|cvv|private_?key)$`)
+
+// maxTokens is how many tokens of a message are looked at, and at most ten of
+// one header or text.
+const maxTokens = 50
 
 // JWTDetector inspects JSON Web Tokens wherever the browser saw them.
 type JWTDetector struct{}
@@ -64,7 +70,7 @@ func (d JWTDetector) Inspect(_ context.Context, m *Message, emit Emit) {
 		n := 0
 		for _, tok := range jwtRe.FindAllString(p.text, -1) {
 			m.Hide(tok)
-			if seen[tok] || n == 10 {
+			if seen[tok] || n == 10 || len(seen) == maxTokens {
 				continue
 			}
 			seen[tok] = true
@@ -387,43 +393,56 @@ var paramClasses = []struct {
 		regexp.MustCompile(`(?i)^(?:cmd|command|exec|execute|run|shell|ping|eval|code|query_?cmd|process|daemon)$`)},
 }
 
+// maxLeads is how many parameters of one message are reported. Names are told
+// apart by upper and lower case, so there can be thousands.
+const maxLeads = 250
+
 // ParamsDetector lists request parameters whose names suggest a manual test.
 type ParamsDetector struct{}
 
 func (ParamsDetector) Name() string { return "params" }
 
 func (d ParamsDetector) Inspect(_ context.Context, m *Message, emit Emit) {
-	vals := m.URL.Query()
+	query, form := m.URL.Query(), url.Values{}
 	if strings.HasPrefix(strings.ToLower(m.ReqHeader.Get("Content-Type")), "application/x-www-form-urlencoded") {
-		if form, err := url.ParseQuery(string(m.ReqBody)); err == nil {
-			for k, v := range form {
-				vals[k] = append(vals[k], v...)
-			}
-		}
+		form, _ = url.ParseQuery(string(m.ReqBody))
 	}
-	if isOAuthCallback(vals) {
-		vals.Del("code") // not one that a server runs
+	all := maps.Clone(form)
+	maps.Copy(all, query)
+	if isOAuthCallback(all) || all.Has("grant_type") {
+		all.Del("code") // not one that a server runs
 	}
-	for name, vs := range vals {
+	path := m.URL.Path
+	if len(path) > maxKey/2 {
+		path = path[:maxKey/2] + shortHash(path)
+	}
+	leads := 0
+	for _, name := range slices.Sorted(maps.Keys(all)) {
 		for _, c := range paramClasses {
 			if !c.re.MatchString(name) {
 				continue
 			}
-			val := ""
-			if len(vs) > 0 {
-				val = vs[0]
+			if leads++; leads > maxLeads {
+				return
 			}
+			val := all.Get(name)
 			conf := ConfLow
 			if strings.Contains(val, "://") || strings.HasPrefix(val, "/") {
 				conf = ConfMedium
 			}
-			f := Base(d.Name(), m, c.class+":"+m.URL.Path+":"+name)
+			f := Base(d.Name(), m, c.class+":"+path+":"+name)
 			f.Name = "Parameter Worth Testing: " + c.class
 			f.Risk = Info
 			f.Confidence = conf
 			f.Param = name
+			what := "The parameter"
 			f.Evidence = name + "=" + Truncate(val, 80)
-			f.Description = fmt.Sprintf("The parameter %q on %s is a common carrier for %s issues: %s. This is a lead for manual testing, not a vulnerability.", name, m.URL.Path, strings.ToLower(c.class), c.why)
+			if !query.Has(name) {
+				// What people type into forms is not copied: the message in
+				// ZAP has it, and a code can be one that signs them in.
+				what, f.Evidence = "The form field", name+"="
+			}
+			f.Description = fmt.Sprintf("%s %q on %s is a common carrier for %s issues: %s. This is a lead for manual testing, not a vulnerability.", what, name, Truncate(path, 300), strings.ToLower(c.class), c.why)
 			emit(f)
 		}
 	}
