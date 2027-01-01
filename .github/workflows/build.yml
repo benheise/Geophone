@@ -88,6 +88,9 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src --entrypoint /bin/sh "$GO_IMAGE"
           -c 'cd launcher && go vet ./... && go test -race ./... && cd ../sidecar && go vet ./... && go test -race ./... && cd ../ci/target && go vet ./...'
 
+      - name: Vendored Tephra library is the release's
+        run: python3 sidecar/internal/tephra/check_vendored.py sidecar/internal/tephra
+
       - name: Field-test script tests
         run: python3 -m unittest discover -s scripts -p 'test_*.py'
 

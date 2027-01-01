@@ -21,6 +21,7 @@ import (
 	"github.com/benheise/geophone/sidecar/internal/detect"
 	"github.com/benheise/geophone/sidecar/internal/enrich"
 	"github.com/benheise/geophone/sidecar/internal/har"
+	"github.com/benheise/geophone/sidecar/internal/tephra"
 	"github.com/benheise/geophone/sidecar/internal/zapapi"
 )
 
@@ -48,7 +49,7 @@ type Config struct {
 }
 
 // AllDetectors lists every detector name, for SIDECAR_DETECTORS.
-var AllDetectors = []string{"tech", "secrets", "leaks", "jwt", "oauth", "cors", "bigip", "params", "exposure", "refs", "js-endpoints", "favicon", "takeover", "tls", "cdn", "enrich"}
+var AllDetectors = []string{"tech", "tephra", "secrets", "leaks", "jwt", "oauth", "cors", "bigip", "params", "exposure", "refs", "js-endpoints", "favicon", "takeover", "tls", "cdn", "enrich"}
 
 func (c *Config) on(name string) bool { return c.Detectors == nil || c.Detectors[name] }
 
@@ -98,6 +99,13 @@ func Build(c *Config) (*Set, error) {
 			return nil, err
 		}
 		s.Message = append(s.Message, &detect.TechDetector{DB: db})
+	}
+	if c.on("tephra") {
+		lib, err := tephra.Default()
+		if err != nil {
+			return nil, err
+		}
+		s.Message = append(s.Message, detect.NewTephraDetector(lib))
 	}
 	var secrets *detect.SecretsDetector
 	if c.on("secrets") || c.on("leaks") {

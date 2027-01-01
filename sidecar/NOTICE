@@ -34,6 +34,15 @@ technologies.json
   corpus of library excerpts and product pages stays in the repository; the
   image doesn't contain it.
 
+Compiled into zap-sidecar
+-------------------------
+
+Tephra fingerprint library and engine (internal/tephra/, unchanged copies;
+  VENDORED.txt there names the release). MIT License, licenses/tephra-LICENSE.
+  Every rule in the library says what it rests on ("basis"). For 1040 of its
+  2293 rules that is "unrecorded": they come from earlier tools of the same
+  author, and where each pattern came from was not written down.
+
 Go modules compiled into zap-sidecar
 ------------------------------------
 
