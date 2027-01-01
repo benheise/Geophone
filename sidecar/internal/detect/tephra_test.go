@@ -231,6 +231,40 @@ func TestTephraObservesLikeTheEngine(t *testing.T) {
 	}
 }
 
+func TestTephraPageFields(t *testing.T) {
+	long := " name=generator content='long' " + strings.Repeat("a ", maxAttributes)
+	after := "<title>T</title><title>U</title><meta name=generator content='after'>"
+	for name, c := range map[string]struct {
+		page string
+		cut  bool // a tag is too long, so the engine alone would give "long" as well
+	}{
+		"plain":                 {after, false},
+		"comment from comments": {"<!-<!-- x -->- a " + after + " --><p>", false},
+		"comment left open":     {after + "<!-- <meta name=generator content='late'>", false},
+		"long":                  {"<META" + long + ">" + after, true},
+		"long, seen before":     {"<div" + long + "><meta" + long + ">" + after, true},
+		"long, twice":           {"<meta" + long + "><meta" + long + ">" + after, true},
+		"long, and comments":    {"<!-<!-- x -->- a <meta" + long + ">" + after + " --><p>", true},
+	} {
+		got, want := &tephra.Observation{Fields: map[string][]string{}}, &tephra.Observation{Fields: map[string][]string{}}
+		pageFields(got, c.page)
+		tephra.HTMLFields(want, c.page)
+		if c.cut {
+			want.Fields["meta:generator"] = []string{"after"}
+		}
+		if !reflect.DeepEqual(got.Fields, want.Fields) {
+			t.Errorf("%s: got %q, want %q", name, got.Fields, want.Fields)
+		}
+	}
+
+	d := tephraDetector(t)
+	m := msg(t, "https://a.example/", "text/html", nil, after)
+	m.Method = "GET"
+	if got := d.observe(m).Fields["path:/.title"]; len(got) != 1 || got[0] != "T" {
+		t.Errorf("the title of the answer at /: %q", got)
+	}
+}
+
 func TestTephraLimits(t *testing.T) {
 	d := tephraDetector(t)
 	m := msg(t, "https://a.example/", "text/html", nil, "<title>x</title><meta a=\">\" "+strings.Repeat("a ", maxScan/2-100)+"><meta name=generator content='WordPress 6.1'>")
@@ -264,21 +298,28 @@ func TestTephraLimits(t *testing.T) {
 	if len(all) <= maxProducts {
 		t.Skipf("the library's examples give only %d products", len(all))
 	}
-	least, n := 101, 0
+	least, n, kept := 101, 0, 0
 	d.Inspect(context.Background(), m, func(f Finding) {
 		n++
 		if f.Data["implied"] == false {
+			kept++
 			least = min(least, f.Data["confidence"].(int))
 		}
 	})
 	if n != maxProducts {
 		t.Errorf("%d findings, want %d", n, maxProducts)
 	}
-	higher := 0
+	higher, explicit := 0, 0
 	for _, p := range all {
+		if !p.Implied {
+			explicit++
+		}
 		if !p.Implied && p.Confidence > least {
 			higher++
 		}
+	}
+	if want := min(explicit, maxProducts); kept != want {
+		t.Errorf("%d products of their own are kept, want %d", kept, want)
 	}
 	if higher > maxProducts {
 		t.Errorf("%d surer products than the least sure finding", higher)

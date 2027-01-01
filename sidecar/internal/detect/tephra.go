@@ -75,21 +75,34 @@ func requestCookies(h http.Header) (out []string) {
 // pageFields adds the title and the tags of a page, without tags that are too
 // long to be real.
 func pageFields(o *tephra.Observation, body string) {
-	page := tephra.StripComments(body)
+	page := tephra.StripComments(body) // HTMLFields reads it so
 	var short strings.Builder
 	at := 0
-	tephra.ScanTags(page, func(_, attrs string) {
-		if len(attrs) > maxAttributes {
-			i := at + strings.Index(page[at:], attrs)
-			short.WriteString(page[at:i])
-			at = i + len(attrs)
+	tephra.ScanTags(page, func(tag, attrs string) {
+		if len(attrs) <= maxAttributes {
+			return
+		}
+		for i := at; ; { // another tag can have the same text before it
+			j := strings.Index(page[i:], attrs)
+			if j < 0 {
+				return
+			}
+			i += j
+			if name := i - len(tag); name > at && page[name-1] == '<' && strings.EqualFold(page[name:i], tag) {
+				short.WriteString(page[at:i])
+				at = i + len(attrs)
+				return
+			}
+			i += len(attrs)
 		}
 	})
-	if at > 0 {
-		short.WriteString(page[at:])
-		page = short.String()
+	if at == 0 {
+		tephra.HTMLFields(o, body)
+		return
 	}
-	tephra.HTMLFields(o, page)
+	short.WriteString(page[at:])
+	// What is left can look like a comment, and HTMLFields takes those out.
+	tephra.HTMLFields(o, strings.ReplaceAll(short.String(), "<!--", "<! --"))
 }
 
 // observe puts a response into the fields that the library's rules read.
