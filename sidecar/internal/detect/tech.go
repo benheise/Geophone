@@ -529,7 +529,11 @@ func (db *TechDB) Fingerprint(m *Message) []Detection {
 				case "header":
 					for _, v := range f.headers[r.Key] {
 						if ok, ver := applyRule(r, v); ok {
-							note(t, r.In, ver, r.Key+": "+Truncate(v, 80))
+							via := r.Key + ": " + Truncate(v, 80)
+							if r.match == nil { // the header is enough, and its value can be a session's token
+								via = r.Key + " header"
+							}
+							note(t, r.In, ver, via)
 						}
 					}
 				case "cookie":

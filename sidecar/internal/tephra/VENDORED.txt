@@ -1,0 +1,5 @@
+Vendored from benheise/Tephra at tephra-v1.2.0 (commit 72f757760364), library version 2026.12.1, engines: go.
+Library sha256: 7866da566ccd9e92f3c53461faebd5fff594beebd3c3e6389fff504724276da8
+Files and checksums are Tephra's own (SHA256SUMS lists their lines of Tephra's SHA256SUMS). Do not edit them here:
+change them in Tephra, tag a tephra-v* release and vendor again with Tephra's tools/vendor.sh.
+check_vendored.py (run it in CI) fails when a file differs from SHA256SUMS or the versions disagree.

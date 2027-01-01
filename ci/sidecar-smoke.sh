@@ -75,7 +75,7 @@ check "version: $ver" grep -q '^zap-sidecar ' <<<"$ver"
 files=$(docker create "$image")
 docker cp "$files:/usr/share/zap-sidecar" "$tmp/files" >/dev/null
 docker rm -v "$files" >/dev/null
-for f in technologies.json gitleaks.toml sources_data.json fingerprints.json NOTICE licenses/can-i-take-over-xyz-LICENSE licenses/gitleaks-LICENSE licenses/cdncheck-LICENSE.md; do
+for f in technologies.json gitleaks.toml sources_data.json fingerprints.json NOTICE licenses/tephra-LICENSE licenses/can-i-take-over-xyz-LICENSE licenses/gitleaks-LICENSE licenses/cdncheck-LICENSE.md; do
   check "image carries /usr/share/zap-sidecar/$f" test -s "$tmp/files/$f"
 done
 check "pinned data files match data.lock" bash -c '
@@ -173,6 +173,7 @@ pcurl --cacert "$tmp/ca.crt" -o /dev/null "https://target:8446/" 2>/dev/null || 
 # Findings to wait for (name substrings in findings.jsonl).
 want=(
   "Technology Detected: jQuery" "Technology Detected: WordPress"
+  "Product Identified: jQuery" "Product Identified: WordPress"
   "Secret Exposed: GitHub Personal Access Token"
   "Git Repository Exposed" "Environment File Exposed" "Spring Boot Actuator Exposed"
   "API Specification Exposed" "GraphQL Introspection Enabled" "Werkzeug Debugger Exposed"
@@ -197,6 +198,7 @@ for n in "${want[@]}"; do
   check "finding: $n" grep -qF "\"name\":\"$n" "$tmp/findings.jsonl"
 done
 f() { jq -c --arg n "$1" 'select(.name | startswith($n))' "$tmp/findings.jsonl" | sed -n 1p; }
+check "jQuery has its Tephra ID and version" bash -c 'jq -e ".data.product == \"jquery\" and .data.version == \"1.8.1\"" <<<"$1" >/dev/null' _ "$(f 'Product Identified: jQuery')"
 check "BIG-IP cookie decoded to 10.1.1.100:80" bash -c 'jq -e ".data.member == \"10.1.1.100:80\"" <<<"$1" >/dev/null' _ "$(f 'Internal Address in F5')"
 check "JS endpoints include the templated path /api/orders/{var}/lines" bash -c 'jq -e ".data.endpoints | index(\"/api/orders/{var}/lines\")" <<<"$1" >/dev/null' _ "$(f 'Endpoints Referenced')"
 check "KEV finding names CVE-2020-11023 (from ZAP's Retire.js alert)" bash -c 'jq -e ".evidence | contains(\"CVE-2020-11023\")" <<<"$1" >/dev/null' _ "$(f 'Known Exploited')"

@@ -28,6 +28,8 @@ FROM --platform=$BUILDPLATFORM ${WOLFI_BASE} AS data
 SHELL ["/bin/ash", "-o", "pipefail", "-c"]
 COPY data.lock NOTICE /tmp/
 COPY fingerprints/technologies.json /out/usr/share/zap-sidecar/technologies.json
+# The Tephra library itself is compiled into the binary.
+COPY internal/tephra/LICENSE /out/usr/share/zap-sidecar/licenses/tephra-LICENSE
 # hadolint ignore=DL3018
 RUN --mount=type=secret,id=ca,required=false \
     set -eu; \
