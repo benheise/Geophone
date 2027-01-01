@@ -238,13 +238,15 @@ func TestTephraPageFields(t *testing.T) {
 		page string
 		cut  bool // a tag is too long, so the engine alone would give "long" as well
 	}{
-		"plain":                 {after, false},
-		"comment from comments": {"<!-<!-- x -->- a " + after + " --><p>", false},
-		"comment left open":     {after + "<!-- <meta name=generator content='late'>", false},
-		"long":                  {"<META" + long + ">" + after, true},
-		"long, seen before":     {"<div" + long + "><meta" + long + ">" + after, true},
-		"long, twice":           {"<meta" + long + "><meta" + long + ">" + after, true},
-		"long, and comments":    {"<!-<!-- x -->- a <meta" + long + ">" + after + " --><p>", true},
+		"plain":                        {after, false},
+		"comment from comments":        {"<!-<!-- x -->- a " + after + " --><p>", false},
+		"comment left open":            {after + "<!-- <meta name=generator content='late'>", false},
+		"long":                         {"<META" + long + ">" + after, true},
+		"long, seen before":            {"<div" + long + "><meta" + long + ">" + after, true},
+		"long, twice":                  {"<meta" + long + "><meta" + long + ">" + after, true},
+		"long, in one that stays open": {"<meta" + long + "\"<meta" + long + ">" + after, true},
+		"long, and repeats itself":     {"x" + strings.Repeat(" <meta name=generator content='long'", maxAttributes) + ">" + after, true},
+		"long, and comments":           {"<!-<!-- x -->- a <meta" + long + ">" + after + " --><p>", true},
 	} {
 		got, want := &tephra.Observation{Fields: map[string][]string{}}, &tephra.Observation{Fields: map[string][]string{}}
 		pageFields(got, c.page)

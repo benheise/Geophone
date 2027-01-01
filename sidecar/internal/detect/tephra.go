@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/benheise/geophone/sidecar/internal/tephra"
 )
@@ -44,7 +45,7 @@ const (
 	maxHeaderNames  = 1000
 	maxHeaderValues = 100     // of one name
 	maxCookies      = 300     // of a request
-	maxAttributes   = 8 << 10 // text of one tag: the engine takes a second for a tag of a megabyte
+	maxAttributes   = 8 << 10 // text of one tag; many shorter tags still cost what their sum costs, which the limit on a body bounds
 )
 
 // headerList returns the response's headers in the order of their names.
@@ -78,22 +79,16 @@ func pageFields(o *tephra.Observation, body string) {
 	page := tephra.StripComments(body) // HTMLFields reads it so
 	var short strings.Builder
 	at := 0
-	tephra.ScanTags(page, func(tag, attrs string) {
+	start := uintptr(unsafe.Pointer(unsafe.StringData(page))) // #nosec G103 -- only compared, never read through
+	tephra.ScanTags(page, func(_, attrs string) {
 		if len(attrs) <= maxAttributes {
 			return
 		}
-		for i := at; ; { // another tag can have the same text before it
-			j := strings.Index(page[i:], attrs)
-			if j < 0 {
-				return
-			}
-			i += j
-			if name := i - len(tag); name > at && page[name-1] == '<' && strings.EqualFold(page[name:i], tag) {
-				short.WriteString(page[at:i])
-				at = i + len(attrs)
-				return
-			}
-			i += len(attrs)
+		// attrs is a piece of page. A search for it can find the same text in an earlier tag.
+		i := int(uintptr(unsafe.Pointer(unsafe.StringData(attrs))) - start) // #nosec G103 -- as above
+		if i >= at && i+len(attrs) <= len(page) {
+			short.WriteString(page[at:i])
+			at = i + len(attrs)
 		}
 	})
 	if at == 0 {
